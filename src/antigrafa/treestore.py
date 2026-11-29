@@ -46,7 +46,7 @@ def entry_of(node) -> Entry:
     )
 
 
-class _Packer:
+class Packer:
     def __init__(self, put: Put, pack_size: int, stats: TreeStats) -> None:
         self.put, self.pack_size, self.stats = put, pack_size, stats
         self.data = bytearray()
@@ -82,7 +82,7 @@ def _waits(entry: Entry) -> bool:
 def build_entries(nodes: Iterable, put: Put, pack_size: int = PACK_SIZE, stats: TreeStats | None = None) -> Iterator[Entry]:
     """Catalog entries of ``nodes``, their content stored (see the module docstring)."""
     stats = stats if stats is not None else TreeStats()
-    packer = _Packer(put, pack_size, stats)
+    packer = Packer(put, pack_size, stats)
     queue: deque[Entry] = deque()
     for node in nodes:
         entry = entry_of(node)

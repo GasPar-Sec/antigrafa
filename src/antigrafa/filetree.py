@@ -87,6 +87,7 @@ class Node:
                     offset = stop
             self._check_size(fd)
         finally:
+            _drop_cache(fd)
             os.close(fd)
         self.hash = h.digest()
 
@@ -96,6 +97,15 @@ class Node:
         size = os.fstat(fd).st_size
         if size != self.size:
             raise OSError(errno.EIO, f"{self.path!r}: {size} bytes instead of {self.size}, changed while read")
+
+
+def _drop_cache(fd: int) -> None:
+    """Leave the page cache as it was: a backup must not push the guests' pages out."""
+    if hasattr(os, "posix_fadvise"):
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
 
 
 def _read_at(fd: int, offset: int, length: int) -> bytes:

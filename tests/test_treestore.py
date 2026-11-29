@@ -157,7 +157,7 @@ def _sample_tree(root):
             pass
         acl = struct.pack("<I", 2) + b"".join(
             struct.pack("<HHI", tag, perm, uid)
-            for tag, perm, uid in [(1, 6, 0xFFFFFFFF), (2, 4, 1234), (4, 4, 0xFFFFFFFF), (0x10, 4, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)]
+            for tag, perm, uid in [(1, 7, 0xFFFFFFFF), (2, 4, 1234), (4, 4, 0xFFFFFFFF), (0x10, 4, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)]
         )
         try:
             os.setxattr(root / "etc", "system.posix_acl_access", acl)
