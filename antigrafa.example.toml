@@ -173,3 +173,12 @@ low_priority = true           # read with low priority on the node, behind the g
 stream_min_mib_s = 1          # slower than this (MiB/s) for stream_window_s: new connection; 0 = never
 stream_window_s = 60          # seconds
 stream_max_reconnects = 5     # new connections per disk at most
+
+# Containers on ZFS. "tar": the files as one archive cut into chunks; a file that changes
+# size shifts everything after it, and the node reads every file each time. "files": each
+# file is cut on its own and the node reads only the files that changed (same inode, size,
+# mtime and ctime: not opened). Needs python3 on the node (otherwise "tar"); restores go
+# through the same tar -x. A "files" read does not restart on a new connection yet.
+# 'antigrafa backup --full-read' reads every file again now.
+container_format = "tar"
+container_full_read_days = 30 # "files": every file read again after this many days; 0 = never

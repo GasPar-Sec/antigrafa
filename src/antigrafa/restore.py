@@ -7,18 +7,22 @@ checked); the platform recreates the guest and writes its disks back (see
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from .catalog import HARDLINK, Entry
 from .chunkstore import ChunkStore, digest_of
-from .index import read_index, read_manifest
+from .index import read_dynamic_index, read_index, read_manifest
 from .pipeline import READ_AHEAD, in_order
 from .platforms.base import Platform, PlatformError, RestoreDisk, RestoreRequest
 from .progress import Progress
+from .tarstream import tar_stream
 from .targets import Repository
+from .treestore import load_catalog
 
 log = logging.getLogger(__name__)
 
@@ -46,10 +50,75 @@ class BackupDisk(RestoreDisk):
             yield from in_order(pool, load, self.digests, self.jobs * READ_AHEAD)
 
 
-def backup_disks(repo: Repository, backup_dir: Path, manifest: dict, jobs: int = 4) -> list[BackupDisk]:
+class FilesDisk(RestoreDisk):
+    """A container backed up file by file (``"format": "files"``), given back as the tar
+    archive its restore sends to ``tar -x``: the platform restores it like a "tar" disk."""
+
+    format = "tar"
+    chunk_size = 0  # never a chunk of zeros: every piece of the archive is given
+
+    def __init__(self, store: ChunkStore, entry: dict, catalog: list[tuple[int, bytes]], path: bytes = b"") -> None:
+        self.store = store
+        self.key = str(entry["key"])
+        self.size = int(entry.get("size") or 0)  # data of its files: about the archive's size, for progress
+        self.catalog = catalog
+        self.path = path
+
+    def entries(self) -> Iterator[Entry]:
+        """The catalog's entries; with ``path``, that path and what it holds only.
+
+        A hard link whose first path is left out becomes that file (content included):
+        the archive has nothing for it to point to.
+        """
+        if not self.path:
+            yield from load_catalog(self.catalog, self.store.read)
+            return
+        top = self.path.rstrip(b"/")
+
+        def wanted(path: bytes) -> bool:
+            return path == top or path.startswith(top + b"/")
+
+        outside = {e.target for e in load_catalog(self.catalog, self.store.read)
+                   if wanted(e.path) and e.kind == HARDLINK and not wanted(e.target)}
+        firsts: dict[bytes, Entry] = {}
+        for e in load_catalog(self.catalog, self.store.read):
+            if e.path in outside:
+                firsts[e.path] = e
+            if not wanted(e.path):
+                continue
+            if e.kind == HARDLINK and e.target in firsts:
+                first = firsts[e.target]
+                e = dataclasses.replace(first, path=e.path, mode=e.mode, uid=e.uid, gid=e.gid,
+                                        mtime_ns=e.mtime_ns, xattrs=e.xattrs, target=b"")
+            yield e
+
+    def chunks(self) -> Iterator[bytes]:
+        return tar_stream(self.entries(), self.store.read)
+
+
+def disk_digests(store: ChunkStore, backup_dir: Path, entry: dict) -> tuple[list[bytes], list[tuple[bytes, int]]]:
+    """Every chunk a disk of a backup needs, and for a "files" disk, (digest, end) of each
+    piece of a file: the chunk must hold that many bytes."""
+    if entry.get("format") != "files":
+        return read_index(backup_dir / entry["index"])[2], []
+    _, catalog = read_dynamic_index(backup_dir / entry["index"])
+    digests = [digest for _, digest in catalog]
+    ends = []
+    for e in load_catalog(catalog, store.read):
+        for x in e.extents:
+            digests.append(x.digest)
+            ends.append((x.digest, x.chunk_offset + x.length))
+    return digests, ends
+
+
+def backup_disks(repo: Repository, backup_dir: Path, manifest: dict, jobs: int = 4) -> list[RestoreDisk]:
     """Every disk of the backup, its index read (fails before anything is restored)."""
-    disks = []
+    disks: list[RestoreDisk] = []
     for entry in manifest.get("disks") or []:
+        if entry.get("format") == "files":
+            _, catalog = read_dynamic_index(backup_dir / entry["index"])
+            disks.append(FilesDisk(repo.store, entry, catalog))
+            continue
         size, chunk_size, digests = read_index(backup_dir / entry["index"])
         disks.append(BackupDisk(repo.store, entry, size, chunk_size, digests, jobs))
     if not disks:

@@ -31,6 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from ...delta import changed_command, encode_changed, encode_reference, remote_command
+from ...filescan import scan_command
 from ...ssh import RemoteStream, SSHHost
 from ..base import DiskSource, PlatformError
 from .zfsdiff import changed_ranges
@@ -559,9 +560,23 @@ class ZfsDatasetSource(_ZfsSnapshots, VolumeSource):
         script = f"set -o pipefail; {self.stream_command()} | tail -c +{int(offset) + 1}"
         return f"bash -c {shlex.quote(script)}"
 
+    def can_scan_files(self) -> bool:
+        return self.remote_hash and bool(self.snapdir)  # remote_hash: python3 on the node
+
+    def open_scan(self, reference: bytes, chunk_size: int, full: bool = False) -> RemoteStream:
+        if not self.snapdir:
+            raise RuntimeError("prepare() must be called first")
+        self._read = "files"  # never opened again mid-way (reopener)
+        command = scan_command(self.snapdir, chunk_size, full=full, prefix=self.prefix)
+        return self._opened(self.ssh.stream(command, input=reference))
+
+    def reopener(self, chunk_size: int) -> Callable[[int], RemoteStream] | None:
+        return None if self._read == "files" else super().reopener(chunk_size)
+
     def reader_marker(self) -> str:
         if self.live:
-            return f"-C {self.snapdir} "
+            # The scan names the tree followed by its next argument; tar has it after -C
+            return f"{shlex.quote(self.snapdir)} " if self._read == "files" else f"-C {self.snapdir} "
         return f".zfs/snapshot/{self.snapname}"
 
 

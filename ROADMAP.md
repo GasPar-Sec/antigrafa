@@ -138,7 +138,15 @@ it took `ps`, `zpool iostat`, `iostat` and `ss` on three machines.
       `remote_hash`, a chunk unchanged on the source is never sent again, so a chunk
       damaged at the destination stays damaged until then)
 - [ ] Retention (prune) and garbage collection of orphaned chunks
-- [ ] Content-defined chunking (CDC) for container tar archives
+- [ ] Content-defined chunking (CDC) for container tar archives (or the "files" format
+      below: each file cut on its own, so a change shifts nothing outside it)
+- [x] Containers on ZFS backed up file by file (`container_format = "files"`): the node
+      reads only the files that changed, a catalog points to their chunks; restore through
+      the same `tar -x`, `restore --path` for one file or directory, monthly full read
+- [ ] "files" format: a new connection when the read collapses (`stream_min_mib_s`)
+- [ ] "files" format: the changed paths from `zfs diff` (no walk of the whole tree)
+- [ ] "files" format by default, once validated on a real cluster
+- [ ] Web interface: restore one file or directory of a container
 - [ ] qcow2 (through `qemu-nbd` on the snapshot)
 - [ ] Automatic abort when the snapshot grows too large on the source storage
 - [x] Web interface (HTTPS, login): start, follow and cancel backups

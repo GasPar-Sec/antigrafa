@@ -75,7 +75,7 @@ class DiskSource(ABC):
 
     key: str  # name of the disk in the guest: scsi0, rootfs...
     volume: str  # where the platform stores it, recorded in the manifest
-    format: str = "raw"  # "raw" (disk image) or "tar" (file tree)
+    format: str = "raw"  # "raw" (disk image) or "tar" (file tree, also scanned as "files")
     # How the open stream reads the disk, for the log ("incremental since ...")
     read_mode: str = ""
     # The stream is made again by each new connection (a tar archive), not read from a
@@ -99,6 +99,16 @@ class DiskSource(ABC):
         Never used to check the backup. Must not raise: return None instead.
         """
         return None
+
+    def can_scan_files(self) -> bool:
+        """A file tree that the host can scan file by file (``open_scan``), after ``prepare``."""
+        return False
+
+    def open_scan(self, reference: bytes, chunk_size: int, full: bool = False) -> Stream:
+        """Scan the file tree on the host against ``reference`` (the previous catalog, see
+        ``antigrafa.filescan``): only the files that changed are read and sent. ``full``:
+        every file is read, none taken as unchanged."""
+        raise PlatformError(f"{self.key}: this disk is not a file tree")
 
     def open_hashed_stream(self, reference: list[bytes], chunk_size: int) -> Stream | None:
         """Read the snapshot hashed on the source host, against the digests of the

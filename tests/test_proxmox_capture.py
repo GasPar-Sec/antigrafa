@@ -578,3 +578,55 @@ def test_live_tar_read_reopens_too():
     cmd, _ = ssh.streamed
     assert f"-C /rpool/data/subvol-101-disk-0 . | tail -c +{2 * MiB + 1}" in cmd
     assert src.reader_marker() in cmd  # the stop command finds it
+
+
+class ScanSSH(FakeSSH):
+    def __init__(self, replies=None):
+        super().__init__(replies)
+        self.streams = []
+
+    def stream(self, cmd, input=None):
+        self.streams.append((cmd, input))
+        return object()
+
+
+def _dataset(live=False, remote_hash=True):
+    ssh = ScanSSH({"zfs get -H -o value mountpoint": "/rpool/data/subvol-101-disk-0\n"})
+    src = ZfsDatasetSource(ssh, {"type": "zfspool", "pool": "rpool/data"}, Disk("rootfs", "z:subvol-101-disk-0"),
+                           "snap1", low_priority=True, remote_hash=remote_hash, live=live)
+    return ssh, src
+
+
+def test_zfs_dataset_is_scanned_file_by_file_on_the_node():
+    from antigrafa import filescan
+
+    ssh, src = _dataset()
+    assert not src.can_scan_files()  # before prepare: nothing to scan yet
+    with pytest.raises(RuntimeError, match="prepare"):
+        src.open_scan(b"ref", 4 * 1024 * 1024)
+    src.prepare()
+    assert src.can_scan_files()
+    src.open_scan(b"ref", 4 * 1024 * 1024, full=True)
+    cmd, sent = ssh.streams[-1]
+    argv = shlex.split(cmd)
+    assert argv[:9] == ["ionice", "-c", "2", "-n", "7", "nice", "-n", "10", "python3"]  # low priority
+    assert argv[10] == filescan.NODE_SCRIPT and sent == b"ref"
+    assert argv[11:] == ["4194304", "1048576", "/rpool/data/subvol-101-disk-0/.zfs/snapshot/snap1", "-", "full"]
+    assert src.reopener(4 * 1024 * 1024) is None  # a scan never starts mid-way on a new connection
+    assert src.reader_marker() == ".zfs/snapshot/snap1" and src.reader_marker() in cmd
+
+
+def test_zfs_dataset_read_live_is_stopped_by_its_own_marker():
+    ssh, src = _dataset(live=True)
+    src.prepare()
+    src.open_scan(b"", 4 * 1024 * 1024)
+    cmd, _ = ssh.streams[-1]
+    assert src.reader_marker() == "/rpool/data/subvol-101-disk-0 " and src.reader_marker() in cmd
+    assert "/rpool/data/subvol-101-disk-0 - meta" in cmd
+
+
+def test_zfs_dataset_without_python3_is_not_scanned():
+    _, src = _dataset(remote_hash=False)
+    src.prepare()
+    assert not src.can_scan_files()
+    assert src.reader_marker() == ".zfs/snapshot/snap1"

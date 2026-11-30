@@ -11,6 +11,7 @@ Works with any platform (see ``antigrafa.platforms``). For each guest:
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
 import shutil
 import threading
@@ -23,10 +24,23 @@ from typing import Callable, TypeVar
 
 from . import __version__
 from .adaptive import MiB, SourceThrottle, WriteController, WriteTuning
+from .catalog import FILE, CatalogCorrupted
+from .chunkstore import ChunkCorrupted
 from .config import Tuning
-from .index import IndexCorrupted, read_index, read_manifest, write_index, write_manifest
+from .filescan import ScanStats, TreeMerge, encode_reference
+from .filescan import read_records as read_scan
+from .index import (
+    IndexCorrupted,
+    read_dynamic_index,
+    read_index,
+    read_manifest,
+    write_dynamic_index,
+    write_index,
+    write_manifest,
+)
 from .delta import read_records
-from .pipeline import StreamStats, backup_records, raw_records
+from .pipeline import ChunkWriter, StreamStats, backup_records, raw_records
+from .treestore import load_catalog, store_catalog
 from .platforms.base import DiskSource, Guest, Platform
 from .progress import Progress
 from .reconnect import ReconnectingReader, StreamWatch
@@ -61,6 +75,11 @@ class DiskResult:
     size: int
     stats: StreamStats
     extra: dict = field(default_factory=dict)  # added to its manifest entry (see DiskSource)
+    index: str = ""  # its index file; "": <key>.img.fidx or <key>.tar.fidx
+
+    @property
+    def index_name(self) -> str:
+        return self.index or f"{self.key}.{'img' if self.format == 'raw' else 'tar'}.fidx"
 
 
 @dataclass
@@ -109,8 +128,11 @@ class BackupRunner:
         progress: Progress | None = None,
         cancel: threading.Event | None = None,
         on_result: Callable[[GuestResult], None] | None = None,
+        full_read: bool = False,
     ) -> None:
         self.tuning = tuning
+        # Containers read file by file: every file read again, none taken as unchanged
+        self.full_read = full_read
         # Set: the disks being read stop at the next chunk, guests not started never start
         self.cancel = cancel if cancel is not None else threading.Event()
         self.on_result = on_result  # called as each guest ends, from its thread
@@ -236,7 +258,7 @@ class BackupRunner:
                     self.platform.create_snapshot(g, snapname)
                 try:
                     with _timed(timings, "transfer"):
-                        results = [self._backup_disk(g, src, dest, previous_dir, previous) for src in plan.disks]
+                        results = [self._backup_disk(g, src, dest, previous_dir, previous, now) for src in plan.disks]
                 except BaseException:
                     with _timed(timings, "cleanup"):
                         self._delete_snapshot(g, snapname)
@@ -266,10 +288,18 @@ class BackupRunner:
         return GuestResult(guest=g, ok=True, snapshot=rel, disks=results, timings=timings)
 
     def _backup_disk(
-        self, g: Guest, src: DiskSource, dest: Path, previous_dir: Path | None = None, previous: dict | None = None
+        self,
+        g: Guest,
+        src: DiskSource,
+        dest: Path,
+        previous_dir: Path | None = None,
+        previous: dict | None = None,
+        when: datetime | None = None,
     ) -> DiskResult:
         try:
             src.prepare()
+            if self.tuning.container_format == "files" and src.format == "tar" and src.can_scan_files():
+                return self._backup_files(g, src, dest, previous_dir, previous, when or datetime.now(timezone.utc))
             size = src.size()
             log.info("%s: %s (%s) -> reading", g.label, src.key, src.volume)
             estimate = src.estimated_size() if size is None else None
@@ -340,6 +370,108 @@ class BackupRunner:
         return DiskResult(
             key=src.key, volume=src.volume, format=src.format, size=size, stats=stats, extra=getattr(src, "manifest_extra", dict)()
         )
+
+    def _backup_files(
+        self, g: Guest, src: DiskSource, dest: Path, previous_dir: Path | None, previous: dict | None, now: datetime
+    ) -> DiskResult:
+        """A container read file by file: only the files that changed (see ``filescan``)."""
+        store = self.repo.store
+        self.progress.drop_expected(f"{g.id}/{src.key}")
+        task = self.progress.task(src.estimated_size(), name=f"{g.id}/{src.key}", approximate=True)
+        catalog, last_full, why = self._previous_catalog(g, src, previous_dir, previous)
+        reference = encode_reference([])
+        if catalog is not None:
+            try:  # read whole here: a damaged catalog means a full read, not a failure
+                reference = encode_reference(load_catalog(catalog, store.read))
+            except (OSError, ValueError, CatalogCorrupted, ChunkCorrupted) as exc:
+                catalog, why = None, f"previous catalog unreadable ({exc})"
+        full = catalog is None or self.full_read or self._full_read_due(last_full, now)
+        if catalog is None:
+            mode = f"files, every file read: {why}"
+        elif self.full_read:
+            mode = "files, every file read: asked"
+        elif full:
+            mode = f"files, every file read: last full read {last_full or 'unknown'}"
+        else:
+            mode = "files, only the files that changed are read"
+        log.info("%s: %s: %s", g.label, src.key, mode)
+
+        stats, scan = StreamStats(), ScanStats()
+        writer = ChunkWriter(store, self.controller, self._writers, stats)
+        throttle = self._throttle(g.host)
+        tree = TreeMerge(load_catalog(catalog, store.read) if catalog is not None else [], writer.put,
+                         pack_size=self.chunk_size, stats=scan)
+        size = 0
+        start = time.monotonic()
+
+        def entries():
+            nonlocal size
+            read = 0
+            with src.open_scan(reference, self.chunk_size, full) as stream:
+                for batch in (tree.feed(read_scan(stream.stdout)), tree.finish()):
+                    for entry in batch:
+                        if scan.bytes_read > read:  # what the node read, for its load
+                            throttle.consume(scan.bytes_read - read)
+                            read = scan.bytes_read
+                        if entry.kind == FILE:
+                            size += entry.size
+                            task.advance(entry.size)
+                        self._check_cancel()
+                        yield entry
+
+        with task:
+            self._check_cancel()
+            try:
+                chunks = store_catalog(entries(), writer.put)
+                writer.finish()
+            except BaseException:
+                writer.abort()
+                raise
+        index = f"{src.key}.catalog.didx"
+        write_dynamic_index(dest / index, chunks)
+        stats.bytes_read, stats.sent_bytes = scan.bytes_read, scan.sent_bytes
+        stats.chunks = stats.new_chunks + stats.reused_chunks
+        stats.elapsed = time.monotonic() - start
+        log.info(
+            "%s: %s: %d entries, %d files read, %d unchanged, %.0f MiB read in %.0f s, %.0f MiB sent, "
+            "%d new chunks",
+            g.label, src.key, scan.entries, scan.files_read, scan.files_reused, scan.bytes_read / MiB,
+            stats.elapsed, scan.sent_bytes / MiB, stats.new_chunks,
+        )
+        extra = {"files": dataclasses.asdict(scan), "full_read": now.isoformat() if full else last_full}
+        return DiskResult(key=src.key, volume=src.volume, format="files", size=size, stats=stats, extra=extra,
+                          index=index)
+
+    def _full_read_due(self, last_full: str, now: datetime) -> bool:
+        days = self.tuning.container_full_read_days
+        if not days:
+            return False
+        try:
+            last = datetime.fromisoformat(last_full)
+        except (TypeError, ValueError):
+            return True  # never known: read everything once
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+        return (now - last).total_seconds() >= days * 86400
+
+    def _previous_catalog(
+        self, g: Guest, src: DiskSource, previous_dir: Path | None, previous: dict | None
+    ) -> tuple[list[tuple[int, bytes]] | None, str, str]:
+        """Chunks of the disk's catalog in the previous backup, its last full read, and why
+        there is none (None)."""
+        if previous_dir is None or previous is None:
+            return None, "", "no previous backup"
+        try:
+            entry = next((d for d in previous["disks"] if d["key"] == src.key), None)
+            if entry is None:
+                return None, "", "no previous backup of this disk"
+            if entry.get("format") != "files":
+                return None, "", f"previous backup in {entry.get('format', 'raw')} format"
+            _, chunks = read_dynamic_index(previous_dir / entry["index"])
+        except (OSError, ValueError, KeyError, TypeError, IndexCorrupted) as exc:
+            log.warning("%s: %s: previous backup unreadable (%s): every file read", g.label, src.key, exc)
+            return None, "", f"previous backup unreadable ({exc})"
+        return chunks, str(entry.get("full_read") or ""), ""
 
     def _previous(self, g: Guest) -> tuple[Path | None, dict | None]:
         """Directory and manifest of the guest's last complete backup (None: none readable)."""
@@ -416,7 +548,7 @@ class BackupRunner:
                     "volume": r.volume,
                     "format": r.format,
                     "size": r.size,
-                    "index": f"{r.key}.{'img' if r.format == 'raw' else 'tar'}.fidx",
+                    "index": r.index_name,
                     "stats": r.stats.as_dict(),
                     **r.extra,
                 }

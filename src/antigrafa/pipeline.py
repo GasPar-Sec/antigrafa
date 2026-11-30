@@ -111,6 +111,53 @@ def backup_delta(
     return backup_records(read_records(stream, reference), store, controller, executor, throttle, on_read)
 
 
+class ChunkWriter:
+    """New chunks compressed and written by the shared pool, at the pace of the destination.
+
+    ``put`` blocks while the destination cannot keep up (``WriteController``). A chunk
+    already stored, or already given, is counted as reused and not written again.
+    """
+
+    def __init__(self, store: ChunkStore, controller: WriteController, executor: Executor, stats: StreamStats) -> None:
+        self.store, self.controller, self.executor, self.stats = store, controller, executor, stats
+        self.seen: set[bytes] = set()
+        self.pending = _Pending()
+
+    def put(self, digest: bytes, data: bytes) -> None:
+        if digest in self.seen or self.store.has(digest):
+            self.stats.reused_chunks += 1
+            return
+        self.seen.add(digest)
+        self.stats.new_chunks += 1
+        self.controller.limiter.acquire()  # blocks when the destination cannot keep up
+        try:
+            self.pending.futures.append(self.executor.submit(self._work, data, digest))
+        except BaseException:
+            self.controller.limiter.release()
+            raise
+        self.pending.reap(self.stats)
+
+    def finish(self) -> None:
+        """Wait for every write; re-raises the first error of a worker."""
+        self.pending.reap(self.stats, block=True)
+
+    def abort(self) -> None:
+        self.pending.cancel(self.controller)
+
+    def _work(self, data: bytes, digest: bytes) -> int:
+        controller = self.controller
+        try:
+            t0 = time.perf_counter()
+            blob = encode_chunk(data, controller.level)
+            t1 = time.perf_counter()
+            written = self.store.write_blob(digest, blob)
+            t2 = time.perf_counter()
+            controller.record(t1 - t0, t2 - t1, len(data), written)
+            return written
+        finally:
+            controller.limiter.release()
+
+
 def backup_records(
     records: Iterable[tuple[bytes, bytes | None, int]],
     store: ChunkStore,
@@ -122,22 +169,8 @@ def backup_records(
     """Store chunks given as (digest, data, length); data None: unchanged, already stored."""
     stats = StreamStats()
     digests: list[bytes] = []
-    seen: set[bytes] = set()
-    pending = _Pending()
+    writer = ChunkWriter(store, controller, executor, stats)
     start = time.monotonic()
-
-    def work(data: bytes, digest: bytes) -> int:
-        try:
-            t0 = time.perf_counter()
-            blob = encode_chunk(data, controller.level)
-            t1 = time.perf_counter()
-            written = store.write_blob(digest, blob)
-            t2 = time.perf_counter()
-            controller.record(t1 - t0, t2 - t1, len(data), written)
-            return written
-        finally:
-            controller.limiter.release()
-
     try:
         for digest, data, length in records:
             # A chunk the source read counts for its load, even unchanged; every chunk
@@ -156,21 +189,10 @@ def backup_records(
                 stats.skipped_chunks += skipped
                 continue
             stats.sent_bytes += length
-            if digest in seen or store.has(digest):
-                stats.reused_chunks += 1
-                continue
-            seen.add(digest)
-            stats.new_chunks += 1
-            controller.limiter.acquire()  # blocks when the destination cannot keep up
-            try:
-                pending.futures.append(executor.submit(work, data, digest))
-            except BaseException:
-                controller.limiter.release()
-                raise
-            pending.reap(stats)
-        pending.reap(stats, block=True)
+            writer.put(digest, data)
+        writer.finish()
     except BaseException:
-        pending.cancel(controller)
+        writer.abort()
         raise
     stats.elapsed = time.monotonic() - start
     return digests, stats
