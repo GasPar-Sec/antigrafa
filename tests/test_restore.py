@@ -118,11 +118,11 @@ VM_CONFIG = {
     "net0": "virtio=BC:24:11:00:00:01,bridge=vmbr0",
     "smbios1": "uuid=6f1e0d1c-0000-4000-8000-000000000001",
     "vmgenid": "1c2d3e4f-0000-4000-8000-000000000002",
-    "scsi0": "ZFS:vm-650-disk-0,iothread=1,size=32G",
+    "scsi0": "local-zfs:vm-650-disk-0,iothread=1,size=32G",
     "scsi1": "ISCSI-QNAP:0.0.8.scsi-36e8,backup=0,size=1T",
     "ide2": "local:iso/debian.iso,media=cdrom",
-    "efidisk0": "ZFS:vm-650-disk-1,efitype=4m,size=528K",
-    "unused0": "ZFS:vm-650-disk-9",
+    "efidisk0": "local-zfs:vm-650-disk-1,efitype=4m,size=528K",
+    "unused0": "local-zfs:vm-650-disk-9",
     "digest": "abc",
     "lock": "backup",
     "description": "Nextcloud\nsecond line",
@@ -130,10 +130,10 @@ VM_CONFIG = {
 
 
 def test_new_guest_configuration():
-    out = restored_config("qemu", VM_CONFIG, {"scsi0": ("ZFS:vm-999-disk-0", 32 << 30),
-                                              "efidisk0": ("ZFS:vm-999-disk-1", 528 << 10)})
-    assert out["scsi0"] == "ZFS:vm-999-disk-0,iothread=1,size=32G"
-    assert out["efidisk0"] == "ZFS:vm-999-disk-1,efitype=4m,size=528K"
+    out = restored_config("qemu", VM_CONFIG, {"scsi0": ("local-zfs:vm-999-disk-0", 32 << 30),
+                                              "efidisk0": ("local-zfs:vm-999-disk-1", 528 << 10)})
+    assert out["scsi0"] == "local-zfs:vm-999-disk-0,iothread=1,size=32G"
+    assert out["efidisk0"] == "local-zfs:vm-999-disk-1,efitype=4m,size=528K"
     assert out["ide2"] == "local:iso/debian.iso,media=cdrom"  # CD-ROMs stay
     assert "scsi1" not in out  # not backed up: nothing to attach to a new guest
     assert not {"digest", "lock", "unused0"} & set(out)
@@ -143,28 +143,28 @@ def test_new_guest_configuration():
 
 
 def test_replaced_guest_volumes_are_deleted():
-    current = {**VM_CONFIG, "scsi2": "ZFS:vm-650-disk-5,size=8G", "unused0": "ZFS:vm-650-disk-9",
-               "scsi3": "ZFS:base-600-disk-0/vm-650-disk-7,size=8G", "unused1": "ZFS:vm-600-disk-4"}
-    out = restored_config("qemu", VM_CONFIG, {"scsi0": ("ZFS:vm-650-disk-2", 32 << 30),
-                                              "efidisk0": ("ZFS:vm-650-disk-3", 528 << 10)}, current)
+    current = {**VM_CONFIG, "scsi2": "local-zfs:vm-650-disk-5,size=8G", "unused0": "local-zfs:vm-650-disk-9",
+               "scsi3": "local-zfs:base-600-disk-0/vm-650-disk-7,size=8G", "unused1": "local-zfs:vm-600-disk-4"}
+    out = restored_config("qemu", VM_CONFIG, {"scsi0": ("local-zfs:vm-650-disk-2", 32 << 30),
+                                              "efidisk0": ("local-zfs:vm-650-disk-3", 528 << 10)}, current)
     assert out["scsi1"] == current["scsi1"]  # backup=0: the guest keeps it, untouched
     assert "scsi2" not in out  # added after the backup: no longer attached
     assert not any(k.startswith("unused") for k in out)
     delete, leave = replaced_volumes("qemu", out, current, "650")
-    assert delete == ["ZFS:vm-650-disk-1", "ZFS:vm-650-disk-0", "ZFS:vm-650-disk-5",
-                      "ZFS:base-600-disk-0/vm-650-disk-7", "ZFS:vm-650-disk-9"]
-    assert leave == ["ZFS:vm-600-disk-4"]  # another guest's volume: never deleted
+    assert delete == ["local-zfs:vm-650-disk-1", "local-zfs:vm-650-disk-0", "local-zfs:vm-650-disk-5",
+                      "local-zfs:base-600-disk-0/vm-650-disk-7", "local-zfs:vm-650-disk-9"]
+    assert leave == ["local-zfs:vm-600-disk-4"]  # another guest's volume: never deleted
     assert "ISCSI-QNAP:0.0.8.scsi-36e8" not in delete + leave  # still attached
 
 
 def test_container_configuration_and_file():
-    config = {"hostname": "dns", "rootfs": "ZFS:subvol-150-disk-1,size=8G", "mp0": "big:vm-150-disk-2,mp=/data",
+    config = {"hostname": "dns", "rootfs": "local-zfs:subvol-150-disk-1,size=8G", "mp0": "big:vm-150-disk-2,mp=/data",
               "lxc": [["lxc.apparmor.profile", "unconfined"]], "arch": "amd64"}
-    out = restored_config("lxc", config, {"rootfs": ("ZFS:subvol-900-disk-0", None)})
-    assert out["rootfs"] == "ZFS:subvol-900-disk-0,size=8G" and "mp0" not in out
+    out = restored_config("lxc", config, {"rootfs": ("local-zfs:subvol-211-disk-0", None)})
+    assert out["rootfs"] == "local-zfs:subvol-211-disk-0,size=8G" and "mp0" not in out
     text = config_text(out)
     assert text == ("arch: amd64\nhostname: dns\nlxc.apparmor.profile: unconfined\n"
-                    "rootfs: ZFS:subvol-900-disk-0,size=8G\n")
+                    "rootfs: local-zfs:subvol-211-disk-0,size=8G\n")
     assert config_text({"description": "a\nb", "memory": 512}) == "#a\n#b\nmemory: 512\n"
 
 
@@ -260,11 +260,11 @@ class Node:
 
 
 STORAGES = {
-    "ZFS": {"type": "zfspool", "pool": "ZFS", "content": "images,rootdir"},
+    "local-zfs": {"type": "zfspool", "pool": "rpool/data", "content": "images,rootdir"},
     "thick": {"type": "lvm", "vgname": "data", "content": "images"},
     "iso": {"type": "dir", "path": "/var/lib/vz", "content": "iso,vztmpl"},
     "ceph": {"type": "rbd", "pool": "vms", "content": "images"},
-    "far": {"type": "zfspool", "pool": "ZFS", "content": "images", "nodes": "pve2"},
+    "far": {"type": "zfspool", "pool": "rpool/data", "content": "images", "nodes": "pve2"},
 }
 
 
@@ -288,8 +288,8 @@ class API:
 MANIFEST = {
     "source": "c1",
     "guest": {"id": "650", "kind": "vm", "name": "nextcloud", "host": "pve1"},
-    "config": {"name": "nextcloud", "scsi0": "ZFS:vm-650-disk-0,iothread=1,size=4K", "net0": "virtio,bridge=vmbr0"},
-    "disks": [{"key": "scsi0", "volume": "ZFS:vm-650-disk-0", "format": "raw", "size": 4096, "index": "scsi0.img.fidx"}],
+    "config": {"name": "nextcloud", "scsi0": "local-zfs:vm-650-disk-0,iothread=1,size=4K", "net0": "virtio,bridge=vmbr0"},
+    "disks": [{"key": "scsi0", "volume": "local-zfs:vm-650-disk-0", "format": "raw", "size": 4096, "index": "scsi0.img.fidx"}],
 }
 
 
@@ -313,13 +313,13 @@ def test_vm_restored_as_a_new_guest(tmp_path):
     steps = [c.split()[0] if not c.startswith("set -C") else "reserve" for c in node.commands]
     assert steps[0] == "reserve" and "pvesm" in steps and steps[-1] == "printf"
     assert "/etc/pve/nodes/pve1/qemu-server/901.conf" in node.commands[0]
-    assert any(c == "pvesm alloc ZFS 901 vm-901-disk-0 4" for c in node.commands)  # 4 KiB
+    assert any(c == "pvesm alloc local-zfs 901 vm-901-disk-0 4" for c in node.commands)  # 4 KiB
     # The volume holds the image, zeros skipped (the new zvol reads as zeros)
-    restored = node.files["ZFS:vm-901-disk-0"].read_bytes()
+    restored = node.files["local-zfs:vm-901-disk-0"].read_bytes()
     assert restored[:CHUNK] == IMAGE[:CHUNK] and restored[2 * CHUNK :] == IMAGE[2 * CHUNK :]
     assert restored[CHUNK : 2 * CHUNK] == b"\xee" * CHUNK  # not written: the real zvol reads zeros there
     config = node.commands[-1]
-    assert "scsi0: ZFS:vm-901-disk-0,iothread=1,size=4K" in config and "lock" not in config
+    assert "scsi0: local-zfs:vm-901-disk-0,iothread=1,size=4K" in config and "lock" not in config
     assert config.endswith("901.conf.tmp.antigrafa /etc/pve/nodes/pve1/qemu-server/901.conf")
 
 
@@ -419,34 +419,34 @@ def test_refused_before_anything_changes(tmp_path, api, request_, status, messag
 
 
 def test_replacing_a_stopped_guest_deletes_its_previous_disks(tmp_path):
-    current = {"name": "nextcloud", "scsi0": "ZFS:vm-650-disk-0,size=4K", "net0": "virtio,bridge=vmbr0"}
+    current = {"name": "nextcloud", "scsi0": "local-zfs:vm-650-disk-0,size=4K", "net0": "virtio,bridge=vmbr0"}
     node = Node(tmp_path)
     done = _restore(node, API([Guest("650", "vm", "nc", "pve1")], current=current), RestoreRequest("650", overwrite=True))
     assert done == "VM 650 restored on pve1 (1 disk(s)); 1 previous volume(s) deleted; not started"
     assert node.commands[1] == "qm set 650 --lock create"
-    assert any(c == "pvesm alloc ZFS 650 vm-650-disk-1 4" for c in node.commands)  # disk-0 exists
+    assert any(c == "pvesm alloc local-zfs 650 vm-650-disk-1 4" for c in node.commands)  # disk-0 exists
     config = next(c for c in node.commands if c.startswith("printf"))
-    assert "scsi0: ZFS:vm-650-disk-1," in config and "unused" not in config
+    assert "scsi0: local-zfs:vm-650-disk-1," in config and "unused" not in config
     # Deleted only once the restored guest is complete
-    assert node.commands[-1] == "pvesm free ZFS:vm-650-disk-0"
-    assert node.commands.index("pvesm free ZFS:vm-650-disk-0") > node.commands.index(config)
+    assert node.commands[-1] == "pvesm free local-zfs:vm-650-disk-0"
+    assert node.commands.index("pvesm free local-zfs:vm-650-disk-0") > node.commands.index(config)
 
 
 def test_a_previous_disk_that_cannot_be_deleted_is_reported(tmp_path):
-    current = {"scsi0": "ZFS:vm-650-disk-0,size=4K"}
-    node = Node(tmp_path, fail=("pvesm free ZFS:vm-650-disk-0",))
+    current = {"scsi0": "local-zfs:vm-650-disk-0,size=4K"}
+    node = Node(tmp_path, fail=("pvesm free local-zfs:vm-650-disk-0",))
     done = _restore(node, API([Guest("650", "vm", "nc", "pve1")], current=current), RestoreRequest("650", overwrite=True))
-    assert "0 previous volume(s) deleted; NOT deleted (remove by hand): ZFS:vm-650-disk-0" in done
-    assert "ZFS:vm-650-disk-1" in node.files  # the restore itself stands
+    assert "0 previous volume(s) deleted; NOT deleted (remove by hand): local-zfs:vm-650-disk-0" in done
+    assert "local-zfs:vm-650-disk-1" in node.files  # the restore itself stands
 
 
 def test_disk_only_adds_the_disks_as_unused(tmp_path):
-    current = {"scsi0": "ZFS:vm-650-disk-0,size=4K"}
+    current = {"scsi0": "local-zfs:vm-650-disk-0,size=4K"}
     node = Node(tmp_path, status="status: running")  # running: it does not matter
     api = API([Guest("650", "vm", "nc", "pve1")], current=current, snapshots=["before"])  # neither do snapshots
     done = _restore(node, api, RestoreRequest("650", disk_only=True))
-    assert done == "VM 650 on pve1: 1 disk(s) added as unused (scsi0 -> ZFS:vm-650-disk-1)"
-    assert node.files["ZFS:vm-650-disk-1"].read_bytes()[: CHUNK] == IMAGE[:CHUNK]
+    assert done == "VM 650 on pve1: 1 disk(s) added as unused (scsi0 -> local-zfs:vm-650-disk-1)"
+    assert node.files["local-zfs:vm-650-disk-1"].read_bytes()[: CHUNK] == IMAGE[:CHUNK]
     assert node.commands[-1] == "qm rescan --vmid 650"  # Proxmox attaches it as unusedN
     # Nothing else changes: no lock, no configuration written, no stop, nothing deleted
     assert not any(c.startswith(("qm set", "printf", "set -C", "pvesm free", "qm status", "qm shutdown"))
@@ -455,10 +455,10 @@ def test_disk_only_adds_the_disks_as_unused(tmp_path):
 
 def test_disk_only_failure_frees_the_new_volumes(tmp_path):
     node = Node(tmp_path, fail=("qm rescan",))
-    api = API([Guest("650", "vm", "nc", "pve1")], current={"scsi0": "ZFS:vm-650-disk-0,size=4K"})
+    api = API([Guest("650", "vm", "nc", "pve1")], current={"scsi0": "local-zfs:vm-650-disk-0,size=4K"})
     with pytest.raises(Exception, match="refused"):
         _restore(node, api, RestoreRequest("650", disk_only=True))
-    assert "pvesm free ZFS:vm-650-disk-1" in node.commands
+    assert "pvesm free local-zfs:vm-650-disk-1" in node.commands
 
 
 def test_disk_only_needs_an_existing_guest(tmp_path):
@@ -479,11 +479,11 @@ def test_start_failure_keeps_the_restored_guest(tmp_path):
     node = Node(tmp_path, fail=("qm start",))
     with pytest.raises(RestoreError, match="VM 901 restored, but it did not start"):
         _restore(node, API(), RestoreRequest("901", start=True))
-    assert "ZFS:vm-901-disk-0" in node.files
+    assert "local-zfs:vm-901-disk-0" in node.files
     assert not any(c.startswith(("pvesm free", "rm -f")) for c in node.commands)  # nothing undone
 
 
-RUNNING = API([Guest("650", "vm", "nc", "pve1")], current={"scsi0": "ZFS:vm-650-disk-0,size=4K"})
+RUNNING = API([Guest("650", "vm", "nc", "pve1")], current={"scsi0": "local-zfs:vm-650-disk-0,size=4K"})
 
 
 def test_overwrite_stops_a_running_guest_only_once_the_disks_are_written(tmp_path):
@@ -495,8 +495,8 @@ def test_overwrite_stops_a_running_guest_only_once_the_disks_are_written(tmp_pat
     assert node.timeouts["qm shutdown 650 --timeout 300"] > 300  # SSH waits longer than Proxmox
     # Locked while its disks are copied (it keeps running), unlocked to be shut down,
     # locked again until the restored configuration replaces it
-    assert c.index("qm set 650 --lock create") < c.index("pvesm alloc ZFS 650 vm-650-disk-1 4")
-    assert c.index("pvesm path ZFS:vm-650-disk-1") < c.index("qm unlock 650") < shutdown
+    assert c.index("qm set 650 --lock create") < c.index("pvesm alloc local-zfs 650 vm-650-disk-1 4")
+    assert c.index("pvesm path local-zfs:vm-650-disk-1") < c.index("qm unlock 650") < shutdown
     relock = len(c) - 1 - c[::-1].index("qm set 650 --lock create")
     config = next(i for i, x in enumerate(c) if x.startswith("printf"))
     assert shutdown < relock < config
@@ -508,13 +508,13 @@ def test_overwrite_stops_hard_when_the_shutdown_fails(tmp_path):
     done = _restore(node, RUNNING, RestoreRequest("650", overwrite=True, start=True))
     assert "stopped for the restore" in done and done.endswith("; started")
     c = node.commands
-    assert c.index("pvesm path ZFS:vm-650-disk-1") < c.index("qm shutdown 650 --timeout 300") < c.index("qm stop 650")
+    assert c.index("pvesm path local-zfs:vm-650-disk-1") < c.index("qm shutdown 650 --timeout 300") < c.index("qm stop 650")
 
 
 def test_overwrite_keeps_the_disks_as_unused_when_the_guest_cannot_be_stopped(tmp_path):
     node = Node(tmp_path, status="status: running", fail=("qm shutdown", "qm stop"))
     with pytest.raises(RestoreError, match="could not be stopped within 2 minutes: not replaced; the restored "
-                                           "disks are attached to it as unused \\(ZFS:vm-650-disk-1\\)"):
+                                           "disks are attached to it as unused \\(local-zfs:vm-650-disk-1\\)"):
         _restore(node, RUNNING, RestoreRequest("650", overwrite=True))
     c = node.commands
     assert c[-1] == "qm rescan --vmid 650"  # the copied disk attached as unusedN
@@ -526,7 +526,7 @@ def test_copied_disks_removed_when_they_cannot_be_attached(tmp_path):
     node = Node(tmp_path, status="status: running", fail=("qm shutdown", "qm stop", "qm rescan"))
     with pytest.raises(RestoreError, match="could not be stopped within 2 minutes: the guest was not changed"):
         _restore(node, RUNNING, RestoreRequest("650", overwrite=True))
-    assert node.commands[-1] == "pvesm free ZFS:vm-650-disk-1"
+    assert node.commands[-1] == "pvesm free local-zfs:vm-650-disk-1"
 
 
 def test_stop_shuts_down_before_the_restore(tmp_path):
@@ -565,12 +565,12 @@ def test_force_stop_fails_when_the_guest_cannot_be_stopped(tmp_path):
 
 
 def test_container_shut_down_with_pct(tmp_path):
-    api = API([Guest("150", "ct", "dns", "pve1")], current={"rootfs": "ZFS:subvol-150-disk-0,size=8G"})
+    api = API([Guest("150", "ct", "dns", "pve1")], current={"rootfs": "local-zfs:subvol-150-disk-0,size=8G"})
     manifest = {
         "source": "c1",
         "guest": {"id": "150", "kind": "ct", "name": "dns", "host": "pve1"},
-        "config": {"hostname": "dns", "rootfs": "ZFS:subvol-150-disk-0,size=8G"},
-        "disks": [{"key": "rootfs", "volume": "ZFS:subvol-150-disk-0", "format": "tar", "size": CHUNK}],
+        "config": {"hostname": "dns", "rootfs": "local-zfs:subvol-150-disk-0,size=8G"},
+        "disks": [{"key": "rootfs", "volume": "local-zfs:subvol-150-disk-0", "format": "tar", "size": CHUNK}],
     }
     node = Node(tmp_path, status="status: running", stops_on=("pct shutdown",))
     _restore(node, api, RestoreRequest("150", overwrite=True, stop="stop"),
@@ -591,7 +591,7 @@ def test_failure_after_the_stop_says_the_guest_stays_stopped(tmp_path, caplog):
         _restore(node, RUNNING, RestoreRequest("650", overwrite=True))
     assert "was stopped for the restore and stays stopped" in caplog.text
     assert node.commands.count("qm unlock 650") == 2  # for the shutdown, then by the undo
-    assert node.commands[-1] == "pvesm free ZFS:vm-650-disk-1"
+    assert node.commands[-1] == "pvesm free local-zfs:vm-650-disk-1"
 
 
 def test_interrupted_restore_unlocks_the_guest_first(tmp_path):
@@ -611,7 +611,7 @@ def test_interrupted_restore_unlocks_the_guest_first(tmp_path):
     with pytest.raises(KeyboardInterrupt):
         _restore(node, RUNNING, RestoreRequest("650", overwrite=True))
     c = node.commands
-    assert c.index("qm unlock 650") < c.index("pvesm free ZFS:vm-650-disk-1")  # unlocked first
+    assert c.index("qm unlock 650") < c.index("pvesm free local-zfs:vm-650-disk-1")  # unlocked first
     assert not any(x.startswith("qm shutdown") for x in c)  # never stopped: the disks were not written
 
 
@@ -669,13 +669,13 @@ def test_failure_frees_the_new_volumes_and_the_reservation(tmp_path):
     node = Node(tmp_path, fail=("mv -f",))  # the configuration cannot be written
     with pytest.raises(Exception, match="refused"):
         _restore(node, API(), RestoreRequest("901"))
-    assert "pvesm free ZFS:vm-901-disk-0" in node.commands
+    assert "pvesm free local-zfs:vm-901-disk-0" in node.commands
     assert "rm -f /etc/pve/nodes/pve1/qemu-server/901.conf" in node.commands
 
 
 def test_failure_unlocks_the_guest_being_replaced(tmp_path):
     node = Node(tmp_path, fail=("pvesm alloc",))
-    current = {"scsi0": "ZFS:vm-650-disk-0,size=4K"}
+    current = {"scsi0": "local-zfs:vm-650-disk-0,size=4K"}
     with pytest.raises(Exception, match="refused"):
         _restore(node, API([Guest("650", "vm", "nc", "pve1")], current=current), RestoreRequest("650", overwrite=True))
     assert node.commands[-1] == "qm unlock 650"
@@ -696,7 +696,7 @@ def test_cancel_stops_and_cleans_up(tmp_path):
     with pytest.raises(RestoreError, match="cancelled"):
         _restore(node, API(), RestoreRequest("901"), disks=[Cancelled("scsi0", IMAGE)], cancel=cancel)
     assert node.sinks[0].closed  # the write on the node stopped
-    assert "pvesm free ZFS:vm-901-disk-0" in node.commands
+    assert "pvesm free local-zfs:vm-901-disk-0" in node.commands
     assert node.commands[-1] == "rm -f /etc/pve/nodes/pve1/qemu-server/901.conf"
 
 
@@ -713,19 +713,19 @@ def test_cancel_before_any_disk_removes_the_reservation(tmp_path):
 def test_container_files_extracted_into_a_new_dataset(tmp_path):
     manifest = {
         "guest": {"id": "150", "kind": "ct", "name": "dns", "host": "pve1"},
-        "config": {"hostname": "dns", "rootfs": "ZFS:subvol-150-disk-1,size=8G"},
-        "disks": [{"key": "rootfs", "volume": "ZFS:subvol-150-disk-1", "format": "tar", "size": 3000}],
+        "config": {"hostname": "dns", "rootfs": "local-zfs:subvol-150-disk-1,size=8G"},
+        "disks": [{"key": "rootfs", "volume": "local-zfs:subvol-150-disk-1", "format": "tar", "size": 3000}],
     }
     archive = os.urandom(3000)
     node = Node(tmp_path)
-    done = _restore(node, API(), RestoreRequest("902"), disks=[MemoryDisk("rootfs", archive, fmt="tar")],
+    done = _restore(node, API(), RestoreRequest("210"), disks=[MemoryDisk("rootfs", archive, fmt="tar")],
                     manifest=manifest)
-    assert done.startswith("CT 902 restored on pve1")
-    assert any(c == f"pvesm alloc ZFS 902 subvol-902-disk-0 {8 << 20} --format subvol" for c in node.commands)
+    assert done.startswith("CT 210 restored on pve1")
+    assert any(c == f"pvesm alloc local-zfs 210 subvol-210-disk-0 {8 << 20} --format subvol" for c in node.commands)
     [sink] = node.sinks
     assert sink.command.startswith("tar --numeric-owner --xattrs") and bytes(sink.data) == archive
-    assert "/etc/pve/nodes/pve1/lxc/902.conf" in node.commands[-1]
-    assert "rootfs: ZFS:subvol-902-disk-0,size=8G" in node.commands[-1]
+    assert "/etc/pve/nodes/pve1/lxc/210.conf" in node.commands[-1]
+    assert "rootfs: local-zfs:subvol-210-disk-0,size=8G" in node.commands[-1]
 
 
 # --------------------------------------------------------------------------- from the repository
@@ -751,7 +751,7 @@ def test_restore_reads_the_backup_from_the_repository(tmp_path):
     with pytest.raises(Exception, match="comes from source c1"):
         other = _platform(node, API())
         other.name = "c2"
-        restore_guest(other, repo, "c1/vm/650/2026-11-21T10-00-00Z", RestoreRequest("902"))
+        restore_guest(other, repo, "c1/vm/650/2026-11-21T10-00-00Z", RestoreRequest("210"))
 
 
 def test_guest_id_asked_on_a_terminal(monkeypatch):
