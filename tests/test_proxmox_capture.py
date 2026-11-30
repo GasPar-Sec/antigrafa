@@ -613,8 +613,18 @@ def test_zfs_dataset_is_scanned_file_by_file_on_the_node():
     # the script, compressed in base64 after its loader (see filescan.NODE_LOADER)
     assert argv[10:12] == [filescan.NODE_LOADER, filescan.NODE_PAYLOAD] and sent == b"ref"
     assert argv[12:] == ["4194304", "1048576", "/rpool/data/subvol-101-disk-0/.zfs/snapshot/snap1", "-", "full"]
-    assert src.reopener(4 * 1024 * 1024) is None  # a scan never starts mid-way on a new connection
+    assert src.reopener(4 * 1024 * 1024) is None  # a scan starts again through open_scan(after=...)
     assert src.reader_marker() == ".zfs/snapshot/snap1" and src.reader_marker() in cmd
+
+
+def test_zfs_dataset_scan_starts_again_after_a_path():
+    ssh, src = _dataset()
+    src.prepare()
+    src.open_scan(b"ref", 4 * 1024 * 1024, after=b"var/lib")
+    cmd, sent = ssh.streams[-1]
+    # the path in hex (any byte goes through), the whole reference again
+    assert shlex.split(cmd)[-2:] == [b"var/lib".hex(), "meta"] and sent == b"ref"
+    assert src.reader_marker() in cmd  # stopped by the same marker as the first connection
 
 
 def test_zfs_dataset_read_live_is_stopped_by_its_own_marker():

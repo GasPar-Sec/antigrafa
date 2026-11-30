@@ -104,10 +104,12 @@ class DiskSource(ABC):
         """A file tree that the host can scan file by file (``open_scan``), after ``prepare``."""
         return False
 
-    def open_scan(self, reference: bytes, chunk_size: int, full: bool = False) -> Stream:
+    def open_scan(self, reference: bytes, chunk_size: int, full: bool = False, after: bytes = b"") -> Stream:
         """Scan the file tree on the host against ``reference`` (the previous catalog, see
         ``antigrafa.filescan``): only the files that changed are read and sent. ``full``:
-        every file is read, none taken as unchanged."""
+        every file is read, none taken as unchanged. ``after``: only the paths after this
+        one (a new connection, see ``antigrafa.reconnect.ReconnectingScan``); its streams
+        then also have ``kill()`` and ``close(abort)``."""
         raise PlatformError(f"{self.key}: this disk is not a file tree")
 
     def open_hashed_stream(self, reference: list[bytes], chunk_size: int) -> Stream | None:

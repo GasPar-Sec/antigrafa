@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 from test_jobs import FakeStream, MemoryPlatform
+from test_reconnect import Stalling
 from test_treestore import _gnu_tar, _snapshot, _write
 
 from antigrafa import cli, filescan, filetree, jobs, restore
@@ -39,6 +40,7 @@ class TreeDisk(DiskSource):
     def __init__(self, root, scan=True):
         self.key, self.volume, self.root, self.scan = "rootfs", "memory:subvol-7-disk-0", root, scan
         self.scans = []  # the ``full`` flag of each scan
+        self.afters = []  # where each scan starts (b"": the start)
         self.answer = None  # replaces what the script answers
         self.tar = b"a tar archive " * 1000
 
@@ -51,13 +53,18 @@ class TreeDisk(DiskSource):
     def open_stream(self):
         return FakeStream(self.tar)
 
-    def open_scan(self, reference, chunk_size, full=False):
+    def open_scan(self, reference, chunk_size, full=False, after=b""):
         self.scans.append(full)
+        self.afters.append(after)
         if self.answer is not None:
             return FakeStream(self.answer)
+        return FakeStream(self.run_scan(reference, chunk_size, full, after))
+
+    def run_scan(self, reference, chunk_size, full=False, after=b""):
+        """What the node script answers, run here."""
         argv = [sys.executable, "-c", filescan.NODE_SCRIPT, str(chunk_size), str(filetree.SMALL), str(self.root),
-                "-", "full" if full else "meta"]
-        return FakeStream(subprocess.run(argv, input=reference, capture_output=True, check=True).stdout)
+                after.hex() or "-", "full" if full else "meta"]
+        return subprocess.run(argv, input=reference, capture_output=True, check=True).stdout
 
 
 @pytest.fixture
@@ -160,6 +167,41 @@ def test_a_container_backed_up_file_by_file_comes_back_through_the_restore(repo,
     assert entry["size"] == result.disks[0].size == sum(f.stat().st_size for f in files)
     assert disk.scans == [True]
     assert "every file read: no previous backup" in caplog.text
+    _check_restore(_archive(repo), tree, tmp_path)
+
+
+class CollapsingTreeDisk(TreeDisk):
+    """The first scan stops in the middle of a large file, then waits (a collapsed connection)."""
+
+    def open_scan(self, reference, chunk_size, full=False, after=b""):
+        if self.afters:
+            return super().open_scan(reference, chunk_size, full, after)
+        self.scans.append(full)
+        self.afters.append(after)
+        wire = self.run_scan(reference, chunk_size, full)
+        self.first = Stalling(wire[: wire.index(b"var/lib/db.bin") + MiB + MiB // 2])
+        return self.first
+
+
+def test_a_scan_that_collapses_goes_on_after_the_last_file_received(repo, tree, tmp_path, clock, caplog):
+    other = Repository(TargetConfig(name="u", path=str(tmp_path / "other")))
+    other.open()
+    _backup(other, TreeDisk(tree))  # the same tree, never cut
+
+    disk = CollapsingTreeDisk(tree)
+    with caplog.at_level(logging.WARNING, logger="antigrafa.reconnect"):
+        result = _backup(repo, disk, stream_window_s=0.2)
+
+    assert disk.afters == [b"", b"var/lib"]  # db.bin, cut short, sent again whole
+    assert disk.first.killed.is_set() and disk.first.closed is True
+    assert result.disks[0].stats.reconnects == 1
+    assert "new connection after var/lib (1/5)" in caplog.text
+    _, _, entry = _latest(repo)
+    _, _, expected = _latest(other)
+    assert entry["files"]["files_read"] == expected["files"]["files_read"]  # db.bin counted once
+    # The same catalog, in the same chunks, as a scan never cut
+    assert read_dynamic_index(repo.resolve(repo.list_snapshots()[-1][0]) / entry["index"]) == \
+        read_dynamic_index(other.resolve(other.list_snapshots()[-1][0]) / expected["index"])
     _check_restore(_archive(repo), tree, tmp_path)
 
 
@@ -306,7 +348,7 @@ def test_a_disk_that_is_not_a_file_tree_cannot_be_scanned():
 
 
 def test_container_options_are_checked():
-    assert Tuning().container_format == "tar" and Tuning().container_full_read_days == 30
+    assert Tuning().container_format == "files" and Tuning().container_full_read_days == 30
     with pytest.raises(ConfigError, match="container_format must be 'tar' or 'files'"):
         build_section(Tuning, {"container_format": "zip"}, "tuning")
     for days in (-1, True, 1.5):

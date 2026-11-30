@@ -84,8 +84,9 @@ class Tuning:
     stream_window_s: float = 60
     stream_max_reconnects: int = 5  # per disk
     # Containers on ZFS: "tar" (one archive cut into chunks) or "files" (each file on its
-    # own, only the changed ones read on the node; see ``filescan``)
-    container_format: str = "tar"
+    # own, only the changed ones read on the node; see ``filescan``). "files" needs
+    # python3 on the node (``remote_hash``): without it, "tar"
+    container_format: str = "files"
     container_full_read_days: int = 30  # "files": every file read again after that; 0 = never
 
     def __post_init__(self) -> None:

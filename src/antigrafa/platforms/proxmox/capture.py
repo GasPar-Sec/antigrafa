@@ -563,11 +563,11 @@ class ZfsDatasetSource(_ZfsSnapshots, VolumeSource):
     def can_scan_files(self) -> bool:
         return self.remote_hash and bool(self.snapdir)  # remote_hash: python3 on the node
 
-    def open_scan(self, reference: bytes, chunk_size: int, full: bool = False) -> RemoteStream:
+    def open_scan(self, reference: bytes, chunk_size: int, full: bool = False, after: bytes = b"") -> RemoteStream:
         if not self.snapdir:
             raise RuntimeError("prepare() must be called first")
-        self._read = "files"  # never opened again mid-way (reopener)
-        command = scan_command(self.snapdir, chunk_size, full=full, prefix=self.prefix)
+        self._read = "files"  # opened again by open_scan(after=...), not by reopener
+        command = scan_command(self.snapdir, chunk_size, after=after, full=full, prefix=self.prefix)
         return self._opened(self.ssh.stream(command, input=reference))
 
     def reopener(self, chunk_size: int) -> Callable[[int], RemoteStream] | None:

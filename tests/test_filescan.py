@@ -103,7 +103,9 @@ def test_a_second_scan_without_change_reads_no_file(tmp_path):
 
     assert second == first
     assert set(codes.values()) == {"U"} and len(codes) == len(first)
-    assert stats == ScanStats(entries=len(first), files_reused=len(first))  # 0 file read, 0 byte sent
+    unchanged = sum(e.size for e in first if e.kind == "f")  # their data not sent
+    assert stats == ScanStats(entries=len(first), files_reused=len(first), unchanged_bytes=unchanged)
+    assert unchanged and stats.files_read == stats.bytes_read == stats.sent_bytes == 0
     assert len(store) == chunks
 
 
@@ -199,6 +201,24 @@ def test_a_scan_cut_short_goes_on_after_the_last_path_received(tmp_path):
 
     assert got == expected
     _check_contents(tmp_path, got, store)
+    # big.bin, read on both connections, is one file read
+    assert tree.stats.files_read == sum(e.kind == "f" for e in expected)
+
+
+def test_unchanged_files_are_credited_as_they_are_taken(tmp_path):
+    _sample_tree(tmp_path)
+    first, _, _ = _backup(tmp_path, Store())
+    _write(tmp_path / "etc" / "hostname", b"changed\n")
+
+    credited = []
+    tree = TreeMerge(first, Store().put, SMALL, PACK)
+    entries = list(tree.feed(read_records(io.BytesIO(_scan(tmp_path, first))), credit=credited.append))
+    entries += tree.finish()
+
+    unchanged = [e for e in first if e.kind == "f" and e.path != b"etc/hostname"]
+    assert sorted(credited) == sorted(e.size for e in unchanged if e.size)  # one by one, as taken
+    assert sum(credited) == tree.stats.unchanged_bytes
+    assert b"etc/hostname" in [e.path for e in entries]
 
 
 def test_scan_command_runs_the_script_with_its_arguments():

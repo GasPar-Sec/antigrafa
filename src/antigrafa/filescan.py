@@ -20,8 +20,8 @@ Paths that are gone are not sent. ``TreeMerge`` takes the records and the previo
 ``treestore.build_entries`` does: large files in chunks of their own, small ones in packs.
 
 A read cut short starts again on a new connection after the last path received whole
-(``after``): ``TreeMerge`` keeps its state between connections, and an entry is only taken
-once its last record arrived.
+(``after``, see ``reconnect.ReconnectingScan``): ``TreeMerge`` keeps its state between
+connections, and an entry is only taken once its last record arrived.
 
 Wire format (integers big-endian; ``blob`` = length (4) + bytes)::
 
@@ -47,7 +47,7 @@ import shlex
 import struct
 import zlib
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -385,6 +385,7 @@ class ScanStats:
     files_reused: int = 0  # entries taken unchanged from the previous catalog
     bytes_read: int = 0  # file data the node read (holes not counted)
     sent_bytes: int = 0  # file data that crossed the network
+    unchanged_bytes: int = 0  # size of the files whose data the node did not send (U, M)
     chunks: int = 0  # new content chunks given to ``put`` (packs included)
     packs: int = 0
 
@@ -428,9 +429,14 @@ class TreeMerge:
         self.queue: deque[Entry] = deque()
         self.last_path = b""
 
-    def feed(self, records: Iterable[tuple]) -> Iterator[Entry]:
+    def feed(self, records: Iterable[tuple], credit: Callable[[int], None] | None = None) -> Iterator[Entry]:
+        """``credit(n)``: told the size of the files whose data the node did not need to
+        send, as each one is taken (``reconnect.Meter.credit``)."""
         for record in records:
+            unchanged = self.stats.unchanged_bytes
             entry = self._entry(record)
+            if credit is not None and self.stats.unchanged_bytes > unchanged:
+                credit(self.stats.unchanged_bytes - unchanged)
             self.last_path = entry.path
             self.stats.entries += 1
             self.queue.append(entry)
@@ -449,6 +455,8 @@ class TreeMerge:
             if entry is None:
                 raise ScanError(f"{record[1]!r}: unchanged for the node, but not in the previous catalog")
             self.stats.files_reused += 1
+            if entry.kind == FILE:
+                self.stats.unchanged_bytes += entry.size
             return entry
         entry = record[1]
         if code == "M":
@@ -459,20 +467,23 @@ class TreeMerge:
                 entry.extents = list(before.extents)
                 self.stats.files_read += 1
                 self.stats.bytes_read += entry.stored
+                self.stats.unchanged_bytes += entry.size
             return entry
-        self.stats.files_read += 1
+        self._file(entry, record[2])
+        self.stats.files_read += 1  # once whole: a file cut short is read again, counted once
+        return entry
+
+    def _file(self, entry: Entry, pieces: Iterable[Piece]) -> None:
         if entry.size < self.small:
             # Whole before it goes into a pack: a connection cut in the middle leaves nothing
-            pieces = list(record[2])
-            self._pack(entry, pieces)
+            self._pack(entry, list(pieces))
         else:
-            for piece in record[2]:
+            for piece in pieces:
                 self._count(piece)
                 if piece.data is not None:
                     self.put(piece.digest, piece.data)
                     self.stats.chunks += 1
                 entry.extents.append(Extent(piece.offset, piece.length, piece.digest))
-        return entry
 
     def _pack(self, entry: Entry, pieces: list[Piece]) -> None:
         if not self.packer.fits(entry.size):

@@ -43,7 +43,7 @@ from .pipeline import ChunkWriter, StreamStats, backup_records, raw_records
 from .treestore import load_catalog, store_catalog
 from .platforms.base import DiskSource, Guest, Platform
 from .progress import Progress, human_bytes
-from .reconnect import ReconnectingReader, StreamWatch
+from .reconnect import Meter, ReconnectingReader, ReconnectingScan, StreamWatch
 from .targets import Repository
 
 log = logging.getLogger(__name__)
@@ -431,21 +431,30 @@ class BackupRunner:
                          pack_size=self.chunk_size, stats=scan)
         size = 0
         start = time.monotonic()
+        # A collapsed stream: the scan starts again after the last path received whole
+        reader = ReconnectingScan(
+            lambda after: src.open_scan(reference, self.chunk_size, full, after=after),
+            self.watch, f"{g.label}: {src.key}",
+        )
+
+        def feed(stream: Meter):
+            # An unchanged file arrived all the same: a scan of them is not a slow stream
+            return tree.feed(read_scan(stream), credit=stream.credit)
 
         def entries():
             nonlocal size
             read = 0
-            with src.open_scan(reference, self.chunk_size, full) as stream:
-                for batch in (tree.feed(read_scan(stream.stdout)), tree.finish()):
-                    for entry in batch:
-                        if scan.bytes_read > read:  # what the node read, for its load
-                            throttle.consume(scan.bytes_read - read)
-                            read = scan.bytes_read
-                        if entry.kind == FILE:
-                            size += entry.size
-                            task.advance(entry.size)
-                        self._check_cancel()
-                        yield entry
+            merged = reader.items(feed, lambda: tree.last_path)
+            for batch in (merged, tree.finish()):
+                for entry in batch:
+                    if scan.bytes_read > read:  # what the node read, for its load
+                        throttle.consume(scan.bytes_read - read)
+                        read = scan.bytes_read
+                    if entry.kind == FILE:
+                        size += entry.size
+                        task.advance(entry.size)
+                    self._check_cancel()
+                    yield entry
 
         with task:
             self._check_cancel()
@@ -460,11 +469,15 @@ class BackupRunner:
         stats.bytes_read, stats.sent_bytes = scan.bytes_read, scan.sent_bytes
         stats.chunks = stats.new_chunks + stats.reused_chunks
         stats.elapsed = time.monotonic() - start
+        stats.reconnects = reader.reconnects
+        again = ""
+        if reader.reconnects:
+            again = f", {reader.reconnects} new connection{'s' if reader.reconnects > 1 else ''}"
         log.info(
             "%s: %s: %d entries, %d files read, %d unchanged, %.0f MiB read in %.0f s, %.0f MiB sent, "
-            "%d new chunks",
+            "%d new chunks%s",
             g.label, src.key, scan.entries, scan.files_read, scan.files_reused, scan.bytes_read / MiB,
-            stats.elapsed, scan.sent_bytes / MiB, stats.new_chunks,
+            stats.elapsed, scan.sent_bytes / MiB, stats.new_chunks, again,
         )
         warning = _shrunk(src.key, previous, scan.entries, size)
         if warning:
