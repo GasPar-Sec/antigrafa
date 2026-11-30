@@ -417,3 +417,62 @@ def test_restore_of_a_hard_link_alone_gives_the_file(repo, tree, tmp_path, clock
     with tarfile.open(out) as t:
         link = t.getmember("./www/db.lnk")
         assert link.isfile() and t.extractfile(link).read() == (tree / "var" / "lib" / "db.bin").read_bytes()
+
+
+# --------------------------------------------------------------------------- a tree that shrank
+
+
+@pytest.fixture
+def small_limits(monkeypatch):
+    """The warning from the first entry and byte, for trees of a few files."""
+    monkeypatch.setattr(jobs, "SHRINK_MIN_ENTRIES", 1)
+    monkeypatch.setattr(jobs, "SHRINK_MIN_BYTES", 1)
+
+
+def test_a_tree_much_smaller_than_the_previous_backup_is_warned(repo, tree, clock, caplog, small_limits):
+    # Seen on a node: a walk that entered no directory gave 22 entries instead of 50 444, "OK"
+    _backup(repo, TreeDisk(tree))
+    _, _, before = _latest(repo)
+    for name in ("etc", "var"):
+        shutil.rmtree(tree / name)
+    with caplog.at_level(logging.WARNING):
+        result = _backup(repo, TreeDisk(tree), full_read=True)
+    assert result.ok  # kept: a container may really have been emptied
+    _, _, entry = _latest(repo)
+    assert entry["files"]["entries"] < before["files"]["entries"] * jobs.SHRINK_RATIO
+    assert "less than half of the previous backup" in entry["warning"]
+    assert f"{entry['files']['entries']} entries instead of {before['files']['entries']}" in entry["warning"]
+    assert "of files instead of" in entry["warning"]
+    assert "rootfs: less than half of the previous backup" in caplog.text
+    # not counted as the full read it was asked to be: the next one is not put off
+    assert entry["full_read"] == before["full_read"]
+
+
+def test_a_tree_that_did_not_shrink_has_no_warning(repo, tree, clock, caplog, small_limits):
+    _backup(repo, TreeDisk(tree))
+    _write(tree / "etc" / "new.conf", b"x")
+    with caplog.at_level(logging.WARNING):
+        _backup(repo, TreeDisk(tree))
+    _, _, entry = _latest(repo)
+    assert "warning" not in entry and "less than half" not in caplog.text
+
+
+def test_a_tree_smaller_than_the_tar_archive_before_is_warned(repo, tree, clock, small_limits):
+    disk = TreeDisk(tree, scan=False)
+    disk.tar = b"a tar archive " * (1024 * 1024)  # 14 MiB, the tree about 2 MiB
+    _backup(repo, disk)
+    _backup(repo, TreeDisk(tree))
+    _, _, entry = _latest(repo)
+    assert "of files instead of 14.0 MiB" in entry["warning"] and "entries instead of" not in entry["warning"]
+
+
+def test_the_warning_needs_a_previous_backup_of_the_disk_that_was_large_enough():
+    big = {"disks": [{"key": "rootfs", "size": 10 * jobs.SHRINK_MIN_BYTES, "files": {"entries": 10 * jobs.SHRINK_MIN_ENTRIES}}]}
+    assert "entries instead of" in jobs._shrunk("rootfs", big, 22, 10 * jobs.SHRINK_MIN_BYTES)
+    assert jobs._shrunk("rootfs", big, 9 * jobs.SHRINK_MIN_ENTRIES, 9 * jobs.SHRINK_MIN_BYTES) == ""
+    assert jobs._shrunk("mp0", big, 0, 0) == ""  # no previous backup of this disk
+    assert jobs._shrunk("rootfs", None, 0, 0) == ""
+    small = {"disks": [{"key": "rootfs", "size": jobs.SHRINK_MIN_BYTES - 1, "files": {"entries": jobs.SHRINK_MIN_ENTRIES - 1}}]}
+    assert jobs._shrunk("rootfs", small, 0, 0) == ""  # a small tree may halve
+    odd = {"disks": [{"key": "rootfs", "size": "big", "files": []}, "not a disk"]}
+    assert jobs._shrunk("rootfs", odd, 0, 0) == ""

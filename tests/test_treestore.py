@@ -448,3 +448,36 @@ def test_extended_attributes_that_cannot_be_read(monkeypatch, tmp_path):
     assert filetree.read_xattrs(os.fsencode(tmp_path)) == {b"user.kept": b"v"}
     monkeypatch.delattr(filetree.os, "listxattr")
     assert filetree.read_xattrs(os.fsencode(tmp_path)) == {}
+
+
+def test_a_snapshot_mounted_when_first_read_is_walked_whole(tmp_path, monkeypatch):
+    # ZFS mounts .zfs/snapshot/<name> when it is first read. Before that, its lstat gives
+    # the device of the automount point (seen on a node: 47, then 142 for the root and
+    # everything in it): taken then, the walk entered no directory and gave 22 entries.
+    _write(tmp_path / "etc" / "hostname", b"ct")
+    _write(tmp_path / "usr" / "bin" / "tool", b"x")
+    root = os.fsencode(tmp_path)
+    real_lstat, real_listdir = os.lstat, os.listdir
+    mounted = []
+
+    class Unmounted:
+        def __init__(self, st):
+            self._st = st
+            self.st_dev = st.st_dev + 1
+
+        def __getattr__(self, name):
+            return getattr(self._st, name)
+
+    def listdir(path):
+        if os.fsencode(path) == root:
+            mounted.append(True)
+        return real_listdir(path)
+
+    def lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        return Unmounted(st) if os.fsencode(path) == root and not mounted else st
+
+    monkeypatch.setattr(filetree.os, "listdir", listdir)
+    monkeypatch.setattr(filetree.os, "lstat", lstat)
+    paths = [n.path for n in filetree.walk(tmp_path, CHUNK, SMALL)]
+    assert paths == [b".", b"etc", b"etc/hostname", b"usr", b"usr/bin", b"usr/bin/tool"]

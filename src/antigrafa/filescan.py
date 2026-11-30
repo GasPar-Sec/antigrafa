@@ -42,8 +42,10 @@ Wire format (integers big-endian; ``blob`` = length (4) + bytes)::
 
 from __future__ import annotations
 
+import base64
 import shlex
 import struct
+import zlib
 from collections import deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -218,6 +220,16 @@ if __name__ == "__main__":
 
 NODE_SCRIPT = Path(filetree.__file__).read_text(encoding="utf-8") + _SCAN
 
+# What python3 -c runs: a loader without any quote, and the script compressed in base64 as
+# its first argument: besides the quotes around the loader, the command holds only
+# letters, digits, spaces and "+/=();,._".
+# Given as text (13 KB of quotes, backslashes and newlines), the script reached the node
+# damaged through Git's ssh on Windows ("unexpected EOF while looking for matching `'")
+# while Windows' own OpenSSH passed it unchanged. The loader takes its argument out of
+# sys.argv and runs the script as the main module: sys.argv is then what it always was.
+NODE_LOADER = "import sys,base64,zlib;exec(zlib.decompress(base64.b64decode(sys.argv.pop(1))))"
+NODE_PAYLOAD = base64.b64encode(zlib.compress(NODE_SCRIPT.encode("utf-8"), 9)).decode("ascii")
+
 
 class ScanError(Exception):
     """The answer of the node is not a valid scan, or the node could not read a file."""
@@ -232,7 +244,7 @@ def scan_command(
     read, none taken as unchanged (the periodic full read).
     """
     args = [str(int(chunk_size)), str(int(small)), shlex.quote(root), after.hex() or "-", "full" if full else "meta"]
-    return f"{prefix}python3 -c {shlex.quote(NODE_SCRIPT)} {' '.join(args)}"
+    return f"{prefix}python3 -c {shlex.quote(NODE_LOADER)} {NODE_PAYLOAD} {' '.join(args)}"
 
 
 def _blob(value: bytes) -> bytes:

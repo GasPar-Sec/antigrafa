@@ -42,7 +42,7 @@ from .delta import read_records
 from .pipeline import ChunkWriter, StreamStats, backup_records, raw_records
 from .treestore import load_catalog, store_catalog
 from .platforms.base import DiskSource, Guest, Platform
-from .progress import Progress
+from .progress import Progress, human_bytes
 from .reconnect import ReconnectingReader, StreamWatch
 from .targets import Repository
 
@@ -54,6 +54,34 @@ T = TypeVar("T")
 
 # Phases of a guest backup, in order (keys of GuestResult.timings)
 PHASES = ("wait", "prepare", "snapshot", "transfer", "cleanup", "flush")
+
+# A container read file by file whose tree is less than SHRINK_RATIO of the previous
+# backup's (entries or bytes) gets a warning: a walk that missed most of the tree once gave
+# a backup of 22 entries instead of 50 444, "OK". Only above these sizes, where a tree
+# that halves is not just a small one changing.
+SHRINK_RATIO = 0.5
+SHRINK_MIN_ENTRIES = 1000
+SHRINK_MIN_BYTES = 64 * 1024 * 1024
+
+
+def _shrunk(key: str, previous: dict | None, entries: int, size: int) -> str:
+    """Why a tree read file by file looks much smaller than in the previous backup ("": it
+    does not). ``previous``: its manifest; a disk in tar format there has a size, no entries."""
+    disks = previous.get("disks") if isinstance(previous, dict) else None
+    old = next((d for d in disks or () if isinstance(d, dict) and d.get("key") == key), None)
+    if old is None:
+        return ""
+    files = old.get("files")
+    old_entries = files.get("entries") if isinstance(files, dict) else None
+    old_size = old.get("size")
+    why = []
+    if isinstance(old_entries, int) and old_entries >= SHRINK_MIN_ENTRIES and entries < old_entries * SHRINK_RATIO:
+        why.append(f"{entries} entries instead of {old_entries}")
+    if isinstance(old_size, int) and old_size >= SHRINK_MIN_BYTES and size < old_size * SHRINK_RATIO:
+        why.append(f"{human_bytes(size)} of files instead of {human_bytes(old_size)}")
+    if not why:
+        return ""
+    return f"less than half of the previous backup ({', '.join(why)}): check that the whole tree was read"
 
 
 class BackupError(Exception):
@@ -438,7 +466,13 @@ class BackupRunner:
             g.label, src.key, scan.entries, scan.files_read, scan.files_reused, scan.bytes_read / MiB,
             stats.elapsed, scan.sent_bytes / MiB, stats.new_chunks,
         )
+        warning = _shrunk(src.key, previous, scan.entries, size)
+        if warning:
+            log.warning("%s: %s: %s", g.label, src.key, warning)
+            full = False  # not a full read to count on: the next one is not put off
         extra = {"files": dataclasses.asdict(scan), "full_read": now.isoformat() if full else last_full}
+        if warning:
+            extra["warning"] = warning
         return DiskResult(key=src.key, volume=src.volume, format="files", size=size, stats=stats, extra=extra,
                           index=index)
 

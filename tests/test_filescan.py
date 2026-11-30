@@ -4,12 +4,15 @@ The script is run for real, locally, on a tree (as on the node, through python3)
 its error paths are run in-process, to make a read fail.
 """
 
+import base64
 import errno
 import io
 import os
 import shlex
+import string
 import subprocess
 import sys
+import zlib
 from types import SimpleNamespace
 
 import pytest
@@ -202,11 +205,33 @@ def test_scan_command_runs_the_script_with_its_arguments():
     cmd = scan_command("/rpool/data/subvol-101-disk-0/.zfs/snapshot/s 1", CHUNK, SMALL, after=b"var/log",
                        full=True, prefix="nice -n 19 ")
     argv = shlex.split(cmd)
-    assert argv[:5] == ["nice", "-n", "19", "python3", "-c"]
-    assert argv[5] == filescan.NODE_SCRIPT  # the script reaches python3 unchanged
-    assert argv[6:] == [str(CHUNK), str(SMALL), "/rpool/data/subvol-101-disk-0/.zfs/snapshot/s 1",
+    assert argv[:6] == ["nice", "-n", "19", "python3", "-c", filescan.NODE_LOADER]
+    # the script reaches python3 unchanged, compressed in base64 as the loader's argument
+    assert zlib.decompress(base64.b64decode(argv[6])).decode() == filescan.NODE_SCRIPT
+    assert argv[7:] == [str(CHUNK), str(SMALL), "/rpool/data/subvol-101-disk-0/.zfs/snapshot/s 1",
                         b"var/log".hex(), "full"]
     assert shlex.split(scan_command("/r", CHUNK))[-2:] == ["-", "meta"]
+
+
+def test_scan_command_has_nothing_a_command_line_could_rewrite():
+    # Sent as text, the script reached the node damaged through Git's ssh on Windows
+    cmd = scan_command("/rpool/data/subvol-101-disk-0/.zfs/snapshot/s", CHUNK)
+    loader = shlex.quote(filescan.NODE_LOADER)
+    assert loader.startswith("'") and "'" not in loader[1:-1] and '"' not in cmd
+    rest = cmd.replace(loader, "")
+    assert set(rest) <= set(string.ascii_letters + string.digits + "+/=_.- ")
+    assert chr(10) not in cmd and chr(92) not in cmd  # no newline, no backslash
+    assert len(cmd) < len(filescan.NODE_SCRIPT)
+
+
+def test_scan_command_runs_as_sent(tmp_path):
+    # The command as the node gets it, with this Python in place of python3
+    _write(tmp_path / "etc" / "hostname", b"ct")
+    argv = shlex.split(scan_command(str(tmp_path), CHUNK, SMALL))
+    assert argv[0] == "python3"
+    proc = subprocess.run([sys.executable] + argv[1:], input=encode_reference([]), capture_output=True, check=False)
+    assert proc.returncode == 0, proc.stderr.decode()
+    assert _codes(proc.stdout) == {b".": "M", b"etc": "M", b"etc/hostname": "FD"}
 
 
 # --------------------------------------------------------------------------- read errors on the node

@@ -178,6 +178,10 @@ def walk(root: str | bytes, chunk_size: int, small: int = SMALL) -> Iterator[Nod
     Read each node's ``pieces()`` (or not) before asking for the next node.
     """
     root = os.fsencode(root)
+    # List the root before its lstat: a ZFS snapshot (.zfs/snapshot/<name>) is mounted
+    # when first read, and before that its lstat gives the device of the automount point.
+    # Taken then, root_dev would match no directory of the snapshot: not one entered.
+    top_names = sorted(os.listdir(root))
     st = os.lstat(root)
     root_dev = st.st_dev
     first_path: dict[tuple[int, int], bytes] = {}  # (dev, inode) -> path holding the content
@@ -202,7 +206,7 @@ def walk(root: str | bytes, chunk_size: int, small: int = SMALL) -> Iterator[Nod
     if top is None or top.kind != "d":
         raise NotADirectoryError(f"{root!r} is not a directory")
     yield top
-    stack: list[tuple[bytes, Iterator[bytes]]] = [(b"", iter(sorted(os.listdir(root))))]
+    stack: list[tuple[bytes, Iterator[bytes]]] = [(b"", iter(top_names))]
     while stack:
         prefix, names = stack[-1]
         name = next(names, None)
