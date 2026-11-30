@@ -71,6 +71,42 @@ the bottleneck can be the read on the node, the network or the destination.
 - [ ] A command to remove the bases of a guest, before a Proxmox rollback to an older
       snapshot (refused while a base exists)
 
+## Containers file by file
+
+A container on ZFS was backed up as one `tar` stream cut in fixed chunks: a file that
+grows shifts everything after it, and the node reads the whole container every time. With
+`container_format = "files"`, each file is cut on its own and the node reads only the
+files that changed.
+
+- [x] Step 1: format and restore. A catalog of the entries (chunked, dynamic index
+      `.didx`); small files in packs, large ones in 4 MiB chunks aligned to the file;
+      restore rebuilds a tar (pax, xattrs, ACLs, sparse files, hard links) for the same
+      `tar -x`
+- [x] Step 2: the script on the node walks the snapshot (`lstat`, one file system) and
+      opens only the files whose inode, size, mtime or ctime changed
+- [x] Step 3: `container_format` option; `list`, `verify`, `restore` (`--path` for one file
+      or directory) and `restore-guest` read both formats; full read every
+      `container_full_read_days` (30) or on demand. Checked on a real Proxmox node: a
+      container of about 50,000 entries read whole the first time, 1 file the next one;
+      restored to a new container, identical file by file
+- [ ] Step 4: the changed paths from `zfs diff` (no walk of the whole tree, useful beyond a
+      few hundred thousand files)
+  - [ ] Keep the last snapshot of the dataset as the base of the next backup, as
+        `incremental` does for zvols (costs space on the source pool)
+  - [ ] `zfs diff -FH base@ new@`: read and send only the paths it lists; copy every other
+        entry from the previous catalog
+  - [ ] Renamed files recognized by their inode: nothing read again
+  - [ ] Back to the full walk at the slightest anomaly: base missing or not the one of
+        the previous backup, `zfs diff` error, unexpected line; the reason in the log
+  - [ ] Tests: the real `zfs diff` output parsed (renames, deletions, odd names); check
+        on a real node that the catalog equals the one from a full walk
+- [x] A new connection when the read collapses (`stream_min_mib_s`): the script started
+      again after the last path received whole; unchanged files count as received, so a
+      scan that sends little is not taken for a collapsed one
+- [x] "files" format by default (`container_format = "tar"` to keep the archive); the
+      first backup after "tar" ones reads every file once
+- [ ] Web interface: restore one file or directory of a container
+
 ## Source load: measure what the guests feel
 
 Today the read throttle (`SourceThrottle`) follows one number: the node's iowait (`wait`
@@ -132,13 +168,16 @@ it took `ps`, `zpool iostat`, `iostat` and `ss` on three machines.
       suspend, like vzdump's `suspend` mode)
 - [x] `snapshot_mode` per guest (`[source.<name>.guests.<id>]`), and `"auto"`: the best
       way for each guest (Proxmox snapshot, storage snapshot, then QEMU)
-- [ ] Storage snapshots: lock the guest in Proxmox during the backup (`lock=backup`, like
-      vzdump), so that a disk cannot be moved or deleted meanwhile
+- [x] Every mode: the guest locked in Proxmox during its backup (`lock: backup`, like
+      vzdump), so that a disk cannot be moved, rolled back or deleted meanwhile
 - [ ] Repair: `verify` removes a damaged chunk and the next backup sends it again (with
       `remote_hash`, a chunk unchanged on the source is never sent again, so a chunk
       damaged at the destination stays damaged until then)
 - [ ] Retention (prune) and garbage collection of orphaned chunks
-- [ ] Content-defined chunking (CDC) for container tar archives
+- [ ] Content-defined chunking (CDC) for container tar archives (or the "files" format
+      below: each file cut on its own, so a change shifts nothing outside it)
+- [x] Containers on ZFS backed up file by file (`container_format = "files"`), see
+      [Containers file by file](#containers-file-by-file)
 - [ ] qcow2 (through `qemu-nbd` on the snapshot)
 - [ ] Automatic abort when the snapshot grows too large on the source storage
 - [x] Web interface (HTTPS, login): start, follow and cancel backups

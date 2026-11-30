@@ -20,6 +20,9 @@ A container's tar archive is made again by the new connection, not read from a f
 image. Two runs give the same archive, but that is checked (``check``): the new stream
 starts one chunk earlier, and that chunk must be the one already received. If not, the
 disk fails (``ResumeMismatch``) rather than mix two different archives.
+
+A container read file by file (``filescan``) has no chunk numbers: ``ReconnectingScan``
+starts the scan again after the last path received whole.
 """
 
 from __future__ import annotations
@@ -30,7 +33,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TypeVar
 
 from .delta import NOT_READ
 from .progress import human_bytes
@@ -41,6 +44,7 @@ MiB = 1024 * 1024
 
 # (digest, data, length) of one chunk, as ``pipeline.backup_records`` takes them
 Record = tuple[bytes, Any, int]
+T = TypeVar("T")
 
 
 @dataclass
@@ -182,8 +186,7 @@ class ReconnectingReader:
     ) -> None:
         self.stream = stream
         self.parse = parse
-        # Stopping a stream needs kill(), and replacing it close(abort)
-        self.reopen = reopen if hasattr(stream, "kill") and hasattr(stream, "close") else None
+        self.reopen = reopen if _reopenable(stream) else None
         self.watch = watch
         self.label = label
         self.chunk_size = chunk_size
@@ -251,14 +254,7 @@ class ReconnectingReader:
 
     def _decide(self, rate: float) -> bool:
         """Called by the watchdog thread: stop this stream for a new connection?"""
-        slow = f"{self.label}: {rate / MiB:.2f} MiB/s for {self.watch.window:g} s, waiting for the node"
-        if self.reopen is None:
-            log.warning("%s (network or disk); this read cannot restart on a new connection", slow)
-            return False
-        if self.reconnects >= self.watch.max_reconnects:
-            log.warning("%s, after %d new connections: going on with this one", slow, self.reconnects)
-            return False
-        return True
+        return _restart(self.label, rate, self.watch, self.reconnects, self.reopen is not None)
 
     def _reconnect(self, first: int, start: int, rate: float) -> None:
         """A new connection from chunk ``first``; ``start``: the next chunk not received."""
@@ -273,3 +269,87 @@ class ReconnectingReader:
             raise RuntimeError(f"{self.label}: stream stopped but cannot be opened again")
         self.stream = self.reopen(first)
         self.stream.__enter__()
+
+
+def _restart(label: str, rate: float, watch: StreamWatch, reconnects: int, reopenable: bool) -> bool:
+    """A stream collapsed at ``rate``: stop it for a new connection? Says why not, once."""
+    slow = f"{label}: {rate / MiB:.2f} MiB/s for {watch.window:g} s, waiting for the node"
+    if not reopenable:
+        log.warning("%s (network or disk); this read cannot restart on a new connection", slow)
+        return False
+    if reconnects >= watch.max_reconnects:
+        log.warning("%s, after %d new connections: going on with this one", slow, reconnects)
+        return False
+    return True
+
+
+def _reopenable(stream: Any) -> bool:
+    # Stopping a stream needs kill(), and replacing it close(abort)
+    return hasattr(stream, "kill") and hasattr(stream, "close")
+
+
+class ReconnectingScan:
+    """A file scan (``filescan``) started again after the last path received whole, when
+    its stream collapses.
+
+    ``open(after)`` opens the scan of the paths after ``after`` (b"": all of them).
+    ``items(feed, last)``: what ``feed(stream)`` gives for each connection in turn; after
+    a collapse, ``last()`` is the last path received whole, where the next one starts.
+    ``feed`` reads the stream through a ``Meter``: it ``credit``s what the node did not
+    need to send (unchanged files), so that a scan of unchanged files never looks slow.
+    """
+
+    def __init__(
+        self,
+        open: Callable[[bytes], Any],
+        watch: StreamWatch,
+        label: str,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.open = open
+        self.watch = watch
+        self.label = label
+        self.reconnects = 0
+        self._clock = clock
+
+    def items(self, feed: Callable[[Meter], Iterator[T]], last: Callable[[], bytes]) -> Iterator[T]:
+        after = b""
+        while True:
+            stream = self.open(after)
+            stream.__enter__()
+            meter = Meter(stream.stdout, self._clock)
+            dog = None
+            if self.watch.enabled:
+                reopenable = _reopenable(stream)
+
+                def decide(rate: float, reopenable: bool = reopenable) -> bool:
+                    return _restart(self.label, rate, self.watch, self.reconnects, reopenable)
+
+                dog = _Watchdog(meter, self.watch, decide, lambda stream=stream: stream.kill(), self._clock)
+            try:
+                try:
+                    yield from feed(meter)
+                finally:
+                    if dog is not None:
+                        dog.stop()
+            except Exception as exc:
+                if dog is None or not dog.fired:  # an error of its own, not the stop
+                    stream.__exit__(type(exc), exc, exc.__traceback__)
+                    raise
+            except BaseException as exc:  # closed by the reader (an error of its own), cancel
+                stream.__exit__(type(exc), exc, exc.__traceback__)
+                raise
+            else:
+                if dog is not None and dog.fired:  # stopped as it ended: what came is whole
+                    stream.close(abort=True)
+                else:
+                    stream.__exit__(None, None, None)  # its exit status checked
+                return
+            stream.close(abort=True)
+            self.reconnects += 1
+            after = last()
+            log.warning(
+                "%s: %.2f MiB/s for %g s, waiting for the node: new connection after %s (%d/%d)",
+                self.label, dog.rate / MiB, self.watch.window,
+                after.decode("utf-8", "replace") if after else "the start", self.reconnects, self.watch.max_reconnects,
+            )

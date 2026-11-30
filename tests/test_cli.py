@@ -127,8 +127,9 @@ class FakeRunner:
     fail = set()
     raw_bytes = 3 * 1024 * 1024
 
-    def __init__(self, tuning, platform, repo, progress=None):
+    def __init__(self, tuning, platform, repo, progress=None, full_read=False):
         self.platform = platform
+        self.full_read = full_read
         self.controller = FakeController(FakeRunner.raw_bytes)
         self.closed = False
         FakeRunner.last = self
@@ -256,6 +257,13 @@ def test_backup_all_with_exclusion(config, fake_runner, capsys):
     out = capsys.readouterr().out
     assert "OK" in out and "VM 100 (web)" in out and "cluster1/vm/100/x" in out
     assert "New data: 3.0 MiB -> 1.5 MiB written (final zstd level 3, 2 parallel writes)" in out
+
+
+def test_backup_full_read_reaches_the_runner(config, fake_runner):
+    assert cli.main(["-c", config, "backup", "--all"]) == 0
+    assert fake_runner.last.full_read is False
+    assert cli.main(["-c", config, "backup", "--all", "--full-read"]) == 0
+    assert fake_runner.last.full_read is True
 
 
 def test_backup_ssh_hosts_come_from_config(config, fake_runner):
@@ -537,9 +545,9 @@ def test_backup_hands_the_progress_line_to_the_runner(config, fake_runner, loggi
     seen = {}
     original = fake_runner.__init__
 
-    def init(self, tuning, platform, repo, progress=None):
+    def init(self, tuning, platform, repo, progress=None, full_read=False):
         seen["progress"] = progress
-        original(self, tuning, platform, repo, progress)
+        original(self, tuning, platform, repo, progress, full_read)
 
     fake_runner.__init__ = init
     try:

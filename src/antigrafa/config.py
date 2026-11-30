@@ -56,6 +56,9 @@ class SourceConfig:
     settings: Any  # validated by the platform
 
 
+CONTAINER_FORMATS = ("tar", "files")
+
+
 @dataclass
 class Tuning:
     chunk_size_mib: int = 4
@@ -80,6 +83,19 @@ class Tuning:
     stream_min_mib_s: float = 1  # 0 = never
     stream_window_s: float = 60
     stream_max_reconnects: int = 5  # per disk
+    # Containers on ZFS: "tar" (one archive cut into chunks) or "files" (each file on its
+    # own, only the changed ones read on the node; see ``filescan``). "files" needs
+    # python3 on the node (``remote_hash``): without it, "tar"
+    container_format: str = "files"
+    container_full_read_days: int = 30  # "files": every file read again after that; 0 = never
+
+    def __post_init__(self) -> None:
+        if self.container_format not in CONTAINER_FORMATS:
+            raise ValueError(f"container_format must be {' or '.join(map(repr, CONTAINER_FORMATS))}, "
+                             f"not {self.container_format!r}")
+        days = self.container_full_read_days
+        if isinstance(days, bool) or not isinstance(days, int) or days < 0:
+            raise ValueError(f"container_full_read_days must be a whole number of days, 0 or more, not {days!r}")
 
 
 @dataclass

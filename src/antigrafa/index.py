@@ -1,4 +1,4 @@
-"""Fixed-size chunk index (ordered list of digests) and backup manifest."""
+"""Chunk indexes (fixed-size and dynamic) and backup manifest."""
 
 from __future__ import annotations
 
@@ -45,6 +45,46 @@ def read_index(path: Path) -> tuple[int, int, list[bytes]]:
         raise IndexCorrupted(f"{path}: invalid length")
     digests = [body[i : i + DIGEST_SIZE] for i in range(0, len(body), DIGEST_SIZE)]
     return size, chunk_size, digests
+
+
+# Dynamic index: chunks of any size (a catalog). Each chunk: the offset where it ends
+# in the stream, and its digest; the ends always grow, the last one is the size.
+DIDX_MAGIC = b"AGDIDX01"
+_DIDX_HEAD = struct.Struct("<8sQ")  # magic, total size
+_DIDX_ENTRY = struct.Struct("<Q32s")  # end offset, digest
+
+
+def write_dynamic_index(path: Path, chunks: Iterable[tuple[int, bytes]]) -> None:
+    """``chunks``: (length, digest) of each chunk, in order."""
+    end, body = 0, []
+    for length, digest in chunks:
+        if len(digest) != DIGEST_SIZE or length <= 0:
+            raise ValueError("invalid chunk")
+        end += length
+        body.append(_DIDX_ENTRY.pack(end, digest))
+    _atomic_write(Path(path), _DIDX_HEAD.pack(DIDX_MAGIC, end) + b"".join(body))
+
+
+def read_dynamic_index(path: Path) -> tuple[int, list[tuple[int, bytes]]]:
+    """Total size, and (length, digest) of each chunk."""
+    raw = Path(path).read_bytes()
+    if len(raw) < _DIDX_HEAD.size:
+        raise IndexCorrupted(f"{path}: truncated index")
+    magic, size = _DIDX_HEAD.unpack_from(raw)
+    if magic != DIDX_MAGIC:
+        raise IndexCorrupted(f"{path}: not an Antigrafa dynamic index")
+    body = raw[_DIDX_HEAD.size :]
+    if len(body) % _DIDX_ENTRY.size:
+        raise IndexCorrupted(f"{path}: invalid length")
+    chunks, start = [], 0
+    for end, digest in _DIDX_ENTRY.iter_unpack(body):
+        if end <= start:
+            raise IndexCorrupted(f"{path}: chunk ends go back ({end} after {start})")
+        chunks.append((end - start, digest))
+        start = end
+    if start != size:
+        raise IndexCorrupted(f"{path}: chunks end at {start}, size is {size}")
+    return size, chunks
 
 
 MANIFEST_NAME = "manifest.json"

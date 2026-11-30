@@ -3,13 +3,21 @@ import logging
 import os
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from antigrafa import delta
 from antigrafa.chunkstore import digest_of
 from antigrafa.pipeline import raw_records
-from antigrafa.reconnect import Meter, ReconnectingReader, ResumeMismatch, SlowDetector, StreamWatch
+from antigrafa.reconnect import (
+    Meter,
+    ReconnectingReader,
+    ReconnectingScan,
+    ResumeMismatch,
+    SlowDetector,
+    StreamWatch,
+)
 
 MiB = 1024 * 1024
 CHUNK = 4096
@@ -346,3 +354,175 @@ def test_checked_hashed_stream_resumes_one_chunk_earlier():
 
     assert records == list(delta.read_records(io.BytesIO(wire), reference))  # as if never cut
     assert opened == [2]  # unchanged chunk 2 checked by its digest
+
+
+# --------------------------------------------------------------------------- file scan (after a path)
+
+PATHS = [b"etc", b"etc/hostname", b"usr", b"usr/bin", b"var"]
+NL = bytes([10])  # the end of a line
+
+
+def _listing(after=b""):
+    """A scan as lines: one path each, then "E"."""
+    return b"".join(p + NL for p in PATHS if p > after) + b"E" + NL
+
+
+class _Lines:
+    """What a ``feed`` does: the paths of one connection; ``last`` the last one whole."""
+
+    def __init__(self, credit=0):
+        self.last, self.credit = b"", credit
+
+    def feed(self, stream):
+        line = b""
+        while True:
+            byte = stream.read(1)
+            if not byte:
+                raise EOFError("the scan stream ended early")
+            if byte != NL:
+                line += byte
+                continue
+            if line == b"E":
+                return
+            if self.credit:
+                stream.credit(self.credit)
+            self.last = line
+            yield line
+            line = b""
+
+
+def test_collapsed_scan_starts_again_after_the_last_path_received(caplog):
+    whole = _listing()
+    first = Stalling(whole[: whole.index(b"usr/bin") + 3])  # in the middle of usr/bin
+    opened, streams = [], [first]
+
+    def open_scan(after):
+        opened.append(after)
+        if not after:
+            return first
+        streams.append(Stalling(_listing(after), stall=False))
+        return streams[-1]
+
+    lines = _Lines()
+    scan = ReconnectingScan(open_scan, FAST, "CT 7: rootfs")
+    with caplog.at_level(logging.WARNING):
+        got = list(scan.items(lines.feed, lambda: lines.last))
+
+    assert got == PATHS  # usr/bin, cut short, came whole on the new connection, once
+    assert opened == [b"", b"usr"] and scan.reconnects == 1
+    assert first.closed is True  # replaced: closed as aborted, its exit status ignored
+    assert streams[-1].closed is False  # the last one: closed normally, status checked
+    assert "CT 7: rootfs: 0.0" in caplog.text and "new connection after usr (1/5)" in caplog.text
+
+
+def test_scan_collapsed_before_any_path_starts_again_from_the_start(caplog):
+    opened = []
+
+    def open_scan(after):
+        opened.append(after)
+        return Stalling(b"et") if len(opened) == 1 else Stalling(_listing(after), stall=False)
+
+    lines = _Lines()
+    scan = ReconnectingScan(open_scan, FAST, "CT 7: rootfs")
+    with caplog.at_level(logging.WARNING):
+        assert list(scan.items(lines.feed, lambda: lines.last)) == PATHS
+    assert opened == [b"", b""] and "new connection after the start (1/5)" in caplog.text
+
+
+class Trickle(Stalling):
+    """A byte at a time, 10 ms apart: a few bytes per second on the wire; nothing once killed."""
+
+    def read(self, n):
+        time.sleep(0.01)
+        return b"" if self.killed.is_set() else super().read(1)
+
+
+@pytest.mark.parametrize("credit, restarted", [(10 * MiB, False), (0, True)])
+def test_unchanged_files_credited_keep_a_scan_that_sends_little(caplog, credit, restarted):
+    # A scan of unchanged files sends a few bytes per file: what it credits counts
+    paths = [b"f%02d" % i for i in range(30)]  # 4 bytes a line: one taken every 40 ms or so
+    wire = b"".join(p + NL for p in paths) + b"E" + NL
+    opened = []
+
+    def open_scan(after):
+        opened.append(after)
+        return Trickle(wire, stall=False) if not after else Stalling(b"E" + NL, stall=False)
+
+    lines = _Lines(credit=credit)
+    scan = ReconnectingScan(open_scan, StreamWatch(min_rate=1 * MiB, window=0.5), "CT 7: rootfs")
+    with caplog.at_level(logging.WARNING):
+        got = list(scan.items(lines.feed, lambda: lines.last))
+    assert (scan.reconnects == 1) is restarted and ("new connection" in caplog.text) is restarted
+    assert got == paths[: len(got)] and (len(got) < len(paths)) is restarted
+
+
+def test_scan_that_cannot_restart_is_only_reported(caplog):
+    whole = _listing()
+    slow = Stalling(whole[:6], delay=0.5, rest=whole[6:])
+
+    class Unkillable:  # no kill(): never stopped
+        stdout = slow
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+    lines = _Lines()
+    scan = ReconnectingScan(lambda after: Unkillable() if not after else pytest.fail("reopened"), FAST, "x")
+    with caplog.at_level(logging.WARNING):
+        assert list(scan.items(lines.feed, lambda: lines.last)) == PATHS
+    assert scan.reconnects == 0 and caplog.text.count("cannot restart on a new connection") == 1
+
+
+def test_scan_new_connections_are_limited(caplog):
+    watch = StreamWatch(min_rate=1 * MiB, window=0.2, max_reconnects=1)
+    opened = []
+
+    def open_scan(after):
+        opened.append(after)
+        rest = _listing(after)
+        if not after:
+            return Stalling(rest[:4])  # "etc", then nothing
+        return Stalling(rest[:4], delay=0.6, rest=rest[4:])  # just as slow, but goes on
+
+    lines = _Lines()
+    scan = ReconnectingScan(open_scan, watch, "x")
+    with caplog.at_level(logging.WARNING):
+        assert list(scan.items(lines.feed, lambda: lines.last)) == PATHS
+    assert opened == [b"", b"etc"] and scan.reconnects == 1
+    assert "after 1 new connections: going on with this one" in caplog.text
+
+
+def test_error_of_a_live_scan_is_raised_and_its_stream_closed():
+    stream = Stalling(b"etc" + NL + b"us", stall=False)  # ends in the middle, never stopped
+    scan = ReconnectingScan(lambda after: stream if not after else pytest.fail("reopened"), FAST, "x")
+    lines = _Lines()
+    with pytest.raises(EOFError, match="ended early"):
+        list(scan.items(lines.feed, lambda: lines.last))
+    assert stream.closed is True  # closed as aborted
+
+
+def test_scan_closed_by_its_reader_closes_the_stream_and_the_watchdog():
+    stream = Stalling(_listing(), stall=False)
+    scan = ReconnectingScan(lambda after: stream, WATCH, "x")
+    lines = _Lines()
+    items = scan.items(lines.feed, lambda: lines.last)
+    assert next(items) == b"etc"
+    items.close()  # the backup stopped early (error, cancel)
+    assert stream.closed is True
+    time.sleep(0.05)
+    assert not [t for t in threading.enumerate() if t.name == "stream-watch"]
+
+
+def test_scan_stopped_as_it_ended_is_kept_whole():
+    # The watchdog stopped the stream, but every path had arrived: nothing to read again
+    stream = Stalling(_listing(), stall=False)
+    fired = SimpleNamespace(fired=True, rate=0.0, stop=lambda: None)
+    scan = ReconnectingScan(lambda after: stream if not after else pytest.fail("reopened"), FAST, "x")
+    lines = _Lines()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("antigrafa.reconnect._Watchdog", lambda *a, **k: fired)
+        assert list(scan.items(lines.feed, lambda: lines.last)) == PATHS
+    assert stream.closed is True  # stopped: closed as aborted, its exit status ignored

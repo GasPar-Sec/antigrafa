@@ -11,11 +11,12 @@ from datetime import datetime
 
 from . import operations
 from .config import Config, ConfigError, default_config_path, load_config
-from .index import read_index, read_manifest
+from .index import read_dynamic_index, read_index, read_manifest
 from .pipeline import READ_AHEAD, in_order, restore_stream
 from .operations import new_data_line, open_platform, open_repository, report_lines, select_guests
 from .platforms.base import AccessDenied, PlatformError
 from .progress import Progress, ProgressLogHandler, human_bytes, human_duration
+from .restore import FilesDisk, disk_digests
 from .ssh import RemoteCommandError
 from .targets import TargetUnavailable
 
@@ -56,7 +57,7 @@ def cmd_backup(cfg: Config, args) -> int:
     platform.check_access(guests)
 
     progress = args.progress_bar
-    runner = BackupRunner(cfg.tuning, platform, repo, progress=progress)
+    runner = BackupRunner(cfg.tuning, platform, repo, progress=progress, full_read=args.full_read)
     started = datetime.now().astimezone()
     start = time.monotonic()
     try:
@@ -94,38 +95,59 @@ def cmd_verify(cfg: Config, args) -> int:
     repo = _repo(cfg, args.target)
     snaps = [args.snapshot] if args.snapshot else [p for p, _ in repo.list_snapshots()]
     # Indexes first (small): the number of distinct chunks gives the progress total
+    # A "files" disk: its catalog's chunks, then those it points to, read here (they are
+    # checked again below); a catalog that cannot be read is an error of that backup
     plan = []
     for snap in snaps:
         snap_dir = repo.resolve(snap)
         m = read_manifest(snap_dir)
-        plan.append((snap, [read_index(snap_dir / d["index"])[2] for d in m["disks"]]))
+        digests: list[bytes] = []
+        ends: list[tuple[bytes, int]] = []
+        problem = ""
+        for d in m["disks"]:
+            try:
+                disk, disk_ends = disk_digests(repo.store, snap_dir, d)
+            except Exception as exc:
+                problem = f"{d.get('key')}: catalog unreadable: {exc or type(exc).__name__}"
+                log.error("%s: %s", snap, problem)
+                continue
+            digests += disk
+            ends += disk_ends
+        plan.append((snap, digests, ends, problem))
     progress = args.progress_bar
     progress.unit = "chunks"
     # Sorted: chunks of the same directory are read together
-    unique = sorted({digest for _, disks in plan for digests in disks for digest in digests})
+    unique = sorted({digest for _, digests, _, _ in plan for digest in digests})
 
-    def check(digest: bytes) -> str:
+    def check(digest: bytes) -> tuple[str, int]:
         try:
-            repo.store.read(digest)
-            return ""
+            return "", len(repo.store.read(digest))
         except Exception as exc:
-            return str(exc) or type(exc).__name__
+            return str(exc) or type(exc).__name__, 0
 
     errors: dict[bytes, str] = {}
+    lengths: dict[bytes, int] = {}
     jobs = max(1, args.jobs)
     with progress.task(len(unique)) as task, ThreadPoolExecutor(jobs, thread_name_prefix="verify") as pool:
-        for digest, error in zip(unique, in_order(pool, check, unique, jobs * READ_AHEAD)):
+        for digest, (error, length) in zip(unique, in_order(pool, check, unique, jobs * READ_AHEAD)):
             if error:
                 errors[digest] = error
+            lengths[digest] = length
             task.advance(1)
     bad = 0
-    for snap, disks in plan:
-        damaged = [d for digests in disks for d in digests if d in errors]
+    for snap, digests, ends, problem in plan:
+        damaged = [d for d in digests if d in errors]
         for digest in dict.fromkeys(damaged):
             log.error("%s: chunk %s: %s", snap, digest.hex(), errors[digest])
+        short = {d for d, end in ends if d not in errors and end > lengths[d]}
+        for digest in short:
+            log.error("%s: chunk %s: shorter than a file piece it holds", snap, digest.hex())
+        found = [f"{len(damaged)} bad chunks"] if damaged else []
+        found += [f"{len(short)} chunks too short"] if short else []
+        found += [problem] if problem else []
         with progress.paused():
-            print(f"{'OK   ' if not damaged else 'ERROR'} {snap}" + (f" ({len(damaged)} bad chunks)" if damaged else ""))
-        bad += len(damaged)
+            print(f"{'ERROR' if found else 'OK   '} {snap}" + (f" ({', '.join(found)})" if found else ""))
+        bad += len(found)
     progress.finish()
     return 1 if bad else 0
 
@@ -137,6 +159,10 @@ def cmd_restore(cfg: Config, args) -> int:
     disk = next((d for d in m["disks"] if d["key"] == args.disk), None)
     if disk is None:
         raise ConfigError(f"no disk {args.disk}; available: {', '.join(d['key'] for d in m['disks'])}")
+    if disk.get("format") == "files":
+        return _restore_files(repo, snap_dir, disk, args)
+    if args.path:
+        raise ConfigError(f"--path: {args.disk} is a {disk.get('format', 'raw')} disk, not backed up file by file")
     size, chunk_size, digests = read_index(snap_dir / disk["index"])
     progress = args.progress_bar
     task = progress.task(size, name=args.disk)
@@ -144,6 +170,30 @@ def cmd_restore(cfg: Config, args) -> int:
         restore_stream(repo.store, digests, out, size, on_chunk=task.advance, workers=args.jobs, chunk_size=chunk_size)
     progress.finish()
     print(f"{args.output}: {_human(size)} restored ({disk['format']})")
+    return 0
+
+
+def _restore_files(repo, snap_dir, disk: dict, args) -> int:
+    """A disk backed up file by file, as a tar archive (all of it, or one path in it)."""
+    import os
+
+    _, catalog = read_dynamic_index(snap_dir / disk["index"])
+    path = os.fsencode(args.path.strip("/")) if args.path else b""
+    files = FilesDisk(repo.store, disk, catalog, path)
+    if path and not any(True for _ in files.entries()):
+        raise ConfigError(f"{args.path}: not in {args.disk}")
+    progress = args.progress_bar
+    written = 0
+    with open(args.output, "xb") as out, progress.task(None if path else files.size, name=args.disk,
+                                                       approximate=True) as task:
+        for piece in files.chunks():
+            out.write(piece)
+            written += len(piece)
+            task.advance(len(piece))
+    progress.finish()
+    what = f"{args.path} from {args.disk}" if path else args.disk
+    print(f"{args.output}: {what} restored as a tar archive ({_human(written)}); extract it with "
+          "tar --numeric-owner --xattrs --xattrs-include='*' --acls -xpf")
     return 0
 
 
@@ -358,6 +408,8 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--guest", nargs="+", metavar="ID", help="guest ids, as shown by 'guests'")
     b.add_argument("--exclude", nargs="+", metavar="ID")
     b.add_argument("--target")
+    b.add_argument("--full-read", action="store_true",
+                   help='containers backed up file by file (container_format = "files"): read every file again')
     b.set_defaults(func=cmd_backup)
 
     ls = sub.add_parser("list", help="list backups")
@@ -372,6 +424,7 @@ def build_parser() -> argparse.ArgumentParser:
     v.set_defaults(func=cmd_verify)
 
     r = sub.add_parser("restore", help="restore one disk to a file (raw image or tar)")
+    r.add_argument("--path", help="a disk backed up file by file: only this file or directory, in a tar archive")
     r.add_argument("--target")
     r.add_argument("--jobs", type=int, default=4, help=jobs_help)
     r.add_argument("snapshot", help="e.g. cluster1/vm/100/2026-11-17T22-30-00Z")

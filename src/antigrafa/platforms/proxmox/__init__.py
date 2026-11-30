@@ -201,7 +201,8 @@ class ProxmoxPlatform(Platform):
         self._plans: dict[str, tuple[dict, list[VolumeSource]]] = {}
         # "proxmox", "storage" or "qemu" for each guest planned (snapshot_mode = "auto")
         self._methods: dict[str, str] = {}
-        # "qemu" mode: VMs locked by Antigrafa, and the QEMU side of those running
+        # Guests locked by Antigrafa during their backup (every mode, see _lock); "qemu"
+        # mode: the QEMU side of the VMs running
         self._locked: set[str] = set()
         self._fleecings: dict[str, QemuFleecing] = {}
 
@@ -379,14 +380,64 @@ class ProxmoxPlatform(Platform):
         return self._python3[node]
 
     def create_snapshot(self, guest: Guest, snapshot: str) -> None:
+        """The view to read, and the guest locked until ``release_snapshot`` or
+        ``delete_snapshot`` (see ``_lock``). Nothing left behind when it fails."""
         method = self._configured_method(guest)
         if method == "qemu":
             self._start_qemu_backup(guest, snapshot)
             return
         if method == "storage":
-            self._create_storage_snapshots(guest, snapshot)
+            self._plan(guest, snapshot)  # nothing locked for a backup that was not planned
+            self._lock(guest)
+            try:
+                self._create_storage_snapshots(guest, snapshot)
+            except BaseException:
+                self._unlock_after_failure(guest)
+                raise
             return
+        # Proxmox refuses to snapshot a locked guest: locked right after
         self.api.create_snapshot(guest, snapshot, "Temporary Antigrafa snapshot, deleted after the backup")
+        try:
+            self._lock(guest)
+        except BaseException:
+            try:
+                self.api.delete_snapshot(guest, snapshot)
+            except Exception as exc:
+                log.error("%s: FAILED to delete snapshot %s, remove it by hand: %s", guest.label, snapshot, exc)
+            raise
+
+    def _lock(self, guest: Guest) -> None:
+        """Like vzdump: no migration, rollback, snapshot, disk move or configuration change
+        while the guest is backed up (and a guest already locked is not backed up)."""
+        tool = "qm" if guest.kind == "vm" else "pct"
+        self.ssh_for_host(guest.host).run(f"{tool} set {shlex.quote(guest.id)} --lock backup")
+        self._locked.add(guest.id)
+
+    def _unlock(self, guest: Guest) -> None:
+        """Lifts the lock ``_lock`` set (never one set by someone else)."""
+        if guest.id not in self._locked:
+            return
+        tool = "qm" if guest.kind == "vm" else "pct"
+        try:
+            self.ssh_for_host(guest.host).run(f"{tool} unlock {shlex.quote(guest.id)}")
+        except Exception as exc:
+            raise PlatformError(f"{guest.label}: still locked, run on {guest.host}: {tool} unlock {guest.id}") from exc
+        self._locked.discard(guest.id)
+
+    def _unlock_errors(self, guest: Guest) -> list[str]:
+        """Unlocks; the error, if any, to report with the others (storage snapshots are
+        deleted all the same: Proxmox does not see them)."""
+        try:
+            self._unlock(guest)
+        except PlatformError as exc:
+            return [str(exc)]
+        return []
+
+    def _unlock_after_failure(self, guest: Guest) -> None:
+        try:
+            self._unlock(guest)
+        except PlatformError as exc:  # logged: the first error is the one to report
+            log.error("%s", exc)
 
     def _plan(self, guest: Guest, snapshot: str) -> tuple[dict, list[VolumeSource]]:
         config, sources = self._plans.get(guest.id, ({}, []))
@@ -466,9 +517,7 @@ class ProxmoxPlatform(Platform):
         config, sources = self._plan(guest, snapshot)
         ssh = self.ssh_for_host(guest.host)
         gid = shlex.quote(guest.id)
-        # Like vzdump: no migration, snapshot, disk move or start while it is read
-        ssh.run(f"qm set {gid} --lock backup")
-        self._locked.add(guest.id)
+        self._lock(guest)  # also: not started while its volumes are read
         try:
             if "status: running" not in ssh.run(f"qm status {gid}"):
                 log.info("%s: stopped, its volumes are read directly", guest.label)
@@ -501,12 +550,7 @@ class ProxmoxPlatform(Platform):
             except Exception as exc:
                 raise PlatformError(f"{guest.label}: QEMU cleanup failed, the VM stays locked: {exc}") from exc
             del self._fleecings[guest.id]
-        if guest.id in self._locked:
-            try:
-                self.ssh_for_host(guest.host).run(f"qm unlock {shlex.quote(guest.id)}")
-            except Exception as exc:
-                raise PlatformError(f"{guest.label}: still locked, run on {guest.host}: qm unlock {guest.id}") from exc
-            self._locked.discard(guest.id)
+        self._unlock(guest)
 
     def delete_snapshot(self, guest: Guest, snapshot: str) -> None:
         method = self._configured_method(guest)
@@ -514,8 +558,9 @@ class ProxmoxPlatform(Platform):
             self._end_qemu_backup(guest)
             return
         if method == "storage":
-            errors = []
-            for src in self._plan(guest, snapshot)[1]:
+            sources = self._plan(guest, snapshot)[1]
+            errors = self._unlock_errors(guest)
+            for src in sources:
                 try:
                     src.drop_snapshot()
                 except Exception as exc:  # try the other volumes anyway
@@ -523,6 +568,7 @@ class ProxmoxPlatform(Platform):
             if errors:
                 raise PlatformError("; ".join(errors))
             return
+        self._unlock(guest)  # Proxmox refuses to delete the snapshot of a locked guest
         try:
             self.api.delete_snapshot(guest, snapshot)
         except ProxmoxError as exc:
@@ -541,8 +587,9 @@ class ProxmoxPlatform(Platform):
         if self._configured_method(guest) != "storage":
             self.delete_snapshot(guest, snapshot)
             return False
-        kept, errors = [], []
-        for src in self._plan(guest, snapshot)[1]:
+        sources = self._plan(guest, snapshot)[1]
+        kept, errors = [], self._unlock_errors(guest)
+        for src in sources:
             if getattr(src, "keeps_base", False):
                 kept.append(src.volume)
                 continue

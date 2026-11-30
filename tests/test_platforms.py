@@ -106,12 +106,14 @@ def test_proxmox_platform_maps_calls_to_the_api():
             return ["listed"]
 
     settings = ProxmoxSettings(url="https://pve", token_id="a@pve!b")
-    platform = ProxmoxPlatform("c1", settings, api=API())
+    ssh = NodeSSH()
+    platform = ProxmoxPlatform("c1", settings, api=API(), ssh_for_host=lambda node: ssh)
     g = Guest("100", "vm", "web", "pve1")
     platform.create_snapshot(g, "antigrafa_2")
     platform.delete_snapshot(g, "antigrafa_2")
     assert calls[0][:3] == ("create", "100", "antigrafa_2") and "Temporary" in calls[0][3]
     assert calls[1] == ("delete", "100", "antigrafa_2")
+    assert ssh.commands == ["qm set 100 --lock backup", "qm unlock 100"]  # locked meanwhile
     assert platform.leftover_snapshots(g, "antigrafa_") == ["antigrafa_1"]
     assert platform.host_iowait("pve1") == 0.2
     assert platform.guests() == ["listed"]
@@ -435,6 +437,7 @@ def test_storage_mode_freezes_snapshots_the_backed_up_volumes_and_thaws():
     assert [d.key for d in plan.disks] == ["scsi0", "scsi1"]
     platform.create_snapshot(RUNNING_VM, SNAP)
     assert ssh.commands == [
+        "qm set 650 --lock backup",  # for the whole backup
         "qm guest cmd 650 fsfreeze-freeze",
         ZFS_SNAP,
         LVM_SNAP,
@@ -442,7 +445,8 @@ def test_storage_mode_freezes_snapshots_the_backed_up_volumes_and_thaws():
     ]
     ssh.commands.clear()
     platform.delete_snapshot(RUNNING_VM, SNAP)
-    assert [c.split(" then ")[1] for c in ssh.commands] == [
+    assert ssh.commands[0] == "qm unlock 650"
+    assert [c.split(" then ")[1] for c in ssh.commands[1:]] == [
         f"zfs destroy rpool/data/vm-650-disk-0@{SNAP}; fi",
         f"lvremove -f pve/snap_vm-650-disk-1_{SNAP}; fi",
     ]
@@ -456,7 +460,8 @@ def test_proxmox_mode_still_snapshots_through_the_api():
     platform.plan_backup(RUNNING_VM, SNAP)
     platform.create_snapshot(RUNNING_VM, SNAP)
     platform.delete_snapshot(RUNNING_VM, SNAP)
-    assert api.api_calls == [("create", SNAP), ("delete", SNAP)] and ssh.commands == []
+    assert api.api_calls == [("create", SNAP), ("delete", SNAP)]
+    assert ssh.commands == ["qm set 650 --lock backup", "qm unlock 650"]  # after the snapshot, before its deletion
 
 
 @pytest.mark.parametrize(
@@ -485,7 +490,7 @@ def test_stopped_guest_is_not_frozen():
     stopped = Guest("650", "vm", "nextcloud", "pve1", "stopped")
     platform.plan_backup(stopped, SNAP)
     platform.create_snapshot(stopped, SNAP)
-    assert ssh.commands == [ZFS_SNAP, LVM_SNAP]
+    assert ssh.commands == ["qm set 650 --lock backup", ZFS_SNAP, LVM_SNAP]
 
 
 def test_running_container_is_frozen_and_flushed():
@@ -496,6 +501,7 @@ def test_running_container_is_frozen_and_flushed():
     platform.plan_backup(ct, SNAP)
     platform.create_snapshot(ct, SNAP)
     assert ssh.commands == [
+        "pct set 210 --lock backup",
         "lxc-freeze -n 210 && sync",
         f"zfs snapshot rpool/data/subvol-210-disk-0@{SNAP}",
         "lxc-unfreeze -n 210",
@@ -508,7 +514,8 @@ def test_failed_freeze_gives_a_crash_consistent_snapshot(caplog):
     platform.plan_backup(RUNNING_VM, SNAP)
     platform.create_snapshot(RUNNING_VM, SNAP)
     # A freeze that failed (agent not running, timeout) may still have happened: thawed anyway
-    assert ssh.commands == ["qm guest cmd 650 fsfreeze-freeze", "qm guest cmd 650 fsfreeze-thaw", ZFS_SNAP, LVM_SNAP]
+    assert ssh.commands == ["qm set 650 --lock backup", "qm guest cmd 650 fsfreeze-freeze",
+                            "qm guest cmd 650 fsfreeze-thaw", ZFS_SNAP, LVM_SNAP]
     assert "filesystems not frozen, crash-consistent snapshot" in caplog.text
 
 
@@ -520,9 +527,11 @@ def test_failed_volume_snapshot_removes_the_others_and_thaws():
     platform.plan_backup(RUNNING_VM, SNAP)
     with pytest.raises(RemoteCommandError, match="lvcreate: refused"):
         platform.create_snapshot(RUNNING_VM, SNAP)
-    assert ssh.commands[:4] == ["qm guest cmd 650 fsfreeze-freeze", ZFS_SNAP, LVM_SNAP, "qm guest cmd 650 fsfreeze-thaw"]
-    assert f"zfs destroy rpool/data/vm-650-disk-0@{SNAP}" in ssh.commands[4]  # all or nothing
-    assert len(ssh.commands) == 5
+    assert ssh.commands[:5] == ["qm set 650 --lock backup", "qm guest cmd 650 fsfreeze-freeze", ZFS_SNAP, LVM_SNAP,
+                                "qm guest cmd 650 fsfreeze-thaw"]
+    assert f"zfs destroy rpool/data/vm-650-disk-0@{SNAP}" in ssh.commands[5]  # all or nothing
+    assert ssh.commands[6] == "qm unlock 650"  # nothing left: not even the lock
+    assert len(ssh.commands) == 7
 
 
 def test_thaw_is_tried_again(monkeypatch, caplog):
@@ -752,6 +761,7 @@ def test_qemu_mode_snapshots_containers_on_their_storage():
     ssh.commands.clear()
     platform.create_snapshot(ct, SNAP)
     assert ssh.commands == [
+        "pct set 210 --lock backup",
         "lxc-freeze -n 210 && sync",
         f"zfs snapshot rpool/data/subvol-210-disk-0@{SNAP}",
         "lxc-unfreeze -n 210",
@@ -960,3 +970,117 @@ def test_incremental_must_be_true_or_false():
 
     with pytest.raises(ConfigError, match="incremental must be true or false"):
         parse_settings("c1", {"url": "https://pve", "token_id": "a@pve!b", "incremental": "yes"})
+
+
+# --------------------------------------------------------------------------- lock during the backup
+
+CT210 = Guest("210", "ct", "dns", "pve1", "running")
+CT_ZFS = {"rootfs": "local-zfs:subvol-210-disk-0,size=8G"}
+
+
+class OrderAPI(ModeAPI):
+    """Proxmox snapshots in the same list as the commands run on the node."""
+
+    def __init__(self, steps, config=None, refuse_delete=0):
+        super().__init__(config)
+        self.steps, self.refuse_delete = steps, refuse_delete
+
+    def create_snapshot(self, g, name, description=""):
+        self.steps.append(f"api snapshot {name}")
+
+    def delete_snapshot(self, g, name):
+        if self.refuse_delete:
+            self.refuse_delete -= 1
+            raise PlatformError("snapshot in use")
+        self.steps.append(f"api delete {name}")
+
+
+def test_proxmox_mode_locks_the_container_between_its_snapshot_and_the_deletion():
+    ssh = NodeSSH()
+    platform = _platform(OrderAPI(ssh.commands, CT_ZFS), ssh, mode="proxmox")
+    platform.plan_backup(CT210, SNAP)
+    platform.create_snapshot(CT210, SNAP)
+    assert ssh.commands == [f"api snapshot {SNAP}", "pct set 210 --lock backup"]
+    assert platform.release_snapshot(CT210, SNAP) is False
+    # Proxmox refuses to snapshot or delete a snapshot of a locked guest
+    assert ssh.commands[2:] == ["pct unlock 210", f"api delete {SNAP}"]
+
+
+def test_a_guest_already_locked_is_not_backed_up_and_its_snapshot_goes(caplog):
+    from antigrafa.ssh import RemoteCommandError
+
+    ssh = NodeSSH(fail={"pct set 210 --lock backup": 1})  # a vzdump, a migration...
+    platform = _platform(OrderAPI(ssh.commands, CT_ZFS), ssh, mode="proxmox")
+    platform.plan_backup(CT210, SNAP)
+    with pytest.raises(RemoteCommandError, match="refused"):
+        platform.create_snapshot(CT210, SNAP)
+    assert ssh.commands == [f"api snapshot {SNAP}", "pct set 210 --lock backup", f"api delete {SNAP}"]
+    platform.delete_snapshot(CT210, SNAP)
+    assert "pct unlock 210" not in ssh.commands  # not our lock: left alone
+
+
+def test_snapshot_left_when_the_lock_and_its_deletion_fail_is_reported(caplog):
+    from antigrafa.ssh import RemoteCommandError
+
+    ssh = NodeSSH(fail={"pct set 210 --lock backup": 1})
+    platform = _platform(OrderAPI(ssh.commands, CT_ZFS, refuse_delete=1), ssh, mode="proxmox")
+    platform.plan_backup(CT210, SNAP)
+    with pytest.raises(RemoteCommandError, match="refused"):  # the first error
+        platform.create_snapshot(CT210, SNAP)
+    assert f"FAILED to delete snapshot {SNAP}, remove it by hand: snapshot in use" in caplog.text
+
+
+def test_a_guest_that_stays_locked_says_how_to_unlock_it_and_keeps_its_snapshot_until_then():
+    ssh = NodeSSH(fail={"pct unlock 210": 1})
+    platform = _platform(OrderAPI(ssh.commands, CT_ZFS), ssh, mode="proxmox")
+    platform.plan_backup(CT210, SNAP)
+    platform.create_snapshot(CT210, SNAP)
+    with pytest.raises(PlatformError, match="still locked, run on pve1: pct unlock 210"):
+        platform.delete_snapshot(CT210, SNAP)
+    assert f"api delete {SNAP}" not in ssh.commands  # refused while locked anyway
+    platform.delete_snapshot(CT210, SNAP)  # the retry of the backup engine
+    assert ssh.commands[-2:] == ["pct unlock 210", f"api delete {SNAP}"]
+
+
+def test_storage_mode_with_a_guest_already_locked_takes_no_snapshot():
+    from antigrafa.ssh import RemoteCommandError
+
+    ssh = NodeSSH(fail={"pct set 210 --lock backup": 1})
+    platform = _platform(ModeAPI(CT_ZFS), ssh)
+    platform.plan_backup(CT210, SNAP)
+    with pytest.raises(RemoteCommandError):
+        platform.create_snapshot(CT210, SNAP)
+    assert ssh.commands == ["pct set 210 --lock backup"]  # not frozen, nothing taken
+
+
+def test_storage_mode_deletes_its_snapshots_even_when_the_unlock_fails():
+    ssh = NodeSSH(fail={"pct unlock 210": 1})
+    platform = _platform(ModeAPI(CT_ZFS), ssh)
+    platform.plan_backup(CT210, SNAP)
+    platform.create_snapshot(CT210, SNAP)
+    with pytest.raises(PlatformError, match="still locked, run on pve1: pct unlock 210"):
+        platform.delete_snapshot(CT210, SNAP)
+    assert f"zfs destroy rpool/data/subvol-210-disk-0@{SNAP}" in ssh.commands[-1]  # invisible to Proxmox: gone
+    platform.delete_snapshot(CT210, SNAP)
+    assert ssh.commands[-2] == "pct unlock 210"
+
+
+def test_storage_mode_unlocks_when_its_snapshot_fails_and_says_so_if_it_cannot(caplog):
+    from antigrafa.ssh import RemoteCommandError
+
+    ssh = NodeSSH(fail={"zfs snapshot": 1, "pct unlock 210": 1})
+    platform = _platform(ModeAPI(CT_ZFS), ssh)
+    platform.plan_backup(CT210, SNAP)
+    with pytest.raises(RemoteCommandError, match="zfs snapshot: refused"):  # the first error
+        platform.create_snapshot(CT210, SNAP)
+    assert ssh.commands[-1] == "pct unlock 210"
+    assert "still locked, run on pve1: pct unlock 210" in caplog.text
+
+
+def test_storage_mode_unlocks_when_it_keeps_its_snapshots_as_bases():
+    ssh = NodeSSH(replies=BASE_GUID)
+    platform = _platform(ModeAPI(), ssh)
+    platform.plan_backup(RUNNING_VM, SNAP, previous=PREVIOUS)
+    platform.create_snapshot(RUNNING_VM, SNAP)
+    assert platform.release_snapshot(RUNNING_VM, SNAP) is True
+    assert "qm unlock 650" in ssh.commands

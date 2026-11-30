@@ -7,6 +7,7 @@ Repository layout:
     <root>/<source>/ct/<guest id>/<timestamp>/     one container backup
         manifest.json                              written last = backup is complete
         <disk>.img.fidx | <disk>.tar.fidx          chunk index
+        <disk>.catalog.didx                        or, a container file by file: its catalog
 
 ``<source>`` is the name of the ``[source.<name>]`` section: guests of different
 clusters or platforms never mix, even when their ids are the same.
