@@ -18,7 +18,8 @@ from .platforms.base import AccessDenied, PlatformError
 from .progress import Progress, ProgressLogHandler, human_bytes, human_duration
 from .restore import FilesDisk, disk_digests
 from .ssh import RemoteCommandError
-from .targets import TargetUnavailable
+from .cleanup import RunBusy
+from .targets import BackupNotFound, TargetUnavailable
 
 log = logging.getLogger("antigrafa")
 
@@ -87,7 +88,59 @@ def cmd_list(cfg: Config, args) -> int:
     for path, m in repo.list_snapshots():
         total = sum(d["size"] for d in m["disks"])
         name = m.get("guest", {}).get("name", "")
-        print(f"{path:<48} {name:<20} {len(m['disks'])} disk(s)  {_human(total)}")
+        protected = "  protected" if repo.is_protected(repo.root / path) else ""
+        print(f"{path:<48} {name:<20} {len(m['disks'])} disk(s)  {_human(total)}{protected}")
+    return 0
+
+
+def _confirm(question: str) -> bool:
+    if not sys.stdin.isatty():
+        raise ConfigError("no terminal to confirm on: add --yes")
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes", "o", "oui")
+
+
+def cmd_delete(cfg: Config, args) -> int:
+    from . import cleanup
+
+    repo = _repo(cfg, args.target)
+    before = cleanup.parse_before(args.before) if args.before else None
+    if before is not None and not args.guest:
+        raise ConfigError("--before only applies with --guest")
+    selection = cleanup.select_backups(cleanup.list_backups(repo), args.backups, args.guest or (),
+                                       args.source, before)
+    for b in selection.protected:
+        print(f"kept (protected)  {b.path}  {b.label}")
+    if not selection.chosen:
+        print("no backup to delete")
+        return 0
+    for b in selection.chosen:
+        print(f"{b.path:<48} {b.label:<24} {_human(b.size)}")
+    for warning in selection.warnings:
+        log.warning("%s", warning)
+    count = len(selection.chosen)
+    if args.dry_run:
+        print(f"dry run: {count} backup(s) would be deleted, nothing changed")
+        return 0
+    if not args.yes and not _confirm(f"Delete these {count} backup(s) from {repo.cfg.name}?"):
+        print("nothing deleted")
+        return 1
+    with cleanup.run_lock(cfg.scheduler.directory, {"by": "cli", "what": "deletion"}):
+        result = cleanup.delete_backups(repo, selection.chosen, by="the command line")
+    print(f"{len(result.deleted)} backup(s) deleted"
+          + (f", {len(result.failed)} failed" if result.failed else "")
+          + "; their chunks stay until a garbage collection removes those no backup uses")
+    return 1 if result.failed else 0
+
+
+def cmd_protect(cfg: Config, args) -> int:
+    repo = _repo(cfg, args.target)
+    for name in args.backups:
+        try:
+            changed = repo.protect(name, args.protected)
+        except (BackupNotFound, ValueError) as exc:
+            raise ConfigError(str(exc)) from None
+        state = "protected" if args.protected else "no longer protected"
+        print(f"{name}: {state}" if changed else f"{name}: already {state}")
     return 0
 
 
@@ -416,6 +469,25 @@ def build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--target")
     ls.set_defaults(func=cmd_list)
 
+    d = sub.add_parser("delete", help="delete backups (their chunks stay until a garbage collection)")
+    d.add_argument("backups", nargs="*", metavar="BACKUP", help="e.g. cluster1/vm/100/2026-11-17T22-30-00Z (see 'list')")
+    d.add_argument("--target")
+    d.add_argument("--guest", nargs="+", metavar="ID", help="every backup of these guests (see --source, --before)")
+    d.add_argument("--source", help="with --guest: only the backups from this source")
+    d.add_argument("--before", metavar="DATE",
+                   help="with --guest: only the backups taken before this date (YYYY-MM-DD or YYYY-MM-DDTHH:MM, "
+                        "local time)")
+    d.add_argument("--dry-run", action="store_true", help="only show what would be deleted")
+    d.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    d.set_defaults(func=cmd_delete)
+
+    for name, protected, text in (("protect", True, "never delete these backups"),
+                                  ("unprotect", False, "allow these backups to be deleted again")):
+        pr = sub.add_parser(name, help=text)
+        pr.add_argument("backups", nargs="+", metavar="BACKUP")
+        pr.add_argument("--target")
+        pr.set_defaults(func=cmd_protect, protected=protected)
+
     jobs_help = "chunks read, decompressed and checked at the same time (default: %(default)s)"
     v = sub.add_parser("verify", help="re-read chunks and check their digests")
     v.add_argument("--target")
@@ -510,7 +582,8 @@ def main(argv: list[str] | None = None) -> int:
     except AccessDenied as exc:
         log.error("%s", exc)
         return 3
-    except (TargetUnavailable, PlatformError, RemoteCommandError, FileExistsError, FileNotFoundError) as exc:
+    except (TargetUnavailable, PlatformError, RemoteCommandError, FileExistsError, FileNotFoundError,
+            RunBusy) as exc:
         log.error("%s", exc)
         return 1
     except KeyboardInterrupt:

@@ -46,8 +46,14 @@ antigrafa backup --all --target nas     # back up everything now
 antigrafa list --target nas             # list the backups
 antigrafa verify --target nas           # check the backups can be read
 antigrafa restore-guest --target nas <backup>   # <backup>: a name shown by 'list'
+antigrafa delete --target nas <backup>  # delete a backup (asks first; --dry-run to see)
+antigrafa delete --guest 101 --before 2026-11-01   # older backups of a guest
+antigrafa protect <backup>              # never delete it (unprotect: allow it again)
 antigrafa job list                      # scheduled backups
 ```
+
+A deleted backup frees no space yet: its chunks may be shared with other backups, and
+only a garbage collection (to come, see the roadmap) will remove those no backup uses.
 
 - `-v`: more details, `-q`: errors only, `--help`: all the options of a command.
 - Web page: create a user with `antigrafa web adduser admin`, then open `https://<machine>:8443/`.
