@@ -1,5 +1,34 @@
 # Roadmap
 
+## Bugs
+
+- [ ] A base snapshot left on the node forever: with `incremental` (ZFS storage
+      snapshots), deleting the latest backup of a guest leaves the snapshot it kept as the
+      next base. The next backup starts from the older backup (whose base is gone: full
+      read, correct), and `drop_previous_bases` only removes that older base, so the
+      orphan grows with every write of the guest. "Antigrafa snapshots left over" warns
+      about it at each backup, but nothing removes it. Fix: once a backup is complete,
+      remove the other `antigrafa_` snapshots of each of its volumes
+- [ ] Manifests read in the system encoding: `read_manifest` reads with the locale
+      encoding, `write_manifest` writes UTF-8. On Windows (cp1252), a guest named `café`
+      is read `cafÃ©`, and the UUID written when the web interface starts writes it back
+      that way. Linux (UTF-8) is not affected. Fix: read with `encoding="utf-8"`
+- [ ] One unreadable manifest stops `list`, `delete` and the UUID lookup for the whole
+      target, so the broken backup cannot even be deleted. Fix: skip it with a warning,
+      and let `delete` remove it by its name
+- [ ] `delete` warns that after deleting the latest backup of a guest "a container is read
+      whole once": true for a ZFS `incremental` disk, not for a container in the "files"
+      format (only the files changed since the older backup are read)
+- [ ] The directory of a guest (`<source>/<vm|ct>/<id>/`) stays, empty, once all its
+      backups are deleted
+- [ ] The directory of a backup killed during its run (no manifest) is neither listed nor
+      deleted, and keeps its partial indexes; to remove with the garbage collection
+      (step 3 below)
+- [ ] Keep the original error when snapshot deletion also fails (the deletion error
+      replaces it today)
+- [ ] Clean error messages in `restore`/`verify`; remove the partial output file of a
+      failed `restore`
+
 ## Reliability (I/O errors)
 
 - [ ] Quarantine corrupted chunks: `verify` renames them to `.bad`, and a backup rewrites
@@ -9,9 +38,6 @@
 - [ ] Stop the whole batch on the first destination error (`ENOSPC`, `EIO`, `ESTALE`)
       instead of snapshotting the remaining guests
 - [ ] Bounded retries for transient errors (SSH, Proxmox API)
-- [ ] Keep the original error when snapshot deletion also fails
-- [ ] Clean error messages in `restore`/`verify`; remove the partial output file of a
-      failed `restore`
 
 ## Configurable chunk size
 
