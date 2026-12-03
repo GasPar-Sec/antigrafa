@@ -45,7 +45,7 @@ antigrafa guests                        # list the VMs and containers
 antigrafa backup --all --target nas     # back up everything now
 antigrafa list --target nas             # list the backups
 antigrafa verify --target nas           # check the backups can be read
-antigrafa restore-guest --target nas <backup>   # <backup>: a name shown by 'list'
+antigrafa restore-guest --target nas <backup>   # <backup>: its name or its UUID, shown by 'list'
 antigrafa delete --target nas <backup>  # delete a backup (asks first; --dry-run to see)
 antigrafa delete --guest 101 --before 2026-11-01   # older backups of a guest
 antigrafa protect <backup>              # never delete it (unprotect: allow it again)

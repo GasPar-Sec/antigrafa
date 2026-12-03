@@ -28,7 +28,7 @@ from antigrafa.platforms.proxmox.restore import (
 )
 from antigrafa.progress import Progress
 from antigrafa.restore import backup_disks, restore_guest
-from antigrafa.targets import Repository, TargetConfig
+from antigrafa.targets import BackupNotFound, Repository, TargetConfig
 
 CHUNK = 1024
 
@@ -752,6 +752,24 @@ def test_restore_reads_the_backup_from_the_repository(tmp_path):
         other = _platform(node, API())
         other.name = "c2"
         restore_guest(other, repo, "c1/vm/650/2026-11-21T10-00-00Z", RestoreRequest("210"))
+
+
+def test_a_backup_is_restored_by_its_uuid_too(tmp_path):
+    repo = Repository(TargetConfig(name="t", path=str(tmp_path / "repo")))
+    (tmp_path / "repo").mkdir()
+    repo.open()
+    backup = tmp_path / "repo" / "c1" / "vm" / "650" / "2026-11-21T10-00-00Z"
+    backup.mkdir(parents=True)
+    write_index(backup / "scsi0.img.fidx", len(IMAGE), CHUNK,
+                [repo.store.insert(IMAGE[i : i + CHUNK]) for i in range(0, len(IMAGE), CHUNK)])
+    uuid = "0b9f6f3e-2c1a-4f6e-9d55-3a1b2c3d4e5f"
+    write_manifest(backup, {**MANIFEST, "uuid": uuid, "disks": [{**MANIFEST["disks"][0], "size": len(IMAGE)}]})
+
+    done = restore_guest(_platform(Node(tmp_path), API()), repo, uuid.upper(), RestoreRequest("901"))
+    assert done.startswith("VM 901 restored")
+    with pytest.raises(BackupNotFound, match="no backup with UUID"):
+        restore_guest(_platform(Node(tmp_path), API()), repo, "0b9f6f3e-2c1a-4f6e-9d55-000000000000",
+                      RestoreRequest("902"))
 
 
 def test_guest_id_asked_on_a_terminal(monkeypatch):

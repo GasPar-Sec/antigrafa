@@ -117,6 +117,10 @@ collection, which reads every backup left, may tell that one is no longer used.
       `--before`; `--dry-run`, asks first unless `--yes`), under the run lock; the
       directory moved into `.trash` at once, so an interrupted deletion never leaves half
       a backup. `antigrafa protect` / `unprotect`: a protected backup is never deleted
+- [x] A UUID for each backup, in its manifest, never the same as another backup of the
+      target; an older backup without one gets it written when the web interface starts
+      (until then, one derived from its name). `delete`, `protect`, `verify`, `restore`,
+      `restore-guest` and the web restore take the name or the UUID
 - [ ] Step 2: retention per backup job (`keep_last`, `keep_days`, `keep_daily`,
       `keep_weekly`, `keep_monthly`, `keep_yearly`), never the last backup of a guest nor
       a protected one; a `prune` job type in the scheduler, `prune_after` on a backup job,
@@ -134,6 +138,16 @@ collection, which reads every backup left, may tell that one is no longer used.
 - [ ] Step 7: free the space when deleting (`delete --gc`, a box on the web page, off by
       default): only the chunks of the deleted backups are candidates, kept when any
       other backup still uses them
+- [ ] Retention lock (compliance), per target: `retention_lock_days` (e.g. 180 for a
+      rule "no backup deleted before 180 days"). A backup younger than that is never
+      deleted, whatever asks: `delete`, `prune`, the web page, `unprotect` changes
+      nothing. The lock is written in the target itself, not only in the configuration:
+      it can be raised, never lowered nor removed, so editing `antigrafa.toml` does not
+      lift it. The age comes from the backup time in its name, not from file dates.
+      Shown by `list` (locked until …) and the web page; `delete --dry-run` and the
+      retention preview say which backups the lock keeps. Limit to document: it binds
+      Antigrafa, not someone with root on the storage; true immutability needs the
+      storage (ZFS snapshot holds, an immutable NAS share, S3 Object Lock)
 
 ## Source load: measure what the guests feel
 

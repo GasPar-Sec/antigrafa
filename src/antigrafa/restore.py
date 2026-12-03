@@ -135,8 +135,9 @@ def restore_guest(
     cancel: threading.Event | None = None,
     jobs: int = 4,
 ) -> str:
-    """Restore the backup ``backup`` (path in the repository) as ``request`` says."""
-    backup_dir = repo.resolve(backup)
+    """Restore the backup ``backup`` (its name in the repository, or its UUID) as ``request`` says."""
+    backup = repo.find_backup(backup)
+    backup_dir = repo.backup_dir(backup)
     manifest = read_manifest(backup_dir)
     if manifest.get("source") not in (None, platform.name):
         raise PlatformError(f"{backup} comes from source {manifest.get('source')}, not {platform.name}")
