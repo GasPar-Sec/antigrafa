@@ -8,6 +8,8 @@ Repository layout:
         manifest.json                              written last = backup is complete
         <disk>.img.fidx | <disk>.tar.fidx          chunk index
         <disk>.catalog.didx                        or, a container file by file: its catalog
+        protected                                  present: never deleted (see ``protect``)
+    <root>/.trash/                                 backups being deleted (see ``delete_backup``)
 
 ``<source>`` is the name of the ``[source.<name>]`` section: guests of different
 clusters or platforms never mix, even when their ids are the same.
@@ -20,21 +22,54 @@ import ctypes.util
 import errno
 import logging
 import os
+import shutil
+import time
 from dataclasses import dataclass
-from datetime import datetime
-from pathlib import Path
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
 
 from .chunkstore import ChunkStore
 from .index import MANIFEST_NAME, read_manifest
 from .platforms.base import KINDS, check_name
 
 TS_FORMAT = "%Y-%m-%dT%H-%M-%SZ"
+TRASH_DIR = ".trash"
+PROTECTED_NAME = "protected"
 
 log = logging.getLogger(__name__)
 
 
 class TargetUnavailable(Exception):
     pass
+
+
+class BackupNotFound(Exception):
+    pass
+
+
+class BackupProtected(Exception):
+    pass
+
+
+def backup_time(name: str) -> datetime:
+    """When a backup was taken, from the name of its directory (UTC)."""
+    return datetime.strptime(name, TS_FORMAT).replace(tzinfo=timezone.utc)
+
+
+def backup_parts(name: str) -> tuple[str, str, str, str]:
+    """``source/kind/guest id/time`` (as ``list`` shows it, either separator): its 4 parts,
+    each checked to be one safe path component."""
+    parts = PurePosixPath(name.replace("\\", "/")).parts
+    if len(parts) != 4 or parts[1] not in KINDS:
+        raise ValueError(f"not a backup: {name} (source/vm|ct/guest id/time, as shown by 'list')")
+    source, kind, guest_id, when = parts
+    check_name(source, "source name")
+    check_name(guest_id, "guest id")
+    try:
+        backup_time(when)
+    except ValueError:
+        raise ValueError(f"not a backup: {name} ({when!r} is not a backup time)") from None
+    return source, kind, guest_id, when
 
 
 @dataclass
@@ -179,3 +214,62 @@ class Repository:
                     snap = manifest.parent
                     found.append((str(snap.relative_to(self.root)), read_manifest(snap)))
         return found
+
+    # ------------------------------------------------------------------ deleting
+
+    def backup_dir(self, name: str) -> Path:
+        """Directory of the complete backup ``name``; BackupNotFound when there is none."""
+        path = self.root.joinpath(*backup_parts(name))
+        if not (path / MANIFEST_NAME).is_file():
+            raise BackupNotFound(f"{self.cfg.name}: no backup {name}")
+        return path
+
+    @staticmethod
+    def is_protected(backup_dir: Path) -> bool:
+        return (backup_dir / PROTECTED_NAME).exists()
+
+    def protect(self, name: str, protected: bool = True) -> bool:
+        """Protect a backup from deletion, or remove its protection; False: nothing changed."""
+        marker = self.backup_dir(name) / PROTECTED_NAME
+        if marker.exists() == protected:
+            return False
+        if protected:
+            marker.write_text("This backup is never deleted: antigrafa unprotect to allow it.\n", encoding="utf-8")
+        else:
+            marker.unlink()
+        return True
+
+    def delete_backup(self, name: str) -> None:
+        """Delete one complete backup; never a chunk (garbage collection removes those).
+
+        The directory is first moved into ``.trash`` at once: a deletion interrupted
+        afterwards never leaves half a backup in the listings, and ``empty_trash``
+        finishes it. The caller holds the run lock (no backup or restore at the same time).
+        """
+        path = self.backup_dir(name)
+        if self.is_protected(path):
+            raise BackupProtected(f"{self.cfg.name}: {name} is protected (antigrafa unprotect to delete it)")
+        trash = self.root / TRASH_DIR
+        trash.mkdir(exist_ok=True)
+        moved = trash / f"{'_'.join(backup_parts(name))}.{os.getpid()}.{time.time_ns()}"
+        os.rename(path, moved)
+        self._remove(moved)
+
+    def empty_trash(self) -> int:
+        """Finish the deletions left in ``.trash``; the number of backups removed."""
+        trash = self.root / TRASH_DIR
+        if not trash.is_dir():
+            return 0
+        return sum(self._remove(entry) for entry in sorted(trash.iterdir()))
+
+    @staticmethod
+    def _remove(path: Path) -> bool:
+        try:
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        except OSError as exc:  # left in .trash: removed by the next deletion
+            log.warning("cannot remove %s yet: %s", path, exc)
+            return False
+        return True

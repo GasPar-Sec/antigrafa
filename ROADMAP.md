@@ -107,6 +107,34 @@ files that changed.
       first backup after "tar" ones reads every file once
 - [ ] Web interface: restore one file or directory of a container
 
+## Deleting backups, retention and garbage collection
+
+Nothing is ever deleted today: the target only grows. A backup deleted is its directory,
+never a chunk: chunks are shared by every backup of the target, and only a garbage
+collection, which reads every backup left, may tell that one is no longer used.
+
+- [x] Step 1: `antigrafa delete` (backups named, or `--guest` with `--source` and
+      `--before`; `--dry-run`, asks first unless `--yes`), under the run lock; the
+      directory moved into `.trash` at once, so an interrupted deletion never leaves half
+      a backup. `antigrafa protect` / `unprotect`: a protected backup is never deleted
+- [ ] Step 2: retention per backup job (`keep_last`, `keep_days`, `keep_daily`,
+      `keep_weekly`, `keep_monthly`, `keep_yearly`), never the last backup of a guest nor
+      a protected one; a `prune` job type in the scheduler, `prune_after` on a backup job,
+      `antigrafa prune [--dry-run]`
+- [ ] Step 3: garbage collection under the run lock: mark the chunks of every backup left
+      (the catalogs of the "files" format decoded), then remove the others; any index that
+      cannot be read stops it before the first removal. A `gc` job type, `antigrafa gc
+      [--dry-run]`. No grace period: `antigrafa backup` takes the run lock first
+- [ ] One folder per Antigrafa machine in a target (its own chunks and backups), so that
+      two machines never share or collect each other's chunks
+- [ ] Step 4: web interface: delete backups, protect them, the retention of each job,
+      the `prune` and `gc` jobs and their results
+- [ ] Step 5: run the garbage collection now (command line and web)
+- [ ] Step 6: apply the retention now, after a preview (command line and web)
+- [ ] Step 7: free the space when deleting (`delete --gc`, a box on the web page, off by
+      default): only the chunks of the deleted backups are candidates, kept when any
+      other backup still uses them
+
 ## Source load: measure what the guests feel
 
 Today the read throttle (`SourceThrottle`) follows one number: the node's iowait (`wait`
@@ -173,7 +201,8 @@ it took `ps`, `zpool iostat`, `iostat` and `ss` on three machines.
 - [ ] Repair: `verify` removes a damaged chunk and the next backup sends it again (with
       `remote_hash`, a chunk unchanged on the source is never sent again, so a chunk
       damaged at the destination stays damaged until then)
-- [ ] Retention (prune) and garbage collection of orphaned chunks
+- [ ] Retention (prune) and garbage collection of orphaned chunks, see
+      [Deleting backups](#deleting-backups-retention-and-garbage-collection)
 - [ ] Content-defined chunking (CDC) for container tar archives (or the "files" format
       below: each file cut on its own, so a change shifts nothing outside it)
 - [x] Containers on ZFS backed up file by file (`container_format = "files"`), see
