@@ -582,6 +582,7 @@ class BackupRunner:
     def _manifest(self, g: Guest, when: datetime, snapname: str, config: dict, results: list[DiskResult]) -> dict:
         return {
             "format_version": 2,
+            "uuid": self.repo.new_uuid(),  # names the backup, as its path does; no other backup has it
             "antigrafa_version": __version__,
             "source": self.platform.name,
             "platform": self.platform.type,

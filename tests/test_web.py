@@ -23,7 +23,7 @@ from cryptography.x509.oid import NameOID
 from antigrafa import cli
 from antigrafa.config import Config, ConfigError, Tuning, WebConfig
 from antigrafa.platforms.base import AccessDenied, Guest, PlatformError
-from antigrafa.targets import TargetConfig
+from antigrafa.targets import Repository, TargetConfig
 from antigrafa.web import certs, files, manager as manager_module, server, settings as web_settings, views
 from antigrafa.web.manager import BackupManager, Busy
 from test_jobs import FakeStream, MemoryDisk, MemoryPlatform
@@ -493,6 +493,22 @@ def test_manager_lists_the_backups_of_a_target(lab):
     assert backup["time"] and backup["disks"] == [{"key": "rootfs", "volume": "memory:rootfs", "size": 5000}]
     with pytest.raises(ConfigError, match="unknown target"):
         lab.manager.backups("nope")
+
+
+def test_manager_restores_a_backup_named_by_its_uuid(lab, monkeypatch):
+    backup = _backed_up(lab)
+    import uuid
+
+    assert uuid.UUID(backup["uuid"]).version == 4  # from its manifest
+    fake = FakeRestore()
+    fake.go.set()
+    monkeypatch.setattr(manager_module, "restore_guest", fake)
+    run = lab.manager.start_restore(target=None, backup=backup["uuid"], user="bob")
+    _wait(lambda: not run.active)
+    assert fake.calls[0][1] == backup["path"]  # the engine gets its name
+    assert run.details()["backup"] == backup["path"]
+    with pytest.raises(ConfigError, match="no backup 00000000-0000-4000-8000-000000000000 in target local"):
+        lab.manager.start_restore(target=None, backup="00000000-0000-4000-8000-000000000000", user="bob")
 
 
 def test_manager_restores_a_backup_and_reports_it(lab, monkeypatch):
@@ -1344,3 +1360,40 @@ def test_account_ignores_an_unknown_form(client):
     assert client.post("/account/", {"form": "other"}).status_code == 200
     assert "is changed" not in client.get("/account/?saved=nonsense").content.decode()
     assert client.delete("/account/").status_code == 405
+
+
+def test_the_older_backups_get_a_uuid_when_the_web_interface_starts(tmp_path, caplog):
+    from datetime import datetime, timezone
+
+    from antigrafa.index import read_manifest, write_manifest
+
+    repo = Repository(TargetConfig(name="nas", path=str(tmp_path / "repo")))
+    repo.open()
+    snap = repo.create_snapshot_dir("lab", "ct", "2", datetime(2026, 11, 1, tzinfo=timezone.utc))
+    write_manifest(snap, {"disks": []})  # made before backups had a UUID
+    cfg = SimpleNamespace(targets={"nas": repo.cfg,
+                                   "usb": TargetConfig(name="usb", path=str(tmp_path / "unplugged" / "repo"))})
+    with caplog.at_level(logging.INFO):
+        server.assign_uuids(cfg)
+    assert read_manifest(snap)["uuid"]
+    assert "nas: a UUID written for 1 older backup(s)" in caplog.text
+    assert "target usb: UUIDs of older backups not written" in caplog.text  # the others still done
+
+
+def test_serve_writes_the_missing_uuids_first(web_config, monkeypatch):
+    called = []
+    monkeypatch.setattr(server, "assign_uuids", called.append)
+
+    class Interrupted:
+        def start(self):
+            assert called == [web_config]  # before it listens
+            raise KeyboardInterrupt
+
+        def stop(self):
+            pass
+
+    views.set_manager(SimpleNamespace(shutdown=lambda: None))
+    try:
+        assert server.serve(web_config, "x", server=Interrupted()) == 0
+    finally:
+        views.set_manager(None)

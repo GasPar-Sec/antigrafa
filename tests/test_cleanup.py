@@ -3,15 +3,16 @@
 import logging
 import os
 import shutil
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from test_cli import CHUNK, _reset_logging, backup, config, repo_dir  # noqa: F401 - fixtures
 
-from antigrafa import cleanup, cli
+from antigrafa import cleanup, cli, targets
 from antigrafa.cleanup import RunBusy, delete_backups, list_backups, run_lock, select_backups
 from antigrafa.config import ConfigError
-from antigrafa.index import read_index, write_index, write_manifest
+from antigrafa.index import read_index, read_manifest, write_index, write_manifest
 from antigrafa.runlock import RunLock
 from antigrafa.targets import (
     PROTECTED_NAME,
@@ -21,6 +22,7 @@ from antigrafa.targets import (
     Repository,
     TargetConfig,
     backup_parts,
+    backup_uuid,
 )
 
 T0 = datetime(2026, 11, 1, 22, 30, tzinfo=timezone.utc)
@@ -400,3 +402,156 @@ def test_protect_and_unprotect(lock_config, backup, capsys, caplog):
     assert cli.main(["-c", lock_config, "unprotect", SNAP]) == 0
     assert "no longer protected" in capsys.readouterr().out
     assert cli.main(["-c", lock_config, "unprotect", "cluster1/vm/100/2030-01-01T00-00-00Z"]) == 2
+
+
+# --------------------------------------------------------------------------- UUIDs
+
+
+def test_a_backup_has_the_uuid_of_its_manifest(repo):
+    name = _backup(repo, T0)
+    manifest = read_manifest(repo.root / name)
+    write_manifest(repo.root / name, {**manifest, "uuid": "{0B9F6F3E-2C1A-4F6E-9D55-3A1B2C3D4E5F}"})
+    [b] = list_backups(repo)
+    assert b.uuid == "0b9f6f3e-2c1a-4f6e-9d55-3a1b2c3d4e5f"  # in its usual form
+
+
+def test_an_older_backup_has_a_uuid_derived_from_its_name(repo, tmp_path):
+    name = _backup(repo, T0)  # no "uuid" in its manifest, as before backups had one
+    first = backup_uuid(name, read_manifest(repo.root / name))
+    assert first == backup_uuid(name.replace("/", "\\"), {"uuid": "not a uuid"})  # always the same
+    assert first != backup_uuid("cluster1/vm/101/2026-11-01T22-30-00Z", {})
+    # the same backup read by another machine, from another folder: the same UUID
+    other = Repository(TargetConfig(name="copy", path=str(tmp_path / "copy")))
+    other.open()
+    _backup(other, T0)
+    assert [b.uuid for b in list_backups(other)] == [first]
+
+
+def test_a_backup_is_found_by_its_name_or_its_uuid(history):
+    backups = {b.path: b.uuid for b in list_backups(history)}
+    name = "lab/vm/100/2026-11-01T22-30-00Z"
+    assert history.find_backup(name) == name
+    assert history.find_backup(name.replace("/", "\\")) == name
+    assert history.find_backup(backups[name]) == name
+    assert history.find_backup(backups[name].upper()) == name
+    assert len(set(backups.values())) == len(backups)  # one each
+
+
+@pytest.mark.parametrize(
+    ("ref", "message"),
+    [
+        ("00000000-0000-4000-8000-000000000000", "no backup with UUID 00000000-0000-4000-8000-000000000000"),
+        ("cluster1/vm/100/2030-01-01T00-00-00Z", "no backup cluster1/vm/100/2030"),
+        ("cluster1/vm/100", "not a backup.*; or give its UUID"),
+        ("../outside", "not a backup"),
+    ],
+)
+def test_a_backup_that_is_not_there_is_not_found(history, ref, message):
+    with pytest.raises(BackupNotFound, match=message):
+        history.find_backup(ref)
+
+
+def test_backups_named_by_uuid(history):
+    backups = list_backups(history)
+    target = backups[0]
+    sel = select_backups(backups, [target.uuid, target.path])  # the same one, twice
+    assert _paths(sel.chosen) == [target.path]
+    history.protect(target.path)
+    with pytest.raises(ConfigError, match=f"{target.path} is protected"):
+        select_backups(list_backups(history), [target.uuid])
+    with pytest.raises(ConfigError, match="no backup 00000000-0000-4000-8000-000000000000"):
+        select_backups(backups, ["00000000-0000-4000-8000-000000000000"])
+    with pytest.raises(ConfigError, match="; or give its UUID"):
+        select_backups(backups, ["cluster1/vm"])
+
+
+def _uuid(repo, name=SNAP):
+    return backup_uuid(name, read_manifest(repo.root / name))
+
+
+def test_list_shows_the_uuid(lock_config, backup, capsys):
+    assert cli.main(["-c", lock_config, "list"]) == 0
+    assert _uuid(backup[0]) in capsys.readouterr().out
+
+
+def test_every_command_takes_a_uuid(lock_config, backup, tmp_path, capsys):
+    repo, data, _ = backup
+    ref = _uuid(repo)
+    assert cli.main(["-c", lock_config, "verify", ref]) == 0
+    assert f"OK    {SNAP}" in capsys.readouterr().out
+    out = tmp_path / "disk.img"
+    assert cli.main(["-c", lock_config, "restore", ref, "scsi0", str(out)]) == 0
+    assert out.read_bytes() == data
+    assert cli.main(["-c", lock_config, "protect", ref]) == 0
+    assert f"{SNAP}: protected" in capsys.readouterr().out
+    assert cli.main(["-c", lock_config, "unprotect", ref]) == 0
+    assert cli.main(["-c", lock_config, "delete", "--yes", ref]) == 0
+    assert repo.list_snapshots() == []
+
+
+def test_an_unknown_uuid_is_an_error(lock_config, backup, tmp_path, caplog):
+    unknown = "00000000-0000-4000-8000-000000000000"
+    assert cli.main(["-c", lock_config, "restore", unknown, "scsi0", str(tmp_path / "x")]) == 1
+    assert cli.main(["-c", lock_config, "verify", unknown]) == 1
+    assert cli.main(["-c", lock_config, "delete", "--yes", unknown]) == 2
+    assert caplog.text.count("no backup") == 3 and not (tmp_path / "x").exists()
+
+
+def test_a_new_uuid_is_never_one_a_backup_already_has(repo, monkeypatch):
+    stored = _backup(repo, T0)
+    write_manifest(repo.root / stored, {**read_manifest(repo.root / stored), "uuid": "11111111-1111-4111-8111-111111111111"})
+    older = _backup(repo, T0 + DAY)  # no UUID in its manifest: the one derived from its name
+    derived = backup_uuid(older, {})
+    drawn = iter([uuid.UUID("11111111-1111-4111-8111-111111111111"), uuid.UUID(derived),
+                  uuid.UUID("22222222-2222-4222-8222-222222222222"), uuid.UUID("22222222-2222-4222-8222-222222222222"),
+                  uuid.UUID("33333333-3333-4333-8333-333333333333")])
+    monkeypatch.setattr(uuid, "uuid4", lambda: next(drawn))
+    assert repo.new_uuid() == "22222222-2222-4222-8222-222222222222"  # the first two are taken
+    assert repo.new_uuid() == "33333333-3333-4333-8333-333333333333"  # so is the one just given
+
+
+def test_older_backups_get_their_uuid_written(repo, caplog):
+    older, newer = _backup(repo, T0), _backup(repo, T0 + DAY)
+    write_manifest(repo.root / newer, {**read_manifest(repo.root / newer), "uuid": "11111111-1111-4111-8111-111111111111"})
+    shown = {b.path: b.uuid for b in list_backups(repo)}
+
+    with caplog.at_level(logging.INFO):
+        assert repo.assign_missing_uuids() == 1
+    assert read_manifest(repo.root / older)["uuid"] == shown[older]  # the UUID it was known by
+    assert read_manifest(repo.root / older)["disks"]  # the rest of its manifest kept
+    assert {b.path: b.uuid for b in list_backups(repo)} == shown
+    assert "a UUID written for 1 older backup(s)" in caplog.text
+    assert repo.assign_missing_uuids() == 0  # nothing left to do
+
+
+def test_an_older_backup_whose_uuid_is_taken_gets_a_new_one(repo):
+    older, copy = _backup(repo, T0), _backup(repo, T0 + DAY)
+    derived = backup_uuid(older, {})
+    write_manifest(repo.root / copy, {**read_manifest(repo.root / copy), "uuid": derived})  # holds it already
+    assert repo.assign_missing_uuids() == 1
+    new = read_manifest(repo.root / older)["uuid"]
+    assert new != derived and uuid.UUID(new).version == 4
+    assert repo.find_backup(derived) == copy and repo.find_backup(new) == older
+
+
+def test_a_manifest_that_cannot_be_written_keeps_its_derived_uuid(repo, monkeypatch, caplog):
+    older = _backup(repo, T0)
+
+    def refused(directory, manifest):
+        raise PermissionError(13, "Read-only file system")
+
+    monkeypatch.setattr(targets, "write_manifest", refused)
+    with caplog.at_level(logging.WARNING):
+        assert repo.assign_missing_uuids() == 0
+    assert "cannot write its UUID: [Errno 13] Read-only file system" in caplog.text
+    assert "uuid" not in read_manifest(repo.root / older)
+    assert repo.find_backup(backup_uuid(older, {})) == older  # still found by it
+
+
+def test_two_backups_with_the_same_uuid_are_reported(repo, caplog):
+    a, b = _backup(repo, T0), _backup(repo, T0 + DAY)
+    for name in (a, b):  # a backup copied by hand, for instance
+        write_manifest(repo.root / name, {**read_manifest(repo.root / name), "uuid": "11111111-1111-4111-8111-111111111111"})
+    with caplog.at_level(logging.WARNING):
+        assert repo.assign_missing_uuids() == 0
+    assert "the same UUID 11111111-1111-4111-8111-111111111111 for 2 backups" in caplog.text

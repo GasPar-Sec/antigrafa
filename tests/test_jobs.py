@@ -1,6 +1,7 @@
 import io
 import logging
 import os
+import uuid
 
 import pytest
 
@@ -248,6 +249,7 @@ def test_any_platform_end_to_end(repo, tmp_path, caplog):
     assert vm_path.split(os.sep)[:3] == ["lab", "vm", "vm-42"]
     m = snaps[vm_path]
     assert m["format_version"] == 2
+    assert uuid.UUID(m["uuid"]).version == 4  # a new, random UUID per backup
     assert m["platform"] == "memory" and m["source"] == "lab"
     assert m["guest"] == {"id": "vm-42", "kind": "vm", "name": "web", "host": "esx1"}
     assert m["config"] == {"cpus": 2}

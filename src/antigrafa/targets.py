@@ -5,7 +5,7 @@ Repository layout:
     <root>/.chunks/...                             shared chunks (deduplication)
     <root>/<source>/vm/<guest id>/<timestamp>/     one VM backup
     <root>/<source>/ct/<guest id>/<timestamp>/     one container backup
-        manifest.json                              written last = backup is complete
+        manifest.json                              written last = backup is complete; its "uuid"
         <disk>.img.fidx | <disk>.tar.fidx          chunk index
         <disk>.catalog.didx                        or, a container file by file: its catalog
         protected                                  present: never deleted (see ``protect``)
@@ -23,18 +23,22 @@ import errno
 import logging
 import os
 import shutil
+import threading
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 from .chunkstore import ChunkStore
-from .index import MANIFEST_NAME, read_manifest
+from .index import MANIFEST_NAME, read_manifest, write_manifest
 from .platforms.base import KINDS, check_name
 
 TS_FORMAT = "%Y-%m-%dT%H-%M-%SZ"
 TRASH_DIR = ".trash"
 PROTECTED_NAME = "protected"
+# The UUID of a backup made before backups had one: derived from its name, so always the same
+LEGACY_UUID_NAMESPACE = uuid.UUID("6f1c3b0e-8a52-4d7e-9b1a-2c4f5e6d7a80")
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +58,25 @@ class BackupProtected(Exception):
 def backup_time(name: str) -> datetime:
     """When a backup was taken, from the name of its directory (UTC)."""
     return datetime.strptime(name, TS_FORMAT).replace(tzinfo=timezone.utc)
+
+
+def backup_uuid(name: str, manifest: dict) -> str:
+    """The UUID of backup ``name``: the one of its manifest, or for an older backup one
+    derived from its name (``source/kind/guest id/time``), so that it never changes."""
+    own = as_uuid(manifest.get("uuid"))
+    if own:
+        return own
+    return str(uuid.uuid5(LEGACY_UUID_NAMESPACE, "/".join(backup_parts(name))))
+
+
+def as_uuid(text) -> str | None:
+    """``text`` as a UUID in its usual form, or None when it is not one."""
+    if not isinstance(text, str):
+        return None
+    try:
+        return str(uuid.UUID(text.strip()))
+    except ValueError:
+        return None
 
 
 def backup_parts(name: str) -> tuple[str, str, str, str]:
@@ -150,6 +173,8 @@ class Repository:
         self._flush_at_end = cfg.sync != "none" and filesystem_sync_supported()
         sync_each = cfg.sync == "file" or (cfg.sync == "filesystem" and not self._flush_at_end)
         self.store = ChunkStore(self.root, sync_each=sync_each)
+        self._uuids: set[str] | None = None  # every UUID of the target, read once (see new_uuid)
+        self._uuids_lock = threading.Lock()
 
     def open(self) -> None:
         """Check that the destination is usable before writing anything.
@@ -223,6 +248,73 @@ class Repository:
         if not (path / MANIFEST_NAME).is_file():
             raise BackupNotFound(f"{self.cfg.name}: no backup {name}")
         return path
+
+    def find_backup(self, ref: str) -> str:
+        """The name (``source/kind/guest id/time``) of the complete backup that ``ref`` names:
+        its name, or its UUID (see ``list``); BackupNotFound when there is none."""
+        wanted = as_uuid(ref)
+        if wanted is None:
+            try:
+                name = "/".join(backup_parts(ref))
+            except ValueError as exc:
+                raise BackupNotFound(f"{self.cfg.name}: {exc}; or give its UUID") from None
+            self.backup_dir(name)
+            return name
+        for path, manifest in self.list_snapshots():
+            name = path.replace(os.sep, "/")
+            if backup_uuid(name, manifest) == wanted:
+                return name
+        raise BackupNotFound(f"{self.cfg.name}: no backup with UUID {wanted}")
+
+    # ------------------------------------------------------------------ UUIDs
+
+    def _known_uuids(self) -> set[str]:
+        """The UUIDs of every backup of the target (the caller holds ``_uuids_lock``)."""
+        if self._uuids is None:
+            self._uuids = {backup_uuid(p.replace(os.sep, "/"), m) for p, m in self.list_snapshots()}
+        return self._uuids
+
+    def new_uuid(self) -> str:
+        """A new random UUID that no backup of the target has, and that is now taken."""
+        with self._uuids_lock:
+            known = self._known_uuids()
+            value = str(uuid.uuid4())
+            while value in known:  # never seen, but checked: two backups never share one
+                value = str(uuid.uuid4())
+            known.add(value)
+            return value
+
+    def assign_missing_uuids(self) -> int:
+        """Write a UUID into the manifest of every backup that has none (made before backups
+        had one): the one it was already known by, derived from its name, unless another
+        backup holds it in its manifest (then a new one). The number of backups changed; a
+        manifest that cannot be written keeps its derived UUID and is logged."""
+        backups = [(p.replace(os.sep, "/"), m) for p, m in self.list_snapshots()]
+        stored: dict[str, list[str]] = {}
+        for name, manifest in backups:
+            own = as_uuid(manifest.get("uuid"))
+            if own:
+                stored.setdefault(own, []).append(name)
+        changed = 0
+        for name, manifest in backups:
+            if as_uuid(manifest.get("uuid")):
+                continue
+            derived = backup_uuid(name, manifest)
+            value = self.new_uuid() if derived in stored else derived
+            try:
+                write_manifest(self.root / name, {**manifest, "uuid": value})
+            except OSError as exc:
+                log.warning("%s: %s: cannot write its UUID: %s", self.cfg.name, name, exc)
+                continue
+            stored.setdefault(value, []).append(name)
+            changed += 1
+        for value, names in stored.items():
+            if len(names) > 1:  # a backup copied by hand, for instance: kept as it is
+                log.warning("%s: the same UUID %s for %d backups: %s", self.cfg.name, value, len(names),
+                            ", ".join(names))
+        if changed:
+            log.info("%s: a UUID written for %d older backup(s)", self.cfg.name, changed)
+        return changed
 
     @staticmethod
     def is_protected(backup_dir: Path) -> bool:

@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .config import ConfigError
 from .runlock import RunLock, describe
-from .targets import Repository, backup_parts, backup_time
+from .targets import Repository, as_uuid, backup_parts, backup_time, backup_uuid
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +36,7 @@ class Backup:
     time: datetime  # UTC
     manifest: dict
     protected: bool = False
+    uuid: str = ""
 
     @property
     def guest(self) -> tuple[str, str, str]:
@@ -58,7 +59,7 @@ def list_backups(repo: Repository) -> list[Backup]:
         path = path.replace("\\", "/")
         source, kind, guest_id, when = backup_parts(path)
         found.append(Backup(path, source, kind, guest_id, backup_time(when), manifest,
-                            repo.is_protected(repo.root / path)))
+                            repo.is_protected(repo.root / path), backup_uuid(path, manifest)))
     return found
 
 
@@ -85,7 +86,7 @@ def select_backups(
     source: str | None = None,
     before: datetime | None = None,
 ) -> Selection:
-    """The backups to delete: the ``paths`` named, or those of ``guests`` (from ``source``,
+    """The backups to delete: the ``paths`` named (a name or a UUID), or those of ``guests`` (from ``source``,
     taken before ``before``). A protected backup named is refused; one matched by its guest
     is kept and reported."""
     paths, guests = list(paths), set(guests)
@@ -94,20 +95,24 @@ def select_backups(
     if paths and (source or before):
         raise ConfigError("--source and --before only apply with --guest")
     by_path = {b.path: b for b in backups}
+    by_uuid = {b.uuid: b for b in backups}
     selection = Selection()
     if paths:
         for name in paths:
-            try:
-                key = "/".join(backup_parts(name))
-            except ValueError as exc:
-                raise ConfigError(str(exc)) from None
-            backup = by_path.get(key)
-            if backup in selection.chosen:  # named twice
-                continue
+            wanted = as_uuid(name)
+            if wanted is not None:
+                backup = by_uuid.get(wanted)
+            else:
+                try:
+                    backup = by_path.get("/".join(backup_parts(name)))
+                except ValueError as exc:
+                    raise ConfigError(f"{exc}; or give its UUID") from None
             if backup is None:
                 raise ConfigError(f"no backup {name} (see 'antigrafa list')")
+            if backup in selection.chosen:  # named twice
+                continue
             if backup.protected:
-                raise ConfigError(f"{key} is protected: antigrafa unprotect {key} to delete it")
+                raise ConfigError(f"{backup.path} is protected: antigrafa unprotect {backup.path} to delete it")
             selection.chosen.append(backup)
     else:
         for b in backups:

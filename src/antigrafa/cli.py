@@ -19,7 +19,7 @@ from .progress import Progress, ProgressLogHandler, human_bytes, human_duration
 from .restore import FilesDisk, disk_digests
 from .ssh import RemoteCommandError
 from .cleanup import RunBusy
-from .targets import BackupNotFound, TargetUnavailable
+from .targets import BackupNotFound, TargetUnavailable, backup_uuid
 
 log = logging.getLogger("antigrafa")
 
@@ -89,7 +89,8 @@ def cmd_list(cfg: Config, args) -> int:
         total = sum(d["size"] for d in m["disks"])
         name = m.get("guest", {}).get("name", "")
         protected = "  protected" if repo.is_protected(repo.root / path) else ""
-        print(f"{path:<48} {name:<20} {len(m['disks'])} disk(s)  {_human(total)}{protected}")
+        uuid = backup_uuid(path, m)
+        print(f"{path:<48} {uuid}  {name:<20} {len(m['disks'])} disk(s)  {_human(total)}{protected}")
     return 0
 
 
@@ -136,6 +137,7 @@ def cmd_protect(cfg: Config, args) -> int:
     repo = _repo(cfg, args.target)
     for name in args.backups:
         try:
+            name = repo.find_backup(name)
             changed = repo.protect(name, args.protected)
         except (BackupNotFound, ValueError) as exc:
             raise ConfigError(str(exc)) from None
@@ -146,7 +148,7 @@ def cmd_protect(cfg: Config, args) -> int:
 
 def cmd_verify(cfg: Config, args) -> int:
     repo = _repo(cfg, args.target)
-    snaps = [args.snapshot] if args.snapshot else [p for p, _ in repo.list_snapshots()]
+    snaps = [repo.find_backup(args.snapshot)] if args.snapshot else [p for p, _ in repo.list_snapshots()]
     # Indexes first (small): the number of distinct chunks gives the progress total
     # A "files" disk: its catalog's chunks, then those it points to, read here (they are
     # checked again below); a catalog that cannot be read is an error of that backup
@@ -207,7 +209,7 @@ def cmd_verify(cfg: Config, args) -> int:
 
 def cmd_restore(cfg: Config, args) -> int:
     repo = _repo(cfg, args.target)
-    snap_dir = repo.resolve(args.snapshot)
+    snap_dir = repo.backup_dir(repo.find_backup(args.snapshot))
     m = read_manifest(snap_dir)
     disk = next((d for d in m["disks"] if d["key"] == args.disk), None)
     if disk is None:
@@ -263,7 +265,8 @@ def cmd_restore_guest(cfg: Config, args) -> int:
     from .restore import restore_guest
 
     repo = _repo(cfg, args.target)
-    manifest = read_manifest(repo.resolve(args.backup))
+    backup = repo.find_backup(args.backup)
+    manifest = read_manifest(repo.backup_dir(backup))
     original = str((manifest.get("guest") or {}).get("id", ""))
     guest_id = args.id or _ask_guest_id(original)
     platform = _platform(cfg, args.source or manifest.get("source"))
@@ -272,7 +275,7 @@ def cmd_restore_guest(cfg: Config, args) -> int:
                              start=args.start)
     progress = args.progress_bar
     try:
-        done = restore_guest(platform, repo, args.backup, request, progress, jobs=args.jobs)
+        done = restore_guest(platform, repo, backup, request, progress, jobs=args.jobs)
     finally:
         progress.finish()
     print(done)
@@ -435,6 +438,9 @@ def _open_log_file(cfg: Config) -> logging.Handler | None:
     return handler
 
 
+BACKUP_HELP = "its name (e.g. cluster1/vm/100/2026-11-17T22-30-00Z) or its UUID, as 'list' shows them"
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="antigrafa", description="Backups for virtual machines and containers")
     p.add_argument("-c", "--config", default=default_config_path(), help="default: %(default)s")
@@ -470,7 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
     ls.set_defaults(func=cmd_list)
 
     d = sub.add_parser("delete", help="delete backups (their chunks stay until a garbage collection)")
-    d.add_argument("backups", nargs="*", metavar="BACKUP", help="e.g. cluster1/vm/100/2026-11-17T22-30-00Z (see 'list')")
+    d.add_argument("backups", nargs="*", metavar="BACKUP", help=BACKUP_HELP)
     d.add_argument("--target")
     d.add_argument("--guest", nargs="+", metavar="ID", help="every backup of these guests (see --source, --before)")
     d.add_argument("--source", help="with --guest: only the backups from this source")
@@ -484,7 +490,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name, protected, text in (("protect", True, "never delete these backups"),
                                   ("unprotect", False, "allow these backups to be deleted again")):
         pr = sub.add_parser(name, help=text)
-        pr.add_argument("backups", nargs="+", metavar="BACKUP")
+        pr.add_argument("backups", nargs="+", metavar="BACKUP", help=BACKUP_HELP)
         pr.add_argument("--target")
         pr.set_defaults(func=cmd_protect, protected=protected)
 
@@ -492,20 +498,20 @@ def build_parser() -> argparse.ArgumentParser:
     v = sub.add_parser("verify", help="re-read chunks and check their digests")
     v.add_argument("--target")
     v.add_argument("--jobs", type=int, default=4, help=jobs_help)
-    v.add_argument("snapshot", nargs="?")
+    v.add_argument("snapshot", nargs="?", metavar="BACKUP", help=f"{BACKUP_HELP} (default: every backup)")
     v.set_defaults(func=cmd_verify)
 
     r = sub.add_parser("restore", help="restore one disk to a file (raw image or tar)")
     r.add_argument("--path", help="a disk backed up file by file: only this file or directory, in a tar archive")
     r.add_argument("--target")
     r.add_argument("--jobs", type=int, default=4, help=jobs_help)
-    r.add_argument("snapshot", help="e.g. cluster1/vm/100/2026-11-17T22-30-00Z")
+    r.add_argument("snapshot", metavar="BACKUP", help=BACKUP_HELP)
     r.add_argument("disk", help="e.g. scsi0, rootfs")
     r.add_argument("output")
     r.set_defaults(func=cmd_restore)
 
     rg = sub.add_parser("restore-guest", help="recreate a guest from its backup on its platform (Proxmox VE)")
-    rg.add_argument("backup", help="e.g. cluster1/vm/100/2026-11-17T22-30-00Z (see 'list')")
+    rg.add_argument("backup", help=BACKUP_HELP)
     rg.add_argument("--target")
     rg.add_argument("--source", help="default: the source the backup came from")
     rg.add_argument("--id", help="guest id to restore as (asked on a terminal; default: the original one)")
@@ -583,7 +589,7 @@ def main(argv: list[str] | None = None) -> int:
         log.error("%s", exc)
         return 3
     except (TargetUnavailable, PlatformError, RemoteCommandError, FileExistsError, FileNotFoundError,
-            RunBusy) as exc:
+            RunBusy, BackupNotFound) as exc:
         log.error("%s", exc)
         return 1
     except KeyboardInterrupt:

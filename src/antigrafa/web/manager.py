@@ -43,7 +43,7 @@ from ..platforms.base import Guest, PlatformError, RestoreRequest
 from ..progress import Progress
 from ..restore import restore_guest
 from ..runlock import RunLock, describe, write_json
-from ..targets import mount_fstype
+from ..targets import BackupNotFound, backup_uuid, mount_fstype
 
 log = logging.getLogger(__name__)
 
@@ -194,6 +194,7 @@ def backup_dict(path: str, manifest: dict) -> dict:
     parts = path.split("/")
     return {
         "path": path,
+        "uuid": backup_uuid(path, manifest),
         "source": manifest.get("source") or parts[0],
         "kind": guest.get("kind") or (parts[1] if len(parts) > 1 else ""),
         "id": str(guest.get("id") or (parts[2] if len(parts) > 2 else "")),
@@ -560,11 +561,13 @@ class BackupManager:
             cfg = self.config()
             repo = open_repository(cfg, target or None)
             try:
-                backup_dir = repo.resolve(backup)
+                repo.resolve(backup)  # never outside the target
+                backup = repo.find_backup(backup)  # its name or its UUID
             except ValueError as exc:
                 raise ConfigError(str(exc)) from None
-            if not backup_dir.is_dir():
-                raise ConfigError(f"no backup {backup} in target {repo.cfg.name}")
+            except BackupNotFound:
+                raise ConfigError(f"no backup {backup} in target {repo.cfg.name}") from None
+            backup_dir = repo.backup_dir(backup)
             manifest = read_manifest(backup_dir)
             platform = open_platform(cfg, manifest.get("source") or None)
             original = manifest.get("guest") or {}

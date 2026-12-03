@@ -78,6 +78,7 @@ def serve(cfg: Config, config_path: str, server=None) -> int:
     if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
         # systemd stops services with SIGTERM: stop like Ctrl+C, snapshots removed
         previous = signal.signal(signal.SIGTERM, _interrupt)
+    assign_uuids(cfg)
     log.info("web interface: %s", address(cfg))
     try:
         server.start()
@@ -89,6 +90,19 @@ def serve(cfg: Config, config_path: str, server=None) -> int:
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
     return 0
+
+
+def assign_uuids(cfg: Config) -> None:
+    """At start: a UUID written for the older backups of every target that has none."""
+    from ..targets import Repository, TargetUnavailable
+
+    for target in cfg.targets.values():
+        repo = Repository(target)
+        try:
+            repo.open()
+            repo.assign_missing_uuids()
+        except (TargetUnavailable, OSError) as exc:  # tried again at the next start
+            log.warning("target %s: UUIDs of older backups not written: %s", target.name, exc)
 
 
 def _interrupt(signum, frame) -> None:
