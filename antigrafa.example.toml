@@ -36,6 +36,9 @@ snapshot_mode = "auto"           # default: "proxmox"
 # ZFS disks of VMs: keep the last snapshot on the node, so the next backup reads only
 # the changed parts. While it exists, Proxmox refuses to roll back to an older snapshot:
 # delete the @antigrafa_... snapshot first (the next backup then reads the whole disk).
+# After each backup, the other @antigrafa_... snapshots of the guest's ZFS disks are
+# deleted (an old base, one left by a deleted backup or a killed run), except those
+# Proxmox lists.
 # incremental = true
 
 # "qemu" mode: folder on each node for temporary copies of what a VM writes during its

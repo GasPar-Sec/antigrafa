@@ -37,6 +37,7 @@ class Backup:
     manifest: dict
     protected: bool = False
     uuid: str = ""
+    unreadable: str = ""  # why its manifest cannot be read ("": it reads)
 
     @property
     def guest(self) -> tuple[str, str, str]:
@@ -44,6 +45,8 @@ class Backup:
 
     @property
     def label(self) -> str:
+        if self.unreadable:
+            return f"{KIND_LABELS.get(self.kind, self.kind)} {self.guest_id} ({self.unreadable})"
         name = (self.manifest.get("guest") or {}).get("name")
         return f"{KIND_LABELS.get(self.kind, self.kind)} {self.guest_id}" + (f" ({name})" if name else "")
 
@@ -53,13 +56,18 @@ class Backup:
 
 
 def list_backups(repo: Repository) -> list[Backup]:
-    """Every complete backup of the target, oldest first within each guest."""
+    """Every complete backup of the target, oldest first within each guest; one whose
+    manifest cannot be read too, to be deleted (its ``unreadable`` says why)."""
     found = []
-    for path, manifest in repo.list_snapshots():
+    for path, manifest, why in repo.scan_backups():
         path = path.replace("\\", "/")
-        source, kind, guest_id, when = backup_parts(path)
+        try:
+            source, kind, guest_id, when = backup_parts(path)
+        except ValueError as exc:  # not made by Antigrafa: never chosen, never deleted
+            log.warning("%s: %s skipped: %s", repo.cfg.name, path, exc)
+            continue
         found.append(Backup(path, source, kind, guest_id, backup_time(when), manifest,
-                            repo.is_protected(repo.root / path), backup_uuid(path, manifest)))
+                            repo.is_protected(repo.root / path), backup_uuid(path, manifest), why))
     return found
 
 

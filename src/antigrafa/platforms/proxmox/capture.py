@@ -383,7 +383,11 @@ class _ZfsSnapshots:
         self.ssh.run(f"zfs snapshot {shlex.quote(f'{self.dataset}@{self.snapname}')}")
 
     def drop_snapshot(self) -> None:
-        snap = shlex.quote(f"{self.dataset}@{self.snapname}")
+        self.destroy_snapshot(self.snapname)
+
+    def destroy_snapshot(self, name: str) -> None:
+        """Delete snapshot ``name`` of this volume; nothing to do when it does not exist."""
+        snap = shlex.quote(f"{self.dataset}@{name}")
         self.ssh.run(_if_exists(f"zfs list -H -o name -t snapshot {snap}", f"zfs destroy {snap}"))
 
     def snapshots(self) -> list[str]:

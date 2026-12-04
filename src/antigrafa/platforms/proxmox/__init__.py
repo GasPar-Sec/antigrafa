@@ -603,14 +603,41 @@ class ProxmoxPlatform(Platform):
             log.info("%s: snapshot %s kept as the base of the next backup: %s", guest.label, snapshot, ", ".join(kept))
         return bool(kept)
 
-    def drop_previous_bases(self, guest: Guest, snapshot: str) -> None:
+    def drop_previous_bases(self, guest: Guest, snapshot: str, prefix: str) -> None:
+        """The base the previous backup kept, and any other snapshot of ours (``prefix``)
+        left on the guest's zvols: the base of a backup deleted since (the next backup
+        then starts from an older one), or the snapshot of a run that was killed.
+        Nothing else uses them: the guest is locked during its backup. Never ``snapshot``
+        (the base of the next backup), never a snapshot Proxmox lists (it goes through
+        Proxmox, or the guest's configuration would name a snapshot that is gone)."""
+        zvols = [src for src in self._plans.get(guest.id, ({}, []))[1] if isinstance(src, ZfsZvolSource)]
+        if not zvols:
+            return
         errors = []
-        for src in self._plans.get(guest.id, ({}, []))[1]:
-            if isinstance(src, ZfsZvolSource) and src.base is not None:
+        for src in zvols:
+            if src.base is not None:
                 try:
                     src.drop_base()
                 except Exception as exc:
                     errors.append(f"{src.volume}@{src.base[0]}: {exc}")
+        try:
+            known = {s.get("name") for s in self.api.list_snapshots(guest)}
+        except Exception as exc:  # without the list, nothing else is deleted
+            errors.append(f"snapshots of {guest.label}: {exc}")
+            known = None
+        for src in zvols if known is not None else []:
+            try:
+                left = [n for n in src.snapshots() if n.startswith(prefix) and n != snapshot and n not in known]
+            except Exception as exc:
+                errors.append(f"{src.volume}: {exc}")
+                continue
+            for name in left:
+                try:
+                    src.destroy_snapshot(name)
+                except Exception as exc:
+                    errors.append(f"{src.volume}@{name}: {exc}")
+                else:
+                    log.info("%s: %s@%s deleted: an old base no backup uses", guest.label, src.volume, name)
         if errors:
             raise PlatformError("; ".join(errors))
 

@@ -68,6 +68,15 @@ def test_invalid_toml(tmp_path):
         load_config(_write(tmp_path, "[target.local\n"))
 
 
+def test_the_configuration_is_read_as_utf8_whatever_the_system(tmp_path):
+    path = tmp_path / "antigrafa.toml"
+    path.write_bytes('# sauvegardes déportées\n[target.local]\npath = "/srv/café"\n'.encode())
+    assert load_config(path).targets["local"].path == "/srv/café"
+    path.write_bytes(b'[target.local]\npath = "/srv/caf\xe9"\n')  # latin-1, not TOML
+    with pytest.raises(ConfigError, match="antigrafa.toml: not UTF-8 text"):
+        load_config(path)
+
+
 @pytest.mark.parametrize(
     ("text", "message"),
     [

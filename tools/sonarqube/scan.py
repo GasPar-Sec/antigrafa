@@ -1,7 +1,8 @@
 """SonarQube analysis of antigrafa in a throwaway instance.
 
 Each run:
-  1. runs the tests (pytest -> coverage.xml) and bandit (-> bandit-report.json);
+  1. runs the tests (pytest -> coverage.xml), then the same tests on Linux in Docker with
+     Python 3.11 to 3.14 (as the CI), and bandit (-> bandit-report.json);
   2. pulls the latest Docker images (SonarQube and the scanner);
   3. starts fresh SonarQube containers with a random password and token;
   4. analyzes the code and prints the result (Quality Gate, metrics, issues);
@@ -10,6 +11,7 @@ Each run:
 Usage (project venv activated, from any directory):
     python tools/sonarqube/scan.py           # analyze, then remove the instance
     python tools/sonarqube/scan.py --keep    # keep the web UI open until Enter is pressed
+    python tools/sonarqube/scan.py --no-linux    # skip the tests on Linux in Docker
 
 Exit code: 0 if the Quality Gate passes, 1 otherwise.
 Works the same way on Windows and Linux (standard library only).
@@ -26,6 +28,7 @@ import shutil
 # subprocess is needed to drive Docker (see run())
 import subprocess  # nosec B404
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -36,6 +39,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_FILE = Path(__file__).resolve().with_name("docker-compose.yml")
 PROJECT_PREFIX = "antigrafa-sonar-"
+
+# Tests on Linux, as the CI matrix (.github/workflows/ci.yml): one container per version
+LINUX_PYTHONS = ("3.11", "3.12", "3.13", "3.14")
+TESTS_PREFIX = "antigrafa-tests-"
+# The repository is mounted read-only and copied (without the local venv and git): the
+# tests never write into it. Then installed and tested as the CI does.
+LINUX_TESTS_SCRIPT = (
+    "set -e; mkdir /w; "
+    "tar -C /src --exclude=./.venv --exclude=./.git --exclude=./.pytest_cache -cf - . "
+    "| tar -C /w -xf -; cd /w; "
+    "pip install -q --disable-pip-version-check --root-user-action=ignore -e '.[dev]' >/dev/null; "
+    "python -m pytest -rs -p no:cacheprovider"
+)
 
 # Quality Gate applied to ALL the code.
 # The default gate ("Sonar way") only judges "new code": on a fresh instance this is
@@ -150,7 +166,11 @@ def check_prerequisites() -> None:
 
 
 def remove_leftovers() -> None:
-    """Remove instances left behind by a previous run that was killed."""
+    """Remove instances and test containers left behind by a previous run that was killed."""
+    listed = run(["docker", "ps", "-aq", "--filter", f"name=^{TESTS_PREFIX}"], capture_output=True)
+    for container in listed.stdout.decode().split():
+        print(f"Removing a forgotten test container: {container}")
+        run(["docker", "rm", "-f", container], capture_output=True)
     result = run(["docker", "compose", "ls", "--all", "--format", "json"], capture_output=True)
     projects = json.loads(result.stdout or "[]") if result.returncode == 0 else []
     for project in projects:
@@ -159,10 +179,56 @@ def remove_leftovers() -> None:
             compose(project["Name"], "down", "-v", "--remove-orphans", capture_output=True)
 
 
-def generate_reports() -> bool:
+def last_line(text: str) -> str:
+    lines = [line for line in text.splitlines() if line.strip()]
+    return lines[-1].strip("= ") if lines else "(no output)"
+
+
+def linux_tests() -> bool:
+    """The test suite on Linux, one container per Python version, all at once."""
+    step(f"Tests on Linux in Docker (Python {', '.join(LINUX_PYTHONS)}, as the CI)")
+    print("A few minutes; the first run also downloads the python images.")
+    stamp = f"{datetime.now():%Y%m%d-%H%M%S}"
+    runs = []
+    try:
+        for version in LINUX_PYTHONS:
+            name = f"{TESTS_PREFIX}{version}-{stamp}"
+            command = [
+                "docker", "run", "--rm", "--name", name,
+                "--mount", f"type=bind,source={ROOT},target=/src,readonly",
+                f"python:{version}-slim", "bash", "-c", LINUX_TESTS_SCRIPT,
+            ]  # fmt: skip
+            output = tempfile.TemporaryFile()
+            # Fixed command written in this script, no shell and no external input
+            process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)  # nosec B603
+            runs.append((version, name, output, process))
+        started = time.monotonic()
+        passed = True
+        for version, _name, output, process in runs:
+            code = process.wait()
+            output.seek(0)
+            text = output.read().decode("utf-8", errors="replace")
+            print(f"  Python {version}: {'ok' if code == 0 else 'FAILED'} ({last_line(text)})")
+            if code != 0:
+                passed = False
+                print("\n".join(f"    | {line}" for line in text.splitlines()[-60:]))
+        print(f"All versions done in {time.monotonic() - started:.0f} s")
+        return passed
+    finally:
+        for _version, name, output, process in runs:
+            if process.poll() is None:  # interrupted: stop the container too
+                run(["docker", "rm", "-f", name], capture_output=True)
+                process.wait()
+            output.close()
+
+
+def generate_reports(linux: bool = True) -> bool:
     step("Tests (pytest + coverage)")
     if run([sys.executable, "-m", "pytest"], cwd=ROOT).returncode != 0:
         print("\nTests are failing: fix them before running the SonarQube analysis.")
+        return False
+    if linux and not linux_tests():
+        print("\nTests are failing on Linux: fix them before running the SonarQube analysis.")
         return False
 
     step("Security (bandit -> bandit-report.json)")
@@ -333,13 +399,18 @@ def main() -> int:
         action="store_true",
         help="keep the web UI open after the analysis, until you press Enter",
     )
+    parser.add_argument(
+        "--no-linux",
+        action="store_true",
+        help="skip the tests on Linux in Docker (Python 3.11 to 3.14)",
+    )
     args = parser.parse_args()
     sys.stdout.reconfigure(errors="replace")
 
     started_at = time.monotonic()
     check_prerequisites()
     remove_leftovers()
-    if not generate_reports():
+    if not generate_reports(linux=not args.no_linux):
         return 1
 
     project = f"{PROJECT_PREFIX}{datetime.now():%Y%m%d-%H%M%S}"

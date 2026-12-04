@@ -1,5 +1,31 @@
 # Roadmap
 
+## Bugs
+
+- [x] A base snapshot left on the node forever: with `incremental` (ZFS storage
+      snapshots), deleting the latest backup of a guest left the snapshot it kept as the
+      next base, and nothing removed it. Fixed: once a backup is complete, the other
+      `antigrafa_` snapshots of the guest's zvols go (an old base, one left by a deleted
+      backup or a killed run), never one Proxmox lists
+- [x] Manifests read in the system encoding: on Windows (cp1252), a guest named `café`
+      was read `cafÃ©`, and written back that way with its UUID. Fixed: manifests and the
+      configuration are read as UTF-8
+- [x] One unreadable manifest stopped `list`, `delete` and the UUID lookup for the whole
+      target. Fixed: `list` shows it as unreadable, `verify` reports it as an error, the
+      web page and the UUID check skip it, and `delete` removes it by its name or UUID
+- [ ] `delete` warns that after deleting the latest backup of a guest "a container is read
+      whole once": true for a ZFS `incremental` disk, not for a container in the "files"
+      format (only the files changed since the older backup are read)
+- [ ] The directory of a guest (`<source>/<vm|ct>/<id>/`) stays, empty, once all its
+      backups are deleted
+- [ ] The directory of a backup killed during its run (no manifest) is neither listed nor
+      deleted, and keeps its partial indexes; to remove with the garbage collection
+      (step 3 below)
+- [ ] Keep the original error when snapshot deletion also fails (the deletion error
+      replaces it today)
+- [ ] Clean error messages in `restore`/`verify`; remove the partial output file of a
+      failed `restore`
+
 ## Reliability (I/O errors)
 
 - [ ] Quarantine corrupted chunks: `verify` renames them to `.bad`, and a backup rewrites
@@ -9,9 +35,6 @@
 - [ ] Stop the whole batch on the first destination error (`ENOSPC`, `EIO`, `ESTALE`)
       instead of snapshotting the remaining guests
 - [ ] Bounded retries for transient errors (SSH, Proxmox API)
-- [ ] Keep the original error when snapshot deletion also fails
-- [ ] Clean error messages in `restore`/`verify`; remove the partial output file of a
-      failed `restore`
 
 ## Configurable chunk size
 
