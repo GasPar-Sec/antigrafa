@@ -2,20 +2,17 @@
 
 ## Bugs
 
-- [ ] A base snapshot left on the node forever: with `incremental` (ZFS storage
-      snapshots), deleting the latest backup of a guest leaves the snapshot it kept as the
-      next base. The next backup starts from the older backup (whose base is gone: full
-      read, correct), and `drop_previous_bases` only removes that older base, so the
-      orphan grows with every write of the guest. "Antigrafa snapshots left over" warns
-      about it at each backup, but nothing removes it. Fix: once a backup is complete,
-      remove the other `antigrafa_` snapshots of each of its volumes
-- [ ] Manifests read in the system encoding: `read_manifest` reads with the locale
-      encoding, `write_manifest` writes UTF-8. On Windows (cp1252), a guest named `café`
-      is read `cafÃ©`, and the UUID written when the web interface starts writes it back
-      that way. Linux (UTF-8) is not affected. Fix: read with `encoding="utf-8"`
-- [ ] One unreadable manifest stops `list`, `delete` and the UUID lookup for the whole
-      target, so the broken backup cannot even be deleted. Fix: skip it with a warning,
-      and let `delete` remove it by its name
+- [x] A base snapshot left on the node forever: with `incremental` (ZFS storage
+      snapshots), deleting the latest backup of a guest left the snapshot it kept as the
+      next base, and nothing removed it. Fixed: once a backup is complete, the other
+      `antigrafa_` snapshots of the guest's zvols go (an old base, one left by a deleted
+      backup or a killed run), never one Proxmox lists
+- [x] Manifests read in the system encoding: on Windows (cp1252), a guest named `café`
+      was read `cafÃ©`, and written back that way with its UUID. Fixed: manifests and the
+      configuration are read as UTF-8
+- [x] One unreadable manifest stopped `list`, `delete` and the UUID lookup for the whole
+      target. Fixed: `list` shows it as unreadable, `verify` reports it as an error, the
+      web page and the UUID check skip it, and `delete` removes it by its name or UUID
 - [ ] `delete` warns that after deleting the latest backup of a guest "a container is read
       whole once": true for a ZFS `incremental` disk, not for a container in the "files"
       format (only the files changed since the older backup are read)

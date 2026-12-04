@@ -11,7 +11,7 @@ from datetime import datetime
 
 from . import operations
 from .config import Config, ConfigError, default_config_path, load_config
-from .index import read_dynamic_index, read_index, read_manifest
+from .index import read_dynamic_index, read_index
 from .pipeline import READ_AHEAD, in_order, restore_stream
 from .operations import new_data_line, open_platform, open_repository, report_lines, select_guests
 from .platforms.base import AccessDenied, PlatformError
@@ -19,7 +19,7 @@ from .progress import Progress, ProgressLogHandler, human_bytes, human_duration
 from .restore import FilesDisk, disk_digests
 from .ssh import RemoteCommandError
 from .cleanup import RunBusy
-from .targets import BackupNotFound, TargetUnavailable, backup_uuid
+from .targets import BackupNotFound, ManifestUnreadable, TargetUnavailable, backup_manifest, backup_uuid
 
 log = logging.getLogger("antigrafa")
 
@@ -85,12 +85,16 @@ def _backup_report(results, started: datetime, elapsed: float) -> None:
 
 def cmd_list(cfg: Config, args) -> int:
     repo = _repo(cfg, args.target)
-    for path, m in repo.list_snapshots():
-        total = sum(d["size"] for d in m["disks"])
-        name = m.get("guest", {}).get("name", "")
+    for path, m, unreadable in repo.scan_backups():
         protected = "  protected" if repo.is_protected(repo.root / path) else ""
         uuid = backup_uuid(path, m)
-        print(f"{path:<48} {uuid}  {name:<20} {len(m['disks'])} disk(s)  {_human(total)}{protected}")
+        if unreadable:  # listed all the same: deleted by its name
+            print(f"{path:<48} {uuid}  {unreadable}{protected}")
+            continue
+        disks = m.get("disks") or []
+        total = sum(d.get("size", 0) for d in disks)
+        name = (m.get("guest") or {}).get("name", "")
+        print(f"{path:<48} {uuid}  {name:<20} {len(disks)} disk(s)  {_human(total)}{protected}")
     return 0
 
 
@@ -148,18 +152,23 @@ def cmd_protect(cfg: Config, args) -> int:
 
 def cmd_verify(cfg: Config, args) -> int:
     repo = _repo(cfg, args.target)
-    snaps = [repo.find_backup(args.snapshot)] if args.snapshot else [p for p, _ in repo.list_snapshots()]
+    snaps = [repo.find_backup(args.snapshot)] if args.snapshot else [p for p, _, _ in repo.scan_backups()]
     # Indexes first (small): the number of distinct chunks gives the progress total
     # A "files" disk: its catalog's chunks, then those it points to, read here (they are
     # checked again below); a catalog that cannot be read is an error of that backup
     plan = []
     for snap in snaps:
         snap_dir = repo.resolve(snap)
-        m = read_manifest(snap_dir)
         digests: list[bytes] = []
         ends: list[tuple[bytes, int]] = []
+        try:
+            m = backup_manifest(snap_dir)
+        except ManifestUnreadable as exc:  # an error of this backup, the others still checked
+            log.error("%s: %s", snap, exc)
+            plan.append((snap, digests, ends, str(exc)))
+            continue
         problem = ""
-        for d in m["disks"]:
+        for d in m.get("disks") or []:
             try:
                 disk, disk_ends = disk_digests(repo.store, snap_dir, d)
             except Exception as exc:
@@ -210,7 +219,7 @@ def cmd_verify(cfg: Config, args) -> int:
 def cmd_restore(cfg: Config, args) -> int:
     repo = _repo(cfg, args.target)
     snap_dir = repo.backup_dir(repo.find_backup(args.snapshot))
-    m = read_manifest(snap_dir)
+    m = backup_manifest(snap_dir)
     disk = next((d for d in m["disks"] if d["key"] == args.disk), None)
     if disk is None:
         raise ConfigError(f"no disk {args.disk}; available: {', '.join(d['key'] for d in m['disks'])}")
@@ -266,7 +275,7 @@ def cmd_restore_guest(cfg: Config, args) -> int:
 
     repo = _repo(cfg, args.target)
     backup = repo.find_backup(args.backup)
-    manifest = read_manifest(repo.backup_dir(backup))
+    manifest = backup_manifest(repo.backup_dir(backup))
     original = str((manifest.get("guest") or {}).get("id", ""))
     guest_id = args.id or _ask_guest_id(original)
     platform = _platform(cfg, args.source or manifest.get("source"))
@@ -589,7 +598,7 @@ def main(argv: list[str] | None = None) -> int:
         log.error("%s", exc)
         return 3
     except (TargetUnavailable, PlatformError, RemoteCommandError, FileExistsError, FileNotFoundError,
-            RunBusy, BackupNotFound) as exc:
+            RunBusy, BackupNotFound, ManifestUnreadable) as exc:
         log.error("%s", exc)
         return 1
     except KeyboardInterrupt:

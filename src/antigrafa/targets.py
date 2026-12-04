@@ -55,6 +55,22 @@ class BackupProtected(Exception):
     pass
 
 
+class ManifestUnreadable(Exception):
+    """A complete backup whose manifest cannot be read: nothing to list, verify or
+    restore, but it can still be deleted by its name."""
+
+
+def backup_manifest(backup_dir: Path) -> dict:
+    """The manifest of a complete backup; ManifestUnreadable saying why it cannot be read."""
+    try:
+        manifest = read_manifest(backup_dir)
+    except (OSError, ValueError) as exc:  # ValueError: not JSON, not UTF-8
+        raise ManifestUnreadable(f"manifest unreadable: {exc}") from None
+    if not isinstance(manifest, dict):
+        raise ManifestUnreadable("manifest unreadable: not a JSON object")
+    return manifest
+
+
 def backup_time(name: str) -> datetime:
     """When a backup was taken, from the name of its directory (UTC)."""
     return datetime.strptime(name, TS_FORMAT).replace(tzinfo=timezone.utc)
@@ -227,8 +243,9 @@ class Repository:
         found = sorted((self.root / source / kind / guest_id).glob(f"*/{MANIFEST_NAME}"))
         return found[-1].parent if found else None
 
-    def list_snapshots(self) -> list[tuple[str, dict]]:
-        """Complete backups (with a manifest), sorted by path."""
+    def scan_backups(self) -> list[tuple[str, dict, str]]:
+        """Complete backups (with a manifest), sorted by path: ``(path, manifest, "")``, or
+        ``(path, {}, why)`` for one whose manifest cannot be read."""
         found = []
         for source in sorted(p for p in self.root.iterdir() if p.is_dir() and not p.name.startswith(".")):
             for kind in KINDS:
@@ -237,8 +254,30 @@ class Repository:
                     continue
                 for manifest in sorted(base.glob(f"*/*/{MANIFEST_NAME}")):
                     snap = manifest.parent
-                    found.append((str(snap.relative_to(self.root)), read_manifest(snap)))
+                    path = str(snap.relative_to(self.root))
+                    try:
+                        found.append((path, backup_manifest(snap), ""))
+                    except ManifestUnreadable as exc:
+                        found.append((path, {}, str(exc)))
         return found
+
+    def list_snapshots(self) -> list[tuple[str, dict]]:
+        """Complete backups whose manifest reads, sorted by path; the others are logged
+        (one backup that cannot be read never hides the rest)."""
+        found = []
+        for path, manifest, why in self.scan_backups():
+            if why:
+                log.warning("%s: backup %s skipped: %s (antigrafa delete %s removes it)",
+                            self.cfg.name, path, why, path.replace(os.sep, "/"))
+            else:
+                found.append((path, manifest))
+        return found
+
+    def _every_uuid(self) -> list[tuple[str, str]]:
+        """``(name, UUID)`` of every complete backup; one whose manifest cannot be read has
+        the UUID derived from its name, as ``list`` shows it."""
+        return [(name, backup_uuid(name, m)) for name, m in
+                ((p.replace(os.sep, "/"), m) for p, m, _ in self.scan_backups())]
 
     # ------------------------------------------------------------------ deleting
 
@@ -260,9 +299,8 @@ class Repository:
                 raise BackupNotFound(f"{self.cfg.name}: {exc}; or give its UUID") from None
             self.backup_dir(name)
             return name
-        for path, manifest in self.list_snapshots():
-            name = path.replace(os.sep, "/")
-            if backup_uuid(name, manifest) == wanted:
+        for name, value in self._every_uuid():
+            if value == wanted:
                 return name
         raise BackupNotFound(f"{self.cfg.name}: no backup with UUID {wanted}")
 
@@ -271,7 +309,7 @@ class Repository:
     def _known_uuids(self) -> set[str]:
         """The UUIDs of every backup of the target (the caller holds ``_uuids_lock``)."""
         if self._uuids is None:
-            self._uuids = {backup_uuid(p.replace(os.sep, "/"), m) for p, m in self.list_snapshots()}
+            self._uuids = {value for _, value in self._every_uuid()}
         return self._uuids
 
     def new_uuid(self) -> str:

@@ -511,6 +511,16 @@ def test_manager_restores_a_backup_named_by_its_uuid(lab, monkeypatch):
         lab.manager.start_restore(target=None, backup="00000000-0000-4000-8000-000000000000", user="bob")
 
 
+def test_manager_skips_a_backup_whose_manifest_cannot_be_read(lab, tmp_path, monkeypatch):
+    backup = _backed_up(lab)
+    (tmp_path / "repo" / backup["path"] / "manifest.json").write_bytes(b"{")
+    assert lab.manager.backups("local") == []  # never a page that fails for one backup
+    monkeypatch.setattr(manager_module, "restore_guest", lambda *a: pytest.fail("never started"))
+    with pytest.raises(ConfigError, match=f"{backup['path']}: manifest unreadable"):
+        lab.manager.start_restore(target=None, backup=backup["path"], user="bob")
+    assert not lab.manager.status()["busy"]
+
+
 def test_manager_restores_a_backup_and_reports_it(lab, monkeypatch):
     backup = _backed_up(lab)
     fake = FakeRestore()

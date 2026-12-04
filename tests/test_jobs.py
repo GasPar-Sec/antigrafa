@@ -741,7 +741,7 @@ class BasePlatform(MemoryPlatform):
         self.released.append(snapshot)
         return True  # stays in self.snapshots
 
-    def drop_previous_bases(self, guest, snapshot):
+    def drop_previous_bases(self, guest, snapshot, prefix):
         self.dropped.append(snapshot)
 
 
@@ -779,7 +779,7 @@ def test_kept_base_removed_when_the_backup_fails_after_all(repo, monkeypatch):
 
 def test_previous_base_not_deleted_is_only_a_warning(repo, caplog):
     class Stubborn(BasePlatform):
-        def drop_previous_bases(self, guest, snapshot):
+        def drop_previous_bases(self, guest, snapshot, prefix):
             raise RuntimeError("dataset is busy")
 
     guest = Guest("1", "vm", "web", "h1")

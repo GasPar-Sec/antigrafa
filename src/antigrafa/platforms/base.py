@@ -210,8 +210,9 @@ class Platform(ABC):
         self.delete_snapshot(guest, snapshot)
         return False
 
-    def drop_previous_bases(self, guest: Guest, snapshot: str) -> None:
-        """The backup of ``snapshot`` is complete: what the previous one kept can go."""
+    def drop_previous_bases(self, guest: Guest, snapshot: str, prefix: str) -> None:
+        """The backup of ``snapshot`` is complete: what the previous one kept can go, and
+        any other snapshot of ours (named ``prefix``...) left over, never ``snapshot``."""
 
     def check_access(self, guests: list[Guest]) -> None:
         """Raise ``AccessDenied`` if the credentials cannot back up all of ``guests``.

@@ -555,3 +555,82 @@ def test_two_backups_with_the_same_uuid_are_reported(repo, caplog):
     with caplog.at_level(logging.WARNING):
         assert repo.assign_missing_uuids() == 0
     assert "the same UUID 11111111-1111-4111-8111-111111111111 for 2 backups" in caplog.text
+
+
+# --------------------------------------------------------------------------- manifests
+
+
+def test_a_guest_name_with_accents_survives_its_uuid_written(repo):
+    older = _backup(repo, T0, name="café été")
+    assert repo.assign_missing_uuids() == 1
+    raw = (repo.root / older / "manifest.json").read_bytes()
+    assert "café été".encode() in raw  # UTF-8, as written: never read in the system's encoding
+    assert read_manifest(repo.root / older)["guest"]["name"] == "café été"
+    assert list_backups(repo)[0].label == "VM 100 (café été)"
+
+
+BROKEN = {
+    "not JSON": b'{"guest": ',
+    "not UTF-8": b'{"guest": {"name": "\xe9"}}',
+    "not a JSON object": b"[1, 2]",
+}
+
+
+@pytest.mark.parametrize("content", BROKEN.values(), ids=BROKEN.keys())
+def test_an_unreadable_manifest_hides_no_other_backup(repo, content, caplog):
+    good, bad = _backup(repo, T0), _backup(repo, T0 + DAY, guest="101")
+    (repo.root / bad / "manifest.json").write_bytes(content)
+
+    with caplog.at_level(logging.WARNING):
+        assert [p.replace(os.sep, "/") for p, _ in repo.list_snapshots()] == [good]
+    assert f"backup {bad.replace('/', os.sep)} skipped: manifest unreadable" in caplog.text
+    assert f"antigrafa delete {bad} removes it" in caplog.text
+    backups = list_backups(repo)
+    assert [(b.path, bool(b.unreadable)) for b in backups] == [(good, False), (bad, True)]
+    assert backups[1].label.startswith("VM 101 (manifest unreadable") and backups[1].size == 0
+    assert repo.find_backup(backups[1].uuid) == bad  # the UUID derived from its name
+    assert repo.find_backup(backups[0].uuid) == good
+    assert repo.assign_missing_uuids() == 1  # the other one: the broken manifest is left as it is
+    assert (repo.root / bad / "manifest.json").read_bytes() == content
+
+
+def test_a_backup_whose_manifest_cannot_be_read_is_deleted_by_its_name(repo):
+    good, bad = _backup(repo, T0), _backup(repo, T0 + DAY)
+    (repo.root / bad / "manifest.json").write_bytes(b"{")
+    sel = select_backups(list_backups(repo), [bad])
+    assert _paths(sel.chosen) == [bad]
+    assert _paths(delete_backups(repo, sel.chosen, by="test").deleted) == [bad]
+    assert [b.path for b in list_backups(repo)] == [good]
+    by_guest = select_backups(list_backups(repo), guests=["100"])  # with the readable ones of its guest
+    assert _paths(by_guest.chosen) == [good]
+
+
+def test_a_directory_not_made_by_antigrafa_is_skipped(repo, caplog):
+    good = _backup(repo, T0)
+    odd = repo.root / "cluster1" / "vm" / "100" / "copy"
+    odd.mkdir()
+    write_manifest(odd, {})
+    with caplog.at_level(logging.WARNING):
+        assert [b.path for b in list_backups(repo)] == [good]
+    assert "cluster1/vm/100/copy skipped: not a backup" in caplog.text
+
+
+def test_the_commands_report_an_unreadable_manifest(lock_config, backup, tmp_path, capsys, caplog):
+    repo = backup[0]
+    (repo.root / SNAP / "manifest.json").write_bytes(b"{")
+    ref = backup_uuid(SNAP, {})
+
+    assert cli.main(["-c", lock_config, "list"]) == 0
+    assert f"{ref}  manifest unreadable" in capsys.readouterr().out
+    assert cli.main(["-c", lock_config, "verify"]) == 1
+    assert f"ERROR {SNAP.replace('/', os.sep)} (manifest unreadable" in capsys.readouterr().out
+    assert cli.main(["-c", lock_config, "verify", ref]) == 1
+    out = tmp_path / "disk.img"
+    for argv in (["restore", SNAP, "scsi0", str(out)], ["restore-guest", "--id", "900", ref]):
+        caplog.clear()
+        assert cli.main(["-c", lock_config, *argv]) == 1
+        assert "manifest unreadable: Expecting property name" in caplog.text
+    assert not out.exists()
+    assert cli.main(["-c", lock_config, "delete", "--yes", ref]) == 0
+    assert "VM 100 (manifest unreadable" in capsys.readouterr().out
+    assert repo.scan_backups() == []

@@ -32,7 +32,6 @@ from datetime import datetime
 from typing import Callable
 
 from ..config import Config, ConfigError, load_config
-from ..index import read_manifest
 from ..jobs import BackupRunner, GuestResult
 from .. import liverun
 from .. import scheduler as jobs_state
@@ -43,7 +42,7 @@ from ..platforms.base import Guest, PlatformError, RestoreRequest
 from ..progress import Progress
 from ..restore import restore_guest
 from ..runlock import RunLock, describe, write_json
-from ..targets import BackupNotFound, backup_uuid, mount_fstype
+from ..targets import BackupNotFound, ManifestUnreadable, backup_manifest, backup_uuid, mount_fstype
 
 log = logging.getLogger(__name__)
 
@@ -568,7 +567,10 @@ class BackupManager:
             except BackupNotFound:
                 raise ConfigError(f"no backup {backup} in target {repo.cfg.name}") from None
             backup_dir = repo.backup_dir(backup)
-            manifest = read_manifest(backup_dir)
+            try:
+                manifest = backup_manifest(backup_dir)
+            except ManifestUnreadable as exc:
+                raise ConfigError(f"{backup}: {exc}") from None
             platform = open_platform(cfg, manifest.get("source") or None)
             original = manifest.get("guest") or {}
             request = RestoreRequest(

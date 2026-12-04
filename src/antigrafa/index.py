@@ -97,4 +97,5 @@ def write_manifest(directory: Path, manifest: dict) -> None:
 
 
 def read_manifest(directory: Path) -> dict:
-    return json.loads((Path(directory) / MANIFEST_NAME).read_text())
+    # Written in UTF-8 (write_manifest): never read in the system's encoding (cp1252 on Windows)
+    return json.loads((Path(directory) / MANIFEST_NAME).read_text(encoding="utf-8"))
