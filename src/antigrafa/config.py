@@ -2,7 +2,7 @@
 
 Generic sections: ``[source.<name>]`` (one per cluster or host, with its ``type``),
 ``[target.<name>]``, ``[tuning]``, ``[web]`` (the web interface), ``[log]`` (the log file),
-``[job.<name>]`` (recurring backups) and ``[scheduler]`` (the service that runs them). The
+``[job.<name>]`` (recurring backups and prunes) and ``[scheduler]`` (the service that runs them). The
 rest of a source section belongs to its platform, which validates it (see
 ``antigrafa.platforms``).
 """
@@ -18,6 +18,7 @@ from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from .platforms.base import check_name
+from .retention import RETENTION_RULES, Retention
 from .schedule import Schedule, parse_schedule
 from .targets import TargetConfig
 
@@ -205,13 +206,21 @@ def _ids(value, name: str) -> list[str]:
     return [str(v).strip() for v in value]
 
 
+JOB_TYPES = ("backup", "prune")
+KEEP_KEYS = tuple(f"keep_{rule}" for rule in RETENTION_RULES)
+# What only a backup job has: a prune job applies the retention of the backup jobs
+_BACKUP_ONLY = ("source", "guests", "all", "exclude", "prune_after", *KEEP_KEYS)
+
+
 @dataclass
 class JobConfig:
-    """A recurring backup: which guests, from which source to which target, and when."""
+    """A recurring job: a backup (which guests, from which source to which target, what
+    to keep) or a prune (the retention of the backup jobs applied), and when."""
 
     name: str
+    type: str = "backup"  # or "prune"
     source: str = ""  # "": the only source
-    target: str = ""  # "": the only target
+    target: str = ""  # "": the only target; a prune job: every target of a job with a retention
     guests: list[str] = field(default_factory=list)  # these ids...
     all: bool = False  # ...or every guest of the source (new ones included)...
     exclude: list[str] = field(default_factory=list)  # ...but these
@@ -220,20 +229,51 @@ class JobConfig:
     at: str | list[str] = ""  # or times of the day: "02:00", ["02:00", "14:00"]
     days: list[str] = field(default_factory=list)  # with at: ["mon", "fri"]; []: every day
     enabled: bool = True
+    # Retention of the backups of this job's guests in its target (see ``retention``);
+    # all 0: every backup is kept
+    keep_last: int = 0
+    keep_days: int = 0
+    keep_daily: int = 0
+    keep_weekly: int = 0
+    keep_monthly: int = 0
+    keep_yearly: int = 0
+    prune_after: bool = False  # apply it after each run of the job
     timing: Schedule = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if self.type not in JOB_TYPES:
+            raise ValueError(f"type must be {' or '.join(map(repr, JOB_TYPES))}, not {self.type!r}")
         for name in ("source", "target", "schedule", "every"):
             if not isinstance(getattr(self, name), str):
                 raise ValueError(f"{name} must be a string")
-        for name in ("all", "enabled"):
+        for name in ("all", "enabled", "prune_after"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be true or false")
+        for name in KEEP_KEYS:
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a whole number, 0 or more, not {value!r}")
         self.guests = _ids(self.guests, "guests")
         self.exclude = _ids(self.exclude, "exclude")
-        if self.all == bool(self.guests):
-            raise ValueError("set all = true, or the guests to back up (guests = [...])")
+        if self.type == "prune":
+            used = [name for name in _BACKUP_ONLY if getattr(self, name) != _DEFAULTS[name]]
+            if used:
+                raise ValueError(f"{', '.join(used)}: only for a backup job; a prune job applies the "
+                                 "retention (keep_...) of the backup jobs")
+        else:
+            if self.all == bool(self.guests):
+                raise ValueError("set all = true, or the guests to back up (guests = [...])")
+            if self.prune_after and not self.retention.active:
+                raise ValueError(f"prune_after needs a retention: set at least one of {', '.join(KEEP_KEYS)}")
         self.timing = parse_schedule(self.schedule, self.every, self.at, self.days)
+
+    @property
+    def retention(self) -> Retention:
+        return Retention(**{rule: getattr(self, f"keep_{rule}") for rule in RETENTION_RULES})
+
+
+_DEFAULTS = {name: [] if name in ("guests", "exclude") else False if name in ("all", "prune_after")
+             else "" if name == "source" else 0 for name in _BACKUP_ONLY}
 
 
 @dataclass
@@ -360,6 +400,8 @@ def _job(name: str, data: dict, sources: dict, targets: dict) -> JobConfig:
         chosen = getattr(job, what)
         if chosen and chosen not in items:
             raise ConfigError(f"[{section}]: unknown {what} {chosen!r} ({', '.join(sorted(items)) or 'none configured'})")
+        if job.type == "prune":  # no source; no target: every target
+            continue
         if not chosen and len(items) != 1:
             raise ConfigError(f"[{section}]: several {what}s configured, set {what} ({', '.join(sorted(items))})"
                               if items else f"[{section}]: a [{what}.<name>] section is required")
