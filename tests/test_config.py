@@ -403,8 +403,8 @@ enabled = false
         ('all = true\nexclude = [true]\nschedule = "@daily"', "exclude must be a list"),
         ('all = true\nschedule = "0 2 * *"', "needs 5 fields"),
         ('all = true\nevery = "1x"', "m, h or d"),
-        ('all = true\nschedule = "@daily"\nsource = "other"', "unknown source 'other' \(pve\)"),
-        ('all = true\nschedule = "@daily"\ntarget = "nas"', "unknown target 'nas' \(local\)"),
+        ('all = true\nschedule = "@daily"\nsource = "other"', r"unknown source 'other' \(pve\)"),
+        ('all = true\nschedule = "@daily"\ntarget = "nas"', r"unknown target 'nas' \(local\)"),
         ('all = true\nschedule = "@daily"\nsource = 3', "source must be a string"),
         ('all = true\nschedule = "@daily"\nwhen = "now"', "unknown keys when"),
     ],
@@ -418,7 +418,7 @@ def test_job_needs_a_source_and_picks_the_only_one(tmp_path):
     with pytest.raises(ConfigError, match=r"\[job.j\]: a \[source.<name>\] section is required"):
         load_config(_write(tmp_path, MINIMAL + '[job.j]\nall = true\nevery = "1d"\n'))
     two = MINIMAL + PROXMOX + PROXMOX.replace("source.pve", "source.pve2")
-    with pytest.raises(ConfigError, match="several sources configured, set source \(pve, pve2\)"):
+    with pytest.raises(ConfigError, match=r"several sources configured, set source \(pve, pve2\)"):
         load_config(_write(tmp_path, two + '[job.j]\nall = true\nevery = "1d"\n'))
     with pytest.raises(ConfigError, match="invalid job name"):
         load_config(_write(tmp_path, MINIMAL + PROXMOX + '[job."a b"]\nall = true\nevery = "1d"\n'))

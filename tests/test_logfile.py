@@ -229,6 +229,10 @@ def test_failed_archive_keeps_the_text_and_is_reported(tmp_path, logger, monkeyp
     (kept,) = tmp_path.glob("*.rotating")
     assert "s" * 300 in kept.read_text(encoding="utf-8")  # nothing lost
     assert not list(tmp_path.glob(".tmp-*"))  # no half-written archive
+    # The failure is written with the next record: with "next" when the archive thread
+    # failed first (fast, on Linux), else with "later". Written with "next", it can bring
+    # the file past max_bytes, and "later" would start a new file: no second roll here
+    h.max_bytes = 1 << 20
     logger.info("later")
     text = path.read_text(encoding="utf-8")
     assert "log file not archived" in text and "disk full" in text and "later" in text
