@@ -137,6 +137,51 @@ def cmd_delete(cfg: Config, args) -> int:
     return 1 if result.failed else 0
 
 
+def cmd_prune(cfg: Config, args) -> int:
+    from . import cleanup, prune
+
+    scope = prune.jobs_in_scope(cfg, args.job)
+    targets = prune.targets_of(cfg, scope, args.target)
+    if not scope:
+        print("no enabled backup job has a retention (keep_last, keep_daily...): nothing to do")
+        return 0
+    if not targets:
+        print(f"no backup job with a retention backs up to {args.target}: nothing to do")
+        return 0
+    preview = prune.prune(cfg, scope, targets, by="the command line", dry_run=True)
+    for outcome in preview:
+        _print_prune_plan(outcome)
+    print()
+    for line in prune.report_lines(preview, dry_run=True):
+        print(line)
+    count = sum(len(o.remove) for o in preview)
+    failed = any(o.error for o in preview)
+    if args.dry_run or not count:
+        if args.dry_run:
+            print("dry run: nothing changed")
+        return 1 if failed else 0
+    if not args.yes and not _confirm(f"Delete these {count} backup(s)?"):
+        print("nothing deleted")
+        return 1
+    # Planned again under the lock: what changed since the preview is taken into account
+    with cleanup.run_lock(cfg.scheduler.directory, {"by": "cli", "what": "prune"}):
+        outcomes = prune.prune(cfg, scope, targets, by="the command line")
+    for line in prune.report_lines(outcomes):
+        print(line)
+    print("Their chunks stay until a garbage collection removes those no backup uses")
+    return 1 if prune.summary(outcomes)["error"] else 0
+
+
+def _print_prune_plan(outcome) -> None:
+    for g in outcome.guests:
+        print()
+        print(f"{outcome.target}: {g.label} (jobs {', '.join(g.jobs)}): "
+              f"{len(g.remove)} to delete, {len(g.keep)} kept")
+        rows = [(b, why) for b, why in g.keep] + [(b, "") for b in g.remove]
+        for b, why in sorted(rows, key=lambda row: row[0].time, reverse=True):
+            print(f"  {'keep  ' if why else 'DELETE'}  {b.path:<48} {why}")
+
+
 def cmd_protect(cfg: Config, args) -> int:
     repo = _repo(cfg, args.target)
     for name in args.backups:
@@ -384,7 +429,12 @@ def _print_jobs(cfg: Config) -> None:
     for job in job_summaries(cfg):
         last = job["last"]
         if last:
-            outcome = f"{last['state']} {_when(last['started'])}, {last['guests_ok']}/{last['guests_total']} OK"
+            if last.get("kind") == "prune":
+                outcome = f"{last['state']} {_when(last['started'])}, {last.get('deleted', 0)} deleted, "                           f"{last.get('kept', 0)} kept"
+            else:
+                outcome = f"{last['state']} {_when(last['started'])}, {last['guests_ok']}/{last['guests_total']} OK"
+                if last.get("pruned"):
+                    outcome += f", {last['pruned'].get('deleted', 0)} old backup(s) deleted"
             if last.get("error"):
                 outcome += f": {last['error']}"
         else:
@@ -392,6 +442,8 @@ def _print_jobs(cfg: Config) -> None:
         print()
         print(f"{job['name']}{'' if job['enabled'] else ' (disabled)'}")
         print(f"  what:  {job['what']}")
+        if job["retention"]:
+            print(f"  keep:  {job['retention']}" + ("; applied after each run" if job["prune_after"] else ""))
         print(f"  when:  {job['schedule']}")
         print(f"  next:  {_when(job['next']) if job['enabled'] else '-'}")
         print(f"  last:  {outcome}")
@@ -410,7 +462,7 @@ def cmd_job_run(cfg: Config, args) -> int:
     lock = RunLock(cfg.scheduler.directory)
     stop = threading.Event()
     try:
-        lock.acquire({"by": "cli", "job": job.name, "what": "backup"}, stop,
+        lock.acquire({"by": "cli", "job": job.name, "what": job.type}, stop,
                      on_wait=lambda holder: log.info("waiting for %s to end", describe(holder)))
     except OSError as exc:
         raise ConfigError(f"cannot take the run lock in {cfg.scheduler.directory}: {exc}") from None
@@ -496,6 +548,13 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     d.set_defaults(func=cmd_delete)
 
+    pn = sub.add_parser("prune", help="apply the retention of the backup jobs (keep_last, keep_daily...) now")
+    pn.add_argument("--job", help="only the guests of this backup job (or the targets of this prune job)")
+    pn.add_argument("--target", help="only this target")
+    pn.add_argument("--dry-run", action="store_true", help="only show what would be deleted and kept")
+    pn.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    pn.set_defaults(func=cmd_prune)
+
     for name, protected, text in (("protect", True, "never delete these backups"),
                                   ("unprotect", False, "allow these backups to be deleted again")):
         pr = sub.add_parser(name, help=text)
@@ -544,7 +603,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sc = sub.add_parser("scheduler", help="run the jobs ([job.<name>] sections) at their times, until stopped")
     sc.set_defaults(func=cmd_scheduler)
-    j = sub.add_parser("job", help="recurring backups: list the jobs, or run one now")
+    j = sub.add_parser("job", help="recurring backups and prunes: list the jobs, or run one now")
     jsub = j.add_subparsers(dest="job_cmd", required=True)
     jl = jsub.add_parser("list", help="the jobs, their next run and their last result")
     jl.set_defaults(func=cmd_job_list)

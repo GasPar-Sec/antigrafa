@@ -457,6 +457,54 @@ def test_manager_runs_a_job_now_and_records_it(lab):
         lab.manager.start_job("nope")
 
 
+def test_a_job_run_from_the_page_applies_its_retention_after(lab, tmp_path):
+    from test_cleanup import _backup
+
+    from antigrafa import scheduler as sched
+    from antigrafa.config import JobConfig, SchedulerConfig
+
+    lab.cfg.scheduler = SchedulerConfig(data_dir=str(tmp_path / "sched"))
+    repo = Repository(lab.cfg.targets["local"])
+    repo.open()
+    old = [_backup(repo, datetime(2026, 11, d, 22, 30, tzinfo=timezone.utc), guest="2", source="lab", kind="ct")
+           for d in (1, 2, 3)]
+    lab.cfg.jobs["dns"] = JobConfig(name="dns", guests=["2"], schedule="0 2 * * *", keep_last=2, prune_after=True)
+    run = lab.manager.start_job("dns", user="alice")
+    _wait(lambda: not run.active)
+    assert run.state == "ok"
+    left = [b["path"] for b in lab.manager.backups("local")]
+    assert len(left) == 2 and old[2] in left and not set(old[:2]) & set(left)
+    assert "Retention on local: 2 backup(s) deleted, 2 kept, 1 guest(s)" in run.report
+    last = sched.read_job_state(lab.cfg.scheduler.directory, "dns")["last"]
+    assert last["pruned"] == {"deleted": 2, "kept": 2, "failed": 0, "error": ""}
+
+
+def test_a_failed_retention_after_a_job_run_from_the_page_fails_it(lab, tmp_path, monkeypatch):
+    from antigrafa import scheduler as sched
+    from antigrafa.config import JobConfig, SchedulerConfig
+
+    lab.cfg.scheduler = SchedulerConfig(data_dir=str(tmp_path / "sched"))
+    lab.cfg.jobs["dns"] = JobConfig(name="dns", guests=["2"], schedule="0 2 * * *", keep_last=2, prune_after=True)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(sched.prune, "prune", broken)
+    run = lab.manager.start_job("dns", user="alice")
+    _wait(lambda: not run.active)
+    assert run.state == "failed" and run.error == "retention: disk on fire"
+    assert sched.read_job_state(lab.cfg.scheduler.directory, "dns")["last"]["pruned"]["error"] == "disk on fire"
+
+
+def test_the_page_does_not_run_a_prune_job_yet(lab):
+    from antigrafa.config import JobConfig
+
+    lab.cfg.jobs["cleanup"] = JobConfig(name="cleanup", type="prune", schedule="0 2 * * *")
+    with pytest.raises(ConfigError, match="job cleanup is a prune job: .*antigrafa job run cleanup"):
+        lab.manager.start_job("cleanup")
+    assert not lab.manager.status()["busy"]
+
+
 def _backed_up(lab):
     """A backup of the container in the lab repository; its listing entry."""
     run = lab.manager.start(source="lab", target=None, guests=["2"], user="alice")

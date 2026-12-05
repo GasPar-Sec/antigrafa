@@ -36,7 +36,7 @@ Edit `/etc/antigrafa/antigrafa.toml`. Every option is explained in the file itse
 |---|---|
 | `[source.<name>]` | what to back up (a cluster) |
 | `[target.<name>]` | where backups go (a folder, an NFS share) |
-| `[job.<name>]` | backups that run on a schedule |
+| `[job.<name>]` | backups that run on a schedule, what each keeps (`keep_daily`...), prunes |
 
 ## Usage
 
@@ -49,7 +49,8 @@ antigrafa restore-guest --target nas <backup>   # <backup>: its name or its UUID
 antigrafa delete --target nas <backup>  # delete a backup (asks first; --dry-run to see)
 antigrafa delete --guest 101 --before 2026-11-01   # older backups of a guest
 antigrafa protect <backup>              # never delete it (unprotect: allow it again)
-antigrafa job list                      # scheduled backups
+antigrafa prune --dry-run               # what the retention of the jobs would delete, and why
+antigrafa job list                      # scheduled backups and prunes
 ```
 
 A deleted backup frees no space yet: its chunks may be shared with other backups, and

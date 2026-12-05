@@ -1,4 +1,4 @@
-"""Recurring backups: the ``[job.<name>]`` sections, run by ``antigrafa scheduler``.
+"""Recurring backups and prunes: the ``[job.<name>]`` sections, run by ``antigrafa scheduler``.
 
 The scheduler reads the configuration again at every check (every 15 seconds): jobs
 added, changed or disabled apply without a restart. A job that is due goes into a
@@ -30,6 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from . import prune
 from .config import Config, ConfigError, JobConfig, load_config
 from .jobs import BackupRunner
 from .liverun import LiveRun
@@ -117,7 +118,10 @@ def last_start(state: dict) -> datetime | None:
 
 
 def describe_job(job: JobConfig) -> str:
-    """'every guest of lab, except 101 -> nas', 'guests 100, 101 of lab -> nas'."""
+    """'every guest of lab, except 101 -> nas', 'guests 100, 101 of lab -> nas'; a prune job:
+    'retention of the backup jobs on nas'."""
+    if job.type == "prune":
+        return f"retention of the backup jobs on {job.target or 'every target'}"
     source = job.source or "the source"
     what = f"every guest of {source}" if job.all else f"guest{'s' if len(job.guests) > 1 else ''} " \
         f"{', '.join(job.guests)} of {source}"
@@ -163,7 +167,11 @@ def job_summaries(cfg: Config, now: datetime | None = None) -> list[dict]:
             "enabled": job.enabled,
             "source": job.source,
             "target": job.target,
+            "type": job.type,
             "what": describe_job(job),
+            # What a backup job keeps ("" with no retention), and whether it prunes after each run
+            "retention": job.retention.describe() if job.retention.active else "",
+            "prune_after": job.prune_after,
             "schedule": job.timing.describe(),
             "next": _iso(max(upcoming, now) if upcoming else None),
             "last_start": state.get("last_start"),
@@ -186,10 +194,13 @@ def execute_job(
     runner_class=BackupRunner,
     live: LiveRun | None = None,
 ) -> tuple[dict, list[str]]:
-    """Back up the guests of ``job`` now (the caller holds the run lock): its result, as kept
-    in the job's state, and the report lines (also logged). ``live``: the file the web page
-    follows the run through (see ``antigrafa.liverun``)."""
+    """Run ``job`` now (the caller holds the run lock): back up its guests, then apply its
+    retention with ``prune_after``; or, a prune job, apply the retention of the backup
+    jobs. Its result, as kept in the job's state, and the report lines (also logged).
+    ``live``: the file the web page follows the run through (see ``antigrafa.liverun``)."""
     cancel = cancel if cancel is not None else threading.Event()
+    if job.type == "prune":
+        return execute_prune(cfg, job, by=by, user=user, cancel=cancel, live=live)
     directory = cfg.scheduler.directory
     started = _now()
     clock = time.monotonic()
@@ -220,8 +231,68 @@ def execute_job(
         if new_data:
             lines.append(new_data)
     state = backup_state(len(selected), results, error, cancel.is_set())
+    pruned = None
+    if job.prune_after and not cancel.is_set():
+        pruned, prune_lines = prune_after(cfg, job, by=by, user=user, cancel=cancel)
+        lines += prune_lines
+        if pruned["error"] and state == "ok":
+            state = "failed"
+        if pruned["error"]:
+            error = "; ".join(e for e in (error, f"retention: {pruned['error']}") if e)
     result = job_result(started, state, len(selected), results, by=by, user=user, error=error)
+    if pruned is not None:
+        result["pruned"] = pruned
     record_end(directory, job.name, result)
+    for line in lines:
+        log.info("%s", line)
+    log.info("job %s ended: %s", job.name, state)
+    if live is not None:
+        live.finish(state, error, lines)
+    return result, lines
+
+
+def prune_after(cfg: Config, job: JobConfig, *, by: str, user: str = "",
+                cancel: threading.Event | None = None) -> tuple[dict, list[str]]:
+    """``prune_after``: the retention applied to the guests of the backup job that just ran
+    (the caller holds the run lock). What it did, for the job's state, and its report lines."""
+    outcomes = prune.prune(cfg, [job], [prune.job_target(cfg, job)], by=f"job {job.name}", user=user, cancel=cancel)
+    return prune.summary(outcomes), prune.report_lines(outcomes)
+
+
+def execute_prune(
+    cfg: Config,
+    job: JobConfig,
+    *,
+    by: str,
+    user: str = "",
+    cancel: threading.Event | None = None,
+    live: LiveRun | None = None,
+) -> tuple[dict, list[str]]:
+    """A prune job: the retention of every enabled backup job that has one, on the job's
+    target or on all of them (the caller holds the run lock)."""
+    directory = cfg.scheduler.directory
+    started = _now()
+    record_start(directory, job.name, started)
+    outcomes: list = []
+    error = ""
+    try:
+        scope = prune.jobs_in_scope(cfg, job.name)
+        targets = prune.targets_of(cfg, scope, job.target or None)
+        if live is not None:
+            live.kind = "prune"
+            live.begin("", ", ".join(targets), [])
+        log.info("job %s: retention of %d backup job(s) on %s", job.name, len(scope), ", ".join(targets) or "no target")
+        outcomes = prune.prune(cfg, scope, targets, by=f"job {job.name}", user=user, cancel=cancel)
+    except Exception as exc:  # the job failed as a whole: its state and the log say why
+        error = str(exc) or type(exc).__name__
+        log.error("job %s failed: %s", job.name, error)
+    done = prune.summary(outcomes)
+    error = "; ".join(e for e in (error, done.pop("error")) if e)
+    state = "cancelled" if cancel is not None and cancel.is_set() else "failed" if error else "ok"
+    result = {"kind": "prune", "started": _iso(started), "finished": _iso(_now()), "state": state, "by": by,
+              "user": user, **done, "error": error}
+    record_end(directory, job.name, result)
+    lines = prune.report_lines(outcomes) if not error or outcomes else []
     for line in lines:
         log.info("%s", line)
     log.info("job %s ended: %s", job.name, state)
@@ -364,7 +435,7 @@ class Scheduler:
             return None
         lock = RunLock(cfg.scheduler.directory)
         try:
-            got = lock.acquire({"by": "scheduler", "job": name, "what": "backup"}, self.stop, self._lock_poll,
+            got = lock.acquire({"by": "scheduler", "job": name, "what": job.type}, self.stop, self._lock_poll,
                                on_wait=lambda holder: log.info("job %s waits for %s to end", name, describe(holder)))
         except OSError as exc:
             log.error("job %s not run: cannot take the run lock in %s: %s", name, cfg.scheduler.directory, exc)

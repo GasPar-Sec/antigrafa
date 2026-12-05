@@ -8,6 +8,7 @@ one is no longer used. A protected backup (``antigrafa protect``) is never delet
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -172,15 +173,20 @@ class DeleteResult:
     failed: list[tuple[Backup, str]] = field(default_factory=list)
 
 
-def delete_backups(repo: Repository, chosen: list[Backup], by: str, user: str = "") -> DeleteResult:
+def delete_backups(repo: Repository, chosen: list[Backup], by: str, user: str = "",
+                   cancel: threading.Event | None = None) -> DeleteResult:
     """Delete ``chosen`` (the caller holds the run lock); each failure is logged, the
-    others still deleted."""
+    others still deleted. ``cancel`` set: the next ones are not deleted."""
     result = DeleteResult()
     left = repo.empty_trash()
     if left:
         log.info("%s: %d backup(s) of an interrupted deletion removed", repo.cfg.name, left)
     who = f"{by}{f', {user}' if user else ''}"
     for backup in chosen:
+        if cancel is not None and cancel.is_set():
+            log.warning("%s: deletion cancelled, %d backup(s) not deleted", repo.cfg.name,
+                        len(chosen) - len(result.deleted) - len(result.failed))
+            break
         try:
             repo.delete_backup(backup.path)
         except Exception as exc:  # the others are still deleted

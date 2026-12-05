@@ -144,10 +144,12 @@ collection, which reads every backup left, may tell that one is no longer used.
       target; an older backup without one gets it written when the web interface starts
       (until then, one derived from its name). `delete`, `protect`, `verify`, `restore`,
       `restore-guest` and the web restore take the name or the UUID
-- [ ] Step 2: retention per backup job (`keep_last`, `keep_days`, `keep_daily`,
-      `keep_weekly`, `keep_monthly`, `keep_yearly`), never the last backup of a guest nor
-      a protected one; a `prune` job type in the scheduler, `prune_after` on a backup job,
-      `antigrafa prune [--dry-run]`
+- [x] Step 2: retention per backup job (`keep_last`, `keep_days`, `keep_daily`,
+      `keep_weekly`, `keep_monthly`, `keep_yearly`, the rules of Proxmox Backup Server),
+      never the last backup of a guest nor a protected one; a `prune` job type in the
+      scheduler, `prune_after` on a backup job, `antigrafa prune [--job] [--target]
+      [--dry-run]` (shows what each rule keeps, asks before deleting). The web page
+      cannot run a prune job yet (step 4)
 - [ ] Step 3: garbage collection under the run lock: mark the chunks of every backup left
       (the catalogs of the "files" format decoded), then remove the others; any index that
       cannot be read stops it before the first removal. A `gc` job type, `antigrafa gc

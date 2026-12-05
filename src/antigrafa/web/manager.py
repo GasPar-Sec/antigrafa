@@ -88,6 +88,9 @@ class Run:
     request: RestoreRequest | None = None
     message: str = ""
     job: str = ""  # a [job.<name>] started from the page
+    # Its prune_after, once the backup ended: what it did (for the job's state), its report lines
+    pruned: dict | None = None
+    prune_lines: list[str] = field(default_factory=list)
     lock: RunLock | None = field(default=None, repr=False)
     uid: str = ""  # its file in runs/ (see liverun)
 
@@ -432,6 +435,9 @@ class BackupManager:
         job = self.config().jobs.get(name)
         if job is None:
             raise ConfigError(f"unknown job {name}")
+        if job.type == "prune":
+            raise ConfigError(f"job {name} is a prune job: the page cannot run it yet "
+                              f"(antigrafa job run {name}, or antigrafa prune)")
         return self.start(source=job.source or None, target=job.target or None, guests=job.guests, every=job.all,
                           exclude=job.exclude, user=user, job=name)
 
@@ -620,8 +626,23 @@ class BackupManager:
         finally:
             try:
                 runner.close()
+                self._prune_after(run)
             finally:
                 self._finish(run, runner, time.monotonic() - start)
+
+    def _prune_after(self, run: Run) -> None:
+        """A job with ``prune_after``: its retention, still under the run lock."""
+        if not run.job or run.cancel.is_set():
+            return
+        try:
+            cfg = self.config()
+            job = cfg.jobs.get(run.job)
+            if job is None or not job.prune_after:
+                return
+            run.pruned, run.prune_lines = jobs_state.prune_after(cfg, job, by="web", user=run.user, cancel=run.cancel)
+        except Exception as exc:  # never hides the end of the backup
+            log.error("job %s: retention not applied: %s", run.job, exc)
+            run.pruned = {"deleted": 0, "kept": 0, "failed": 0, "error": str(exc) or type(exc).__name__}
 
     def _finish(self, run: Run, runner, elapsed: float) -> None:
         if run.kind == "backup":
@@ -632,20 +653,27 @@ class BackupManager:
                     run.report.append(new_data)
             except Exception as exc:  # pragma: no cover - a report problem never hides the end of the run
                 run.report = [f"report unavailable: {exc}"]
+            run.report += run.prune_lines
         run.finished = _now()
         if run.kind == "restore":
             # Cancelled only if it stopped: a cancel that came too late leaves a finished restore
             state = "ok" if not run.error else "cancelled" if run.cancel.is_set() else "failed"
         else:
             state = backup_state(len(run.guests), run.results, run.error, run.cancel.is_set())
+            if run.pruned and run.pruned["error"]:
+                run.error = "; ".join(e for e in (run.error, f"retention: {run.pruned['error']}") if e)
+                state = "failed" if state == "ok" else state
         if run.job:  # before the run shows as ended: the job's result is there when the page looks
             try:
                 directory = self.config().scheduler.directory
             except ConfigError as exc:
                 log.warning("job %s: its result is not recorded: %s", run.job, exc)
             else:
-                jobs_state.record_end(directory, run.job, jobs_state.job_result(
-                    run.started, state, len(run.guests), run.results, by="web", user=run.user, error=run.error))
+                result = jobs_state.job_result(run.started, state, len(run.guests), run.results, by="web",
+                                               user=run.user, error=run.error)
+                if run.pruned is not None:
+                    result["pruned"] = run.pruned
+                jobs_state.record_end(directory, run.job, result)
         self._save(run, state=state)  # before the next run may start
         with self._lock:
             self.current = None

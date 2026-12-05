@@ -97,9 +97,9 @@ port = 8443
 # allowed_hosts = ["backup.example.lan"]
 
 # =========================================================================== scheduled backups
-# Backups that run by themselves, started by: antigrafa scheduler.
+# Backups and prunes that run by themselves, started by: antigrafa scheduler.
 # antigrafa job list: the jobs and their last result. antigrafa job run <name>: run one now.
-# Only one backup or restore runs at a time: the others wait their turn.
+# Only one backup, restore or prune runs at a time: the others wait their turn.
 #
 # Which guests:
 #   all = true        every guest, new ones included (exclude = [...] to skip some)
@@ -118,6 +118,26 @@ target = "nas"
 all = true
 exclude = [9000]
 schedule = "0 2 * * *"
+# What to keep of these guests' backups in the target (none set: every backup is kept).
+# As in Proxmox Backup Server, newest first:
+#   keep_last    the N newest backups
+#   keep_daily   the newest of each day, for N days that have a backup; a day already
+#                kept by keep_last does not count. keep_weekly (ISO weeks), keep_monthly
+#                and keep_yearly the same. Days, weeks... in this machine's local time.
+#   keep_days    besides, every backup of the last N days
+# Always kept: the newest backup of each guest (the next one starts from it), protected
+# backups (antigrafa protect; not counted), backups whose manifest cannot be read.
+# all = true: every guest of the source in the target, those no longer on it too.
+# Two jobs backing up the same guest to the same target: kept if either keeps it; one of
+# them without any keep_...: nothing of that guest is deleted.
+# Backups made by 'antigrafa backup' count with the job's. See: antigrafa prune --dry-run
+keep_last = 3
+keep_daily = 7
+keep_weekly = 4
+keep_monthly = 6
+# keep_yearly = 2
+# keep_days = 2
+prune_after = true            # apply it after each run (else: a prune job, or antigrafa prune)
 
 [job.databases]
 source = "cluster1"
@@ -125,6 +145,13 @@ target = "local"
 guests = [101, 102]
 every = "6h"
 # enabled = false             # keep the job but do not run it
+
+# A prune job: applies the retention (keep_...) of every enabled backup job, here once a
+# day. Deleting frees no space yet: the chunks stay until a garbage collection.
+[job.prune]
+type = "prune"
+at = "12:00"
+# target = "nas"              # only this target (default: every target of those jobs)
 
 # Folder shared by the scheduler and the web page (lock, job results). Both services
 # must be able to write in it.
