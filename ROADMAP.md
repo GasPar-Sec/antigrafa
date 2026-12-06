@@ -147,8 +147,7 @@ collection, which reads every backup left, may tell that one is no longer used.
       `keep_weekly`, `keep_monthly`, `keep_yearly`, the rules of Proxmox Backup Server),
       never the last backup of a guest nor a protected one; a `prune` job type in the
       scheduler, `prune_after` on a backup job, `antigrafa prune [--job] [--target]
-      [--dry-run]` (shows what each rule keeps, asks before deleting). The web page
-      cannot run a prune job yet (step 4)
+      [--dry-run]` (shows what each rule keeps, asks before deleting)
 - [x] One folder per Antigrafa machine in a target (its own chunks and backups), so that
       two machines never share or collect each other's chunks: `[instance] name` (default:
       the short host name), the folder marked with the machine's id (kept in the
@@ -161,8 +160,11 @@ collection, which reads every backup left, may tell that one is no longer used.
       interrupted writes. A `gc` job type, `antigrafa gc [--target] [--dry-run]`. No grace
       period: `antigrafa backup`, `restore` and `restore-guest` take the run lock (they
       wait their turn); `verify` does not
-- [ ] Step 4: web interface: delete backups, protect them, the retention of each job,
-      the `prune` and `gc` jobs and their results
+- [x] Step 4: web interface: a Backups page (every backup of a destination, protected or
+      not, readable or not; protect, unprotect, delete after a confirmation that says
+      what changes for the next backups; refused while anything runs); the retention of
+      each backup job in the jobs table; the `prune` and `gc` jobs run now from the page,
+      followed in the run panel of the Backup page with their report and last result
 - [ ] Step 5: run the garbage collection now (command line and web)
 - [ ] Step 6: apply the retention now, after a preview (command line and web)
 - [ ] Step 7: free the space when deleting (`delete --gc`, a box on the web page, off by
