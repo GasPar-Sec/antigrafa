@@ -1,9 +1,12 @@
-"""One run at a time across processes: the scheduler and the web interface.
+"""One run at a time across processes: the scheduler, the web interface, the command line.
 
 ``run.lock`` in the scheduler's directory is locked (an OS lock: released by the system
-if the process dies) by whoever runs a backup or a restore; ``run.json`` next to it says
-what runs, for the other side's messages. A job due while another run is in progress
-waits for the lock; the web interface refuses to start (it says what runs).
+if the process dies) by whoever runs a backup, a restore, a deletion, a prune or a
+garbage collection; ``run.json`` next to it says what runs, for the other side's
+messages. A job due while another run is in progress waits for the lock, as do
+``antigrafa backup`` and the restores; the web interface, ``delete``, ``prune`` and ``gc``
+refuse to start (they say what runs). So a garbage collection never removes a chunk that
+a run is writing or reading.
 """
 
 from __future__ import annotations

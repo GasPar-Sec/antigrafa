@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 from antigrafa import cli
-from antigrafa.config import Config, ConfigError, Tuning, WebConfig
+from antigrafa.config import Config, ConfigError, InstanceConfig, Tuning, WebConfig
 from antigrafa.platforms.base import AccessDenied, Guest, PlatformError
 from antigrafa.targets import Repository, TargetConfig
 from antigrafa.web import certs, files, manager as manager_module, server, settings as web_settings, views
@@ -561,7 +561,7 @@ def test_manager_restores_a_backup_named_by_its_uuid(lab, monkeypatch):
 
 def test_manager_skips_a_backup_whose_manifest_cannot_be_read(lab, tmp_path, monkeypatch):
     backup = _backed_up(lab)
-    (tmp_path / "repo" / backup["path"] / "manifest.json").write_bytes(b"{")
+    (tmp_path / "repo" / "testhost" / backup["path"] / "manifest.json").write_bytes(b"{")
     assert lab.manager.backups("local") == []  # never a page that fails for one backup
     monkeypatch.setattr(manager_module, "restore_guest", lambda *a: pytest.fail("never started"))
     with pytest.raises(ConfigError, match=f"{backup['path']}: manifest unreadable"):
@@ -1430,7 +1430,8 @@ def test_the_older_backups_get_a_uuid_when_the_web_interface_starts(tmp_path, ca
     snap = repo.create_snapshot_dir("lab", "ct", "2", datetime(2026, 11, 1, tzinfo=timezone.utc))
     write_manifest(snap, {"disks": []})  # made before backups had a UUID
     cfg = SimpleNamespace(targets={"nas": repo.cfg,
-                                   "usb": TargetConfig(name="usb", path=str(tmp_path / "unplugged" / "repo"))})
+                                   "usb": TargetConfig(name="usb", path=str(tmp_path / "unplugged" / "repo"))},
+                          instance=InstanceConfig())
     with caplog.at_level(logging.INFO):
         server.assign_uuids(cfg)
     assert read_manifest(snap)["uuid"]

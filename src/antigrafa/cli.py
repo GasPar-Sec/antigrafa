@@ -6,7 +6,9 @@ import argparse
 import logging
 import sys
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime
 
 from . import operations
@@ -48,25 +50,47 @@ def cmd_guests(cfg: Config, args) -> int:
     return 0
 
 
+@contextmanager
+def _run_lock(cfg: Config, info: dict) -> Iterator[None]:
+    """The run lock, waiting for the backup, restore or deletion running elsewhere (the
+    scheduler, the web page): one run at a time, so a garbage collection never removes a
+    chunk that a run is writing or reading."""
+    import threading
+
+    from .runlock import RunLock, describe
+
+    lock = RunLock(cfg.scheduler.directory)
+    try:
+        lock.acquire({"by": "cli", **info}, threading.Event(),
+                     on_wait=lambda holder: log.info("waiting for %s to end", describe(holder)))
+    except OSError as exc:
+        raise ConfigError(f"cannot take the run lock in {cfg.scheduler.directory}: {exc}") from None
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def cmd_backup(cfg: Config, args) -> int:
     from .jobs import BackupRunner
 
     platform = _platform(cfg, args.source)
-    repo = _repo(cfg, args.target)
     guests = select_guests(platform.guests(), args.guest, args.all, args.exclude)
     # Every right checked before the first snapshot: missing one stops everything
     platform.check_access(guests)
 
     progress = args.progress_bar
-    runner = BackupRunner(cfg.tuning, platform, repo, progress=progress, full_read=args.full_read)
-    started = datetime.now().astimezone()
-    start = time.monotonic()
-    try:
-        results = runner.run(guests)
-    finally:
-        runner.close()
-        progress.finish()
-    elapsed = time.monotonic() - start
+    with _run_lock(cfg, {"what": "backup"}):
+        repo = _repo(cfg, args.target, claim=True)
+        runner = BackupRunner(cfg.tuning, platform, repo, progress=progress, full_read=args.full_read)
+        started = datetime.now().astimezone()
+        start = time.monotonic()
+        try:
+            results = runner.run(guests)
+        finally:
+            runner.close()
+            progress.finish()
+        elapsed = time.monotonic() - start
 
     _backup_report(results, started, elapsed)
     new_data = new_data_line(runner.controller.stats())
@@ -130,10 +154,11 @@ def cmd_delete(cfg: Config, args) -> int:
         print("nothing deleted")
         return 1
     with cleanup.run_lock(cfg.scheduler.directory, {"by": "cli", "what": "deletion"}):
+        repo.claim(operations.machine_id(cfg))  # the paths stay the same if the folder moves
         result = cleanup.delete_backups(repo, selection.chosen, by="the command line")
     print(f"{len(result.deleted)} backup(s) deleted"
           + (f", {len(result.failed)} failed" if result.failed else "")
-          + "; their chunks stay until a garbage collection removes those no backup uses")
+          + "; antigrafa gc frees the space of the chunks no backup uses any more")
     return 1 if result.failed else 0
 
 
@@ -168,7 +193,7 @@ def cmd_prune(cfg: Config, args) -> int:
         outcomes = prune.prune(cfg, scope, targets, by="the command line")
     for line in prune.report_lines(outcomes):
         print(line)
-    print("Their chunks stay until a garbage collection removes those no backup uses")
+    print("antigrafa gc frees the space of the chunks no backup uses any more")
     return 1 if prune.summary(outcomes)["error"] else 0
 
 
@@ -180,6 +205,24 @@ def _print_prune_plan(outcome) -> None:
         rows = [(b, why) for b, why in g.keep] + [(b, "") for b in g.remove]
         for b, why in sorted(rows, key=lambda row: row[0].time, reverse=True):
             print(f"  {'keep  ' if why else 'DELETE'}  {b.path:<48} {why}")
+
+
+def cmd_gc(cfg: Config, args) -> int:
+    from . import cleanup, garbage
+
+    targets = [cfg.target(args.target).name] if args.target else sorted(cfg.targets)
+    if args.dry_run:
+        results = garbage.collect_targets(cfg, targets, dry_run=True)
+    else:
+        with cleanup.run_lock(cfg.scheduler.directory, {"by": "cli", "what": "garbage collection"}):
+            results = garbage.collect_targets(cfg, targets)
+    for result in results:
+        print(garbage.report_line(result, dry_run=args.dry_run))
+        for name in result.unfinished:
+            print(f"  unfinished backup {'to remove' if args.dry_run else 'removed'}: {name}")
+    if args.dry_run:
+        print("dry run: nothing changed")
+    return 1 if garbage.summary(results)["error"] else 0
 
 
 def cmd_protect(cfg: Config, args) -> int:
@@ -262,6 +305,11 @@ def cmd_verify(cfg: Config, args) -> int:
 
 
 def cmd_restore(cfg: Config, args) -> int:
+    with _run_lock(cfg, {"what": "restore"}):
+        return _restore_disk(cfg, args)
+
+
+def _restore_disk(cfg: Config, args) -> int:
     repo = _repo(cfg, args.target)
     snap_dir = repo.backup_dir(repo.find_backup(args.snapshot))
     m = backup_manifest(snap_dir)
@@ -329,7 +377,8 @@ def cmd_restore_guest(cfg: Config, args) -> int:
                              start=args.start)
     progress = args.progress_bar
     try:
-        done = restore_guest(platform, repo, backup, request, progress, jobs=args.jobs)
+        with _run_lock(cfg, {"what": "restore"}):
+            done = restore_guest(platform, repo, backup, request, progress, jobs=args.jobs)
     finally:
         progress.finish()
     print(done)
@@ -430,7 +479,11 @@ def _print_jobs(cfg: Config) -> None:
         last = job["last"]
         if last:
             if last.get("kind") == "prune":
-                outcome = f"{last['state']} {_when(last['started'])}, {last.get('deleted', 0)} deleted, "                           f"{last.get('kept', 0)} kept"
+                outcome = (f"{last['state']} {_when(last['started'])}, {last.get('deleted', 0)} deleted, "
+                           f"{last.get('kept', 0)} kept")
+            elif last.get("kind") == "gc":
+                outcome = (f"{last['state']} {_when(last['started'])}, {last.get('removed', 0)} chunk(s) removed "
+                           f"({_human(last.get('removed_bytes', 0))})")
             else:
                 outcome = f"{last['state']} {_when(last['started'])}, {last['guests_ok']}/{last['guests_total']} OK"
                 if last.get("pruned"):
@@ -547,6 +600,11 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--dry-run", action="store_true", help="only show what would be deleted")
     d.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     d.set_defaults(func=cmd_delete)
+
+    gc = sub.add_parser("gc", help="remove the chunks no backup uses (frees the space of deleted backups)")
+    gc.add_argument("--target", help="only this target (default: every target)")
+    gc.add_argument("--dry-run", action="store_true", help="only count what would be removed")
+    gc.set_defaults(func=cmd_gc)
 
     pn = sub.add_parser("prune", help="apply the retention of the backup jobs (keep_last, keep_daily...) now")
     pn.add_argument("--job", help="only the guests of this backup job (or the targets of this prune job)")

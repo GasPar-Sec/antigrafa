@@ -31,6 +31,20 @@ def _scheduler_dir_in_tmp(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "default_scheduler_dir", default_scheduler_dir)
 
 
+@pytest.fixture(autouse=True)
+def _fixed_instance_name(monkeypatch):
+    """This machine's folder in the targets: the same name on every machine running the tests."""
+    from antigrafa import config, targets
+
+    real = targets.default_instance_name
+
+    def default_instance_name(*args, **kwargs):
+        return real(*args, **kwargs) if args or kwargs else "testhost"
+
+    monkeypatch.setattr(targets, "default_instance_name", default_instance_name)
+    monkeypatch.setattr(config, "default_instance_name", default_instance_name)
+
+
 # Stands in for the rar and 7z programs, rarely installed (rar is not even free): it
 # takes their arguments and writes a zip (readable by the tests), with the level as
 # comment. FAKE_ARCHIVER_FAIL set: fails the way they do.

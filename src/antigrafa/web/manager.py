@@ -435,9 +435,9 @@ class BackupManager:
         job = self.config().jobs.get(name)
         if job is None:
             raise ConfigError(f"unknown job {name}")
-        if job.type == "prune":
-            raise ConfigError(f"job {name} is a prune job: the page cannot run it yet "
-                              f"(antigrafa job run {name}, or antigrafa prune)")
+        if job.type != "backup":
+            raise ConfigError(f"job {name} is a {job.type} job: the page cannot run it yet "
+                              f"(antigrafa job run {name}, or antigrafa {job.type})")
         return self.start(source=job.source or None, target=job.target or None, guests=job.guests, every=job.all,
                           exclude=job.exclude, user=user, job=name)
 
@@ -459,7 +459,7 @@ class BackupManager:
         try:
             cfg = self.config()
             platform = open_platform(cfg, source or None)
-            repo = open_repository(cfg, target or None)
+            repo = open_repository(cfg, target or None, claim=True)
             selected = select_guests(platform.guests(), guests, every, exclude)
             if not selected:
                 raise ConfigError("no guest to back up")

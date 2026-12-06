@@ -206,7 +206,7 @@ def test_a_prune_job_needs_no_target(tmp_path):
     ('all = true\nkeep_weekly = "4"', "keep_weekly must be a whole number"),
     ('all = true\nprune_after = true', "prune_after needs a retention"),
     ('all = true\nprune_after = "yes"', "prune_after must be true or false"),
-    ('type = "copy"\nall = true', "type must be 'backup' or 'prune'"),
+    ('type = "copy"\nall = true', "type must be 'backup', 'prune', 'gc'"),
     ('type = "prune"\nguests = [1]', "guests: only for a backup job"),
     ('type = "prune"\nkeep_last = 2\nprune_after = true', "prune_after, keep_last: only for a backup job"),
     ('type = "prune"\nsource = "lab"', "source: only for a backup job"),
@@ -557,7 +557,7 @@ def test_prune_with_yes(prune_config, capsys):
     assert cli.main(["-c", prune_config.path, "prune", "--yes"]) == 0
     out = capsys.readouterr().out
     assert "Retention on local: 3 backup(s) deleted, 2 kept, 1 guest(s)" in out
-    assert "Their chunks stay until a garbage collection" in out
+    assert "antigrafa gc frees the space of the chunks no backup uses any more" in out
     assert _days(prune_config.repo, "100") == [4, 5]
 
 
@@ -606,7 +606,7 @@ def test_prune_of_a_target_no_job_uses(prune_config, tmp_path, capsys):
 
 
 def test_prune_reports_a_target_that_fails(prune_config, monkeypatch, capsys):
-    def unavailable(cfg, name):
+    def unavailable(cfg, name, **kwargs):
         from antigrafa.targets import TargetUnavailable
         raise TargetUnavailable(f"{name}: not mounted")
 

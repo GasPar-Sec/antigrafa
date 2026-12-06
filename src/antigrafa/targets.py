@@ -1,18 +1,27 @@
 """Backup destinations: local disk or mounted NFS share.
 
-Repository layout:
+Repository layout: one folder per Antigrafa machine in the target's path (its
+"instance", ``[instance] name``, by default the machine's short host name), with its own
+chunks and backups. Two machines never share chunks, so neither one's garbage
+collection can remove what the other one is writing.
 
-    <root>/.chunks/...                             shared chunks (deduplication)
-    <root>/<source>/vm/<guest id>/<timestamp>/     one VM backup
-    <root>/<source>/ct/<guest id>/<timestamp>/     one container backup
-        manifest.json                              written last = backup is complete; its "uuid"
-        <disk>.img.fidx | <disk>.tar.fidx          chunk index
-        <disk>.catalog.didx                        or, a container file by file: its catalog
-        protected                                  present: never deleted (see ``protect``)
-    <root>/.trash/                                 backups being deleted (see ``delete_backup``)
+    <path>/<instance>/                             the root of this machine's repository
+        .instance.json                             which machine it belongs to (see ``claim``)
+        .chunks/...                                shared chunks (deduplication)
+        <source>/vm/<guest id>/<timestamp>/        one VM backup
+        <source>/ct/<guest id>/<timestamp>/        one container backup
+            manifest.json                          written last = backup is complete; its "uuid"
+            <disk>.img.fidx | <disk>.tar.fidx      chunk index
+            <disk>.catalog.didx                    or, a container file by file: its catalog
+            protected                              present: never deleted (see ``protect``)
+        .trash/                                    backups being deleted (see ``delete_backup``)
 
 ``<source>`` is the name of the ``[source.<name>]`` section: guests of different
 clusters or platforms never mix, even when their ids are the same.
+
+A target of the older layout (``.chunks`` and the sources right in ``<path>``) is read
+where it is, and moved into the machine's folder by the first run that writes to it
+(``claim``, under the run lock).
 """
 
 from __future__ import annotations
@@ -21,8 +30,11 @@ import ctypes
 import ctypes.util
 import errno
 import logging
+import json
 import os
+import re
 import shutil
+import socket
 import threading
 import time
 import uuid
@@ -36,6 +48,8 @@ from .platforms.base import KINDS, check_name
 
 TS_FORMAT = "%Y-%m-%dT%H-%M-%SZ"
 TRASH_DIR = ".trash"
+CHUNKS_DIR = ".chunks"
+INSTANCE_FILE = ".instance.json"  # in the machine's folder: which machine it belongs to
 PROTECTED_NAME = "protected"
 # The UUID of a backup made before backups had one: derived from its name, so always the same
 LEGACY_UUID_NAMESPACE = uuid.UUID("6f1c3b0e-8a52-4d7e-9b1a-2c4f5e6d7a80")
@@ -53,6 +67,16 @@ class BackupNotFound(Exception):
 
 class BackupProtected(Exception):
     pass
+
+
+class TargetOwned(TargetUnavailable):
+    """This machine's folder in the target belongs to another machine: nothing is written."""
+
+
+def default_instance_name(hostname: str | None = None) -> str:
+    """This machine's folder in the targets: its short host name, in lower case."""
+    name = (hostname if hostname is not None else socket.gethostname()).split(".")[0].lower()
+    return re.sub(r"[^a-z0-9_-]+", "-", name).strip("-") or "antigrafa"
 
 
 class ManifestUnreadable(Exception):
@@ -127,6 +151,13 @@ class TargetConfig:
             raise ValueError(f"target {self.name}: unknown sync mode {self.sync!r}")
 
 
+def write_json_file(path: Path, data: dict) -> None:
+    """Replace ``path`` at once: a reader never sees half a file."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def _unescape_mount(field: str) -> str:
     return field.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
 
@@ -181,16 +212,27 @@ def syncfs(path: Path) -> None:
 
 
 class Repository:
-    def __init__(self, cfg: TargetConfig) -> None:
+    def __init__(self, cfg: TargetConfig, instance: str | None = None) -> None:
         self.cfg = cfg
-        self.root = Path(cfg.path)
+        self.base = Path(cfg.path)  # the target's path, holding one folder per machine
+        self.instance = check_name(instance or default_instance_name(), "instance name")
         # Without a filesystem-wide flush (Windows), "filesystem" falls back to an
         # fsync per chunk: slower, but chunks are still on disk before the manifest.
         self._flush_at_end = cfg.sync != "none" and filesystem_sync_supported()
-        sync_each = cfg.sync == "file" or (cfg.sync == "filesystem" and not self._flush_at_end)
-        self.store = ChunkStore(self.root, sync_each=sync_each)
+        self._sync_each = cfg.sync == "file" or (cfg.sync == "filesystem" and not self._flush_at_end)
+        self.legacy = False  # the older layout, not moved yet (see ``claim``)
+        self._set_root(self.base / self.instance)
         self._uuids: set[str] | None = None  # every UUID of the target, read once (see new_uuid)
         self._uuids_lock = threading.Lock()
+
+    def _set_root(self, root: Path) -> None:
+        self.root = root
+        self.store = ChunkStore(root, sync_each=self._sync_each)
+
+    @property
+    def _moving(self) -> Path:
+        """Where the older layout is gathered before it becomes the machine's folder."""
+        return self.base / f".{self.instance}.moving"
 
     def open(self) -> None:
         """Check that the destination is usable before writing anything.
@@ -198,26 +240,98 @@ class Repository:
         A missing local directory is created, but only its last level: when its parent
         is missing too (a drive not plugged in, a share not mounted), the target is
         unavailable rather than created somewhere else. An NFS target is never created.
+        A target of the older layout is read where it is (see ``claim``).
         """
-        if not self.root.is_dir():
-            if self.cfg.kind != "local" or not self.root.parent.is_dir():
-                raise TargetUnavailable(f"{self.cfg.name}: {self.root} does not exist")
+        base = self.base
+        if not base.is_dir():
+            if self.cfg.kind != "local" or not base.parent.is_dir():
+                raise TargetUnavailable(f"{self.cfg.name}: {base} does not exist")
             try:
-                self.root.mkdir()
+                base.mkdir()
             except FileExistsError:
-                raise TargetUnavailable(f"{self.cfg.name}: {self.root} is not a directory") from None
+                raise TargetUnavailable(f"{self.cfg.name}: {base} is not a directory") from None
             except OSError as exc:
-                raise TargetUnavailable(f"{self.cfg.name}: {self.root} cannot be created: {exc}") from None
-            log.info("target %s: %s created", self.cfg.name, self.root)
+                raise TargetUnavailable(f"{self.cfg.name}: {base} cannot be created: {exc}") from None
+            log.info("target %s: %s created", self.cfg.name, base)
         if self.cfg.kind == "nfs":
             # Safety net: if the share is not mounted we would write to the local disk.
-            fstype = mount_fstype(str(self.root))
+            fstype = mount_fstype(str(base))
             if not fstype or not fstype.startswith("nfs"):
                 raise TargetUnavailable(
-                    f"{self.cfg.name}: {self.root} is not on an NFS mount (type: {fstype})"
+                    f"{self.cfg.name}: {base} is not on an NFS mount (type: {fstype})"
                 )
+        if (base / CHUNKS_DIR).is_dir():  # the older layout
+            self.legacy = True
+            self._set_root(base)
+            log.debug("target %s: %s has the older layout (moved by the next backup)", self.cfg.name, base)
+            return
+        if self._moving.is_dir():  # a move into the machine's folder was interrupted
+            self.legacy = True
+            self._set_root(self._moving)
+            return
+        try:
+            self.root.mkdir(exist_ok=True)
+        except OSError as exc:
+            raise TargetUnavailable(f"{self.cfg.name}: {self.root} cannot be created: {exc}") from None
         self.store.init()
         log.debug("target %s: %s (%s, sync=%s)", self.cfg.name, self.root, self.cfg.kind, self.cfg.sync)
+
+    def claim(self, machine_id: str) -> None:
+        """Before writing (backup, deletion, garbage collection; the caller holds the run
+        lock): the machine's folder is this machine's. A target of the older layout is moved
+        into it; a folder that another machine wrote first is refused (``TargetOwned``)."""
+        if self.legacy:
+            self._move_legacy()
+        marker = self.root / INSTANCE_FILE
+        try:
+            owner = json.loads(marker.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            owner = None
+        except (OSError, ValueError) as exc:
+            raise TargetOwned(f"{self.cfg.name}: {marker} cannot be read ({exc}): nothing written") from None
+        if owner is None:
+            write_json_file(marker, {"instance": self.instance, "machine_id": machine_id, "host": socket.gethostname(),
+                                     "since": datetime.now(timezone.utc).isoformat()})
+            log.info("target %s: folder %s belongs to this machine", self.cfg.name, self.root)
+            return
+        if not isinstance(owner, dict) or owner.get("machine_id") != machine_id:
+            host = owner.get("host", "?") if isinstance(owner, dict) else "?"
+            raise TargetOwned(
+                f"{self.cfg.name}: {self.root} belongs to another Antigrafa machine ({host}): nothing written. "
+                f"Give this one its own folder ([instance] name), or, if it replaces that machine, "
+                f"delete {marker}")
+
+    def _move_legacy(self) -> None:
+        """The older layout into the machine's folder: ``.chunks`` first (two machines
+        moving the same target at once: the one that takes it moves the rest), then the
+        trash and the sources, gathered aside, then renamed at once."""
+        base, moving, final = self.base, self._moving, self.base / self.instance
+        moving.mkdir(exist_ok=True)
+        try:
+            os.rename(base / CHUNKS_DIR, moving / CHUNKS_DIR)
+        except FileNotFoundError:
+            if not (moving / CHUNKS_DIR).is_dir():  # another machine took it: start a folder of our own
+                moving.rmdir()
+                self.legacy = False
+                self._set_root(final)
+                self.root.mkdir(exist_ok=True)
+                self.store.init()
+                return
+        sources = [p for p in base.iterdir() if p.is_dir() and not p.name.startswith(".")
+                   and any((p / kind).is_dir() for kind in KINDS)]
+        for item in [base / TRASH_DIR, *sources]:
+            if item.exists():
+                os.rename(item, moving / item.name)
+        if final.exists():
+            try:
+                final.rmdir()  # an empty folder made by an earlier open
+            except OSError:
+                raise TargetUnavailable(f"{self.cfg.name}: cannot move the older layout into {final}: it exists "
+                                        f"and is not empty (what was moved is in {moving})") from None
+        os.rename(moving, final)
+        self.legacy = False
+        self._set_root(final)
+        log.warning("target %s: moved into %s (one folder per Antigrafa machine)", self.cfg.name, final)
 
     def sync(self) -> None:
         if self._flush_at_end:

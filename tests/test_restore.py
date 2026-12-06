@@ -11,10 +11,12 @@ import re
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 
 from antigrafa.chunkstore import ChunkStore, digest_of
+from antigrafa.config import SchedulerConfig
 from antigrafa.index import write_index, write_manifest
 from antigrafa.platforms.base import Guest, RestoreDisk, RestoreRequest
 from antigrafa.platforms.proxmox import ProxmoxPlatform, ProxmoxSettings
@@ -735,7 +737,7 @@ def test_restore_reads_the_backup_from_the_repository(tmp_path):
     repo = Repository(TargetConfig(name="t", path=str(tmp_path / "repo")))
     (tmp_path / "repo").mkdir()
     repo.open()
-    backup = tmp_path / "repo" / "c1" / "vm" / "650" / "2026-11-21T10-00-00Z"
+    backup = repo.root / "c1" / "vm" / "650" / "2026-11-21T10-00-00Z"
     backup.mkdir(parents=True)
     chunks = [IMAGE[i : i + CHUNK] for i in range(0, len(IMAGE), CHUNK)]
     digests = [repo.store.insert(c) if c != bytes(CHUNK) else digest_of(c) for c in chunks]  # zeros never stored
@@ -758,7 +760,7 @@ def test_a_backup_is_restored_by_its_uuid_too(tmp_path):
     repo = Repository(TargetConfig(name="t", path=str(tmp_path / "repo")))
     (tmp_path / "repo").mkdir()
     repo.open()
-    backup = tmp_path / "repo" / "c1" / "vm" / "650" / "2026-11-21T10-00-00Z"
+    backup = repo.root / "c1" / "vm" / "650" / "2026-11-21T10-00-00Z"
     backup.mkdir(parents=True)
     write_index(backup / "scsi0.img.fidx", len(IMAGE), CHUNK,
                 [repo.store.insert(IMAGE[i : i + CHUNK]) for i in range(0, len(IMAGE), CHUNK)])
@@ -789,7 +791,7 @@ def test_restore_guest_command(tmp_path, monkeypatch, capsys):
     repo = Repository(TargetConfig(name="t", path=str(tmp_path / "repo")))
     (tmp_path / "repo").mkdir()
     repo.open()
-    backup = tmp_path / "repo" / "c1" / "vm" / "650" / "2026-11-21T10-00-00Z"
+    backup = repo.root / "c1" / "vm" / "650" / "2026-11-21T10-00-00Z"
     backup.mkdir(parents=True)
     write_index(backup / "scsi0.img.fidx", len(IMAGE), CHUNK,
                 [repo.store.insert(IMAGE[i : i + CHUNK]) for i in range(0, len(IMAGE), CHUNK)])
@@ -802,11 +804,12 @@ def test_restore_guest_command(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(cli, "_repo", lambda cfg, target: repo)
     monkeypatch.setattr(cli, "_platform", platform)
+    cfg = SimpleNamespace(scheduler=SchedulerConfig(data_dir=str(tmp_path / "sched")))
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
     args = cli.build_parser().parse_args(["restore-guest", "c1/vm/650/2026-11-21T10-00-00Z", "--host", "pve1",
                                           "--storage", "thick", "--jobs", "2"])
     args.progress_bar = Progress(enabled=False)
-    assert cli.cmd_restore_guest(None, args) == 0
+    assert cli.cmd_restore_guest(cfg, args) == 0
     assert sources == ["c1"]  # the source the backup came from
     # No terminal, no --id: the original id; it is free on this simulated cluster
     assert "VM 650 restored on pve1" in capsys.readouterr().out

@@ -322,7 +322,7 @@ def test_delete_with_yes(lock_config, backup, capsys, caplog, tmp_path):
     with caplog.at_level(logging.WARNING):
         assert cli.main(["-c", lock_config, "delete", "--yes", SNAP]) == 0
     assert repo.list_snapshots() == [] and all(repo.store.has(d) for d in digests)
-    assert "1 backup(s) deleted; their chunks stay" in capsys.readouterr().out
+    assert "1 backup(s) deleted; antigrafa gc frees the space" in capsys.readouterr().out
     assert "no backup left" in caplog.text
     assert RunLock(tmp_path / "sched").holder() is None  # released
 

@@ -2,7 +2,8 @@
 
 Generic sections: ``[source.<name>]`` (one per cluster or host, with its ``type``),
 ``[target.<name>]``, ``[tuning]``, ``[web]`` (the web interface), ``[log]`` (the log file),
-``[job.<name>]`` (recurring backups and prunes) and ``[scheduler]`` (the service that runs them). The
+``[job.<name>]`` (recurring backups and prunes), ``[instance]`` (this machine's folder in
+the targets) and ``[scheduler]`` (the service that runs them). The
 rest of a source section belongs to its platform, which validates it (see
 ``antigrafa.platforms``).
 """
@@ -20,7 +21,7 @@ from typing import Any
 from .platforms.base import check_name
 from .retention import RETENTION_RULES, Retention
 from .schedule import Schedule, parse_schedule
-from .targets import TargetConfig
+from .targets import TargetConfig, default_instance_name
 
 
 class ConfigError(Exception):
@@ -200,27 +201,48 @@ class SchedulerConfig:
         return Path(self.data_dir or default_scheduler_dir())
 
 
+@dataclass
+class InstanceConfig:
+    """This Antigrafa machine: the name of its folder in each target (its own chunks and
+    backups). Default: the machine's short host name; set it to keep the folder when the
+    machine is renamed. Two machines never share a name."""
+
+    name: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str):
+            raise ValueError("name must be a string")
+        if self.name:
+            check_name(self.name, "instance name")
+
+    @property
+    def folder(self) -> str:
+        return self.name or default_instance_name()
+
+
 def _ids(value, name: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(v, (str, int)) and not isinstance(v, bool) for v in value):
         raise ValueError(f"{name} must be a list of guest ids")
     return [str(v).strip() for v in value]
 
 
-JOB_TYPES = ("backup", "prune")
+JOB_TYPES = ("backup", "prune", "gc")
 KEEP_KEYS = tuple(f"keep_{rule}" for rule in RETENTION_RULES)
-# What only a backup job has: a prune job applies the retention of the backup jobs
+# What only a backup job has: a prune job applies the retention of the backup jobs, a gc
+# job collects the chunks no backup uses
 _BACKUP_ONLY = ("source", "guests", "all", "exclude", "prune_after", *KEEP_KEYS)
 
 
 @dataclass
 class JobConfig:
     """A recurring job: a backup (which guests, from which source to which target, what
-    to keep) or a prune (the retention of the backup jobs applied), and when."""
+    to keep), a prune (the retention of the backup jobs applied) or a gc (the chunks no
+    backup uses removed), and when."""
 
     name: str
-    type: str = "backup"  # or "prune"
+    type: str = "backup"  # or "prune", "gc"
     source: str = ""  # "": the only source
-    target: str = ""  # "": the only target; a prune job: every target of a job with a retention
+    target: str = ""  # "": the only target; a prune job: those of the jobs with a retention; gc: all
     guests: list[str] = field(default_factory=list)  # these ids...
     all: bool = False  # ...or every guest of the source (new ones included)...
     exclude: list[str] = field(default_factory=list)  # ...but these
@@ -242,7 +264,7 @@ class JobConfig:
 
     def __post_init__(self) -> None:
         if self.type not in JOB_TYPES:
-            raise ValueError(f"type must be {' or '.join(map(repr, JOB_TYPES))}, not {self.type!r}")
+            raise ValueError(f"type must be {', '.join(map(repr, JOB_TYPES))}, not {self.type!r}")
         for name in ("source", "target", "schedule", "every"):
             if not isinstance(getattr(self, name), str):
                 raise ValueError(f"{name} must be a string")
@@ -255,11 +277,12 @@ class JobConfig:
                 raise ValueError(f"{name} must be a whole number, 0 or more, not {value!r}")
         self.guests = _ids(self.guests, "guests")
         self.exclude = _ids(self.exclude, "exclude")
-        if self.type == "prune":
+        if self.type != "backup":
             used = [name for name in _BACKUP_ONLY if getattr(self, name) != _DEFAULTS[name]]
             if used:
-                raise ValueError(f"{', '.join(used)}: only for a backup job; a prune job applies the "
-                                 "retention (keep_...) of the backup jobs")
+                what = ("applies the retention (keep_...) of the backup jobs" if self.type == "prune"
+                        else "removes the chunks no backup uses")
+                raise ValueError(f"{', '.join(used)}: only for a backup job; a {self.type} job {what}")
         else:
             if self.all == bool(self.guests):
                 raise ValueError("set all = true, or the guests to back up (guests = [...])")
@@ -285,6 +308,7 @@ class Config:
     log: LogConfig = field(default_factory=LogConfig)
     jobs: dict[str, JobConfig] = field(default_factory=dict)
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
+    instance: InstanceConfig = field(default_factory=InstanceConfig)
 
     def source(self, name: str | None) -> SourceConfig:
         return _pick(self.sources, name, "source")
@@ -365,7 +389,7 @@ def load_config(path: str | Path) -> Config:
             f"[{'], ['.join(sorted(old))}]: these sections moved into [source.<name>] "
             'with type = "proxmox" (see antigrafa.example.toml)'
         )
-    unknown = set(raw) - {"source", "target", "tuning", "web", "log", "job", "scheduler"}
+    unknown = set(raw) - {"source", "target", "tuning", "web", "log", "job", "scheduler", "instance"}
     if unknown:
         raise ConfigError(f"unknown sections: {', '.join(sorted(unknown))}")
 
@@ -385,6 +409,7 @@ def load_config(path: str | Path) -> Config:
         log=build_section(LogConfig, raw.get("log", {}), "log"),
         jobs={name: _job(name, data, sources, targets) for name, data in _tables(raw, "job").items()},
         scheduler=build_section(SchedulerConfig, raw.get("scheduler", {}), "scheduler"),
+        instance=build_section(InstanceConfig, raw.get("instance", {}), "instance"),
     )
 
 
@@ -400,7 +425,7 @@ def _job(name: str, data: dict, sources: dict, targets: dict) -> JobConfig:
         chosen = getattr(job, what)
         if chosen and chosen not in items:
             raise ConfigError(f"[{section}]: unknown {what} {chosen!r} ({', '.join(sorted(items)) or 'none configured'})")
-        if job.type == "prune":  # no source; no target: every target
+        if job.type != "backup":  # no source; no target: every target
             continue
         if not chosen and len(items) != 1:
             raise ConfigError(f"[{section}]: several {what}s configured, set {what} ({', '.join(sorted(items))})"
