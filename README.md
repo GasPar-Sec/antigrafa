@@ -61,7 +61,8 @@ Each Antigrafa machine has its own folder in a target, so two machines never sha
 - `-v`: more details, `-q`: errors only, `--help`: all the options of a command.
 - Web page: create a user with `antigrafa web adduser admin`, then open `https://<machine>:8443/`.
   Backup: start backups, run the jobs now (prune and gc too). Restore: restore a guest.
-  Backups: protect, unprotect and delete backups, free the space (garbage collection, or its count).
+  Backups: protect, unprotect and delete backups, apply the retention after a preview,
+  free the space (garbage collection, or its count).
 
 ## Development
 

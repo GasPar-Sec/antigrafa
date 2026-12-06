@@ -1,7 +1,8 @@
 {% extends "antigrafa/base.html" %}
 {% comment %}
-The backups of a destination: protect them, or delete them; and its garbage collection, which frees the space
-of the backups deleted. A deletion or a garbage collection takes the run lock: it is refused while a backup, a
+The backups of a destination: protect them, or delete them; its retention, applied after a preview; and its
+garbage collection, which frees the space of the backups deleted. A deletion, a retention or a garbage collection
+takes the run lock: it is refused while a backup, a
 restore or a job runs (here or in the scheduler), and the page says what runs.
 {% endcomment %}
 {% block title %}Backups · Antigrafa{% endblock %}
@@ -45,6 +46,28 @@ restore or a job runs (here or in the scheduler), and the page says what runs.
       (below, a gc job, or <code>antigrafa gc</code>).</p>
   </section>
 
+  <section id="retention-box">
+    <h2>Apply the retention</h2>
+    <p class="muted">What the retention of the backup jobs (<code>keep_last</code>, <code>keep_daily</code>...) keeps
+      of each guest on <strong id="retention-target"></strong>, and what it deletes, now. A protected backup and the
+      latest of each guest are always kept. Only the backups of the preview are deleted: one due since then waits
+      until the next time.</p>
+    <div class="row">
+      <div style="flex: 0 0 auto;"><button id="preview-button" type="button">Preview the retention</button></div>
+      <div style="flex: 0 0 auto;">
+        <button id="prune-button" class="danger" type="button">Apply the retention</button>
+      </div>
+      <div><p class="error" id="retention-error" style="margin: 0;"></p></div>
+    </div>
+    <p class="muted" id="retention-message"></p>
+    <div class="table-box">
+      <table id="retention-table" class="hidden">
+        <thead><tr><th>Guest</th><th>Backed up</th><th>Size</th><th>Retention</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
   <section id="gc-box">
     <h2>Free the space</h2>
     <p class="muted">The garbage collection of <strong id="gc-target"></strong> reads every backup left on it, then
@@ -68,11 +91,13 @@ let catalog = [];
 let ticked = new Set();  // paths
 let busy = false;        // something runs: no deletion
 let statusTimer = null;
+let preview = null;      // the retention's last preview, for the destination shown
 
 function guestName(b) { return `${b.kind.toUpperCase()} ${b.id}${b.name ? " (" + b.name + ")" : ""}`; }
 
 async function loadCatalog() {
   ticked = new Set();
+  clearPreview();
   $("catalog-table").classList.add("hidden");
   $("catalog-message").textContent = "Loading backups…";
   $("catalog-message").className = "muted";
@@ -146,6 +171,9 @@ function updateButtons() {
   const target = $("catalog-target").value;
   $("gc-target").textContent = target;
   $("gc-count-button").disabled = $("gc-button").disabled = busy || !target;
+  $("retention-target").textContent = target;
+  $("preview-button").disabled = !target;
+  $("prune-button").disabled = busy || !preview || !preview.delete;
   let text = chosen.length ? `${chosen.length} ticked (${bytes(chosen.reduce((n, b) => n + b.size, 0))})` : "";
   if (protectedCount) text += ` · ${protectedCount} protected: unprotect them to delete them`;
   else if (busy && chosen.length) text += " · deletion waits until the run in progress ends";
@@ -205,6 +233,78 @@ async function deleteTicked() {
   }
 }
 
+// The retention of the destination chosen: a preview, then only what it showed is deleted
+function clearPreview() {
+  preview = null;
+  $("retention-table").classList.add("hidden");
+  $("retention-message").textContent = "";
+  $("retention-error").textContent = "";
+}
+
+async function previewRetention() {
+  clearPreview();
+  $("retention-message").textContent = "Reading the backups…";
+  try {
+    preview = await call(`{% url 'retention' %}?target=${encodeURIComponent($("catalog-target").value)}`);
+    showPreview();
+  } catch (e) {
+    $("retention-message").textContent = "";
+    $("retention-error").textContent = e.message;
+  }
+  updateButtons();
+}
+
+function showPreview() {
+  const tbody = $("retention-table").querySelector("tbody");
+  tbody.replaceChildren();
+  for (const g of preview.guests) {
+    const head = el("tr");
+    const cell = el("td", `${g.label} · ${g.remove.length} to delete, ${g.keep.length} kept`
+      + ` · jobs ${g.jobs.join(", ")}`);
+    cell.colSpan = 4;
+    cell.style.fontWeight = "bold";
+    head.append(cell);
+    tbody.append(head);
+    const rows = [...g.keep.map((b) => ({...b, keep: true})), ...g.remove.map((b) => ({...b, keep: false}))];
+    rows.sort((a, b) => b.time.localeCompare(a.time));
+    for (const b of rows) {
+      const tr = el("tr");
+      tr.append(el("td", b.path, "muted"), el("td", time(b.time)), el("td", b.keep ? "" : bytes(b.size)),
+        b.keep ? el("td", `kept: ${b.why}`, "state-ok") : el("td", "deleted", "state-failed"));
+      tbody.append(tr);
+    }
+  }
+  let text;
+  if (!preview.jobs.length) {
+    text = `No enabled backup job with a retention backs up to ${preview.target}: every backup is kept.`;
+  } else if (!preview.delete) {
+    text = `Nothing to delete: the retention of ${preview.jobs.join(", ")} keeps all ${preview.kept} backup(s).`;
+  } else {
+    text = `${preview.delete} backup(s) to delete (${bytes(preview.size)}), ${preview.kept} kept: retention of `
+      + `${preview.jobs.join(", ")}.`;
+  }
+  $("retention-message").textContent = text;
+  $("retention-error").textContent = preview.error;
+  $("retention-table").classList.toggle("hidden", !preview.guests.length);
+}
+
+async function applyRetention() {
+  if (!preview || !preview.delete) return;
+  const paths = preview.guests.flatMap((g) => g.remove.map((b) => b.path));
+  if (!confirm(`Delete these ${paths.length} backup(s) (${bytes(preview.size)}) from ${preview.target}, as the `
+    + "preview shows? This cannot be undone.")) return;
+  $("retention-error").textContent = "";
+  $("prune-button").disabled = true;
+  try {
+    const data = await call("{% url 'prune' %}", {method: "POST",
+      body: JSON.stringify({target: preview.target, backups: paths})});
+    window.location.href = `${RUN_PAGES.prune}?run=${encodeURIComponent(data.run)}`;
+  } catch (e) {
+    $("retention-error").textContent = e.message;
+    updateButtons();
+  }
+}
+
 // The garbage collection of the destination chosen, followed in the run panel of the Backup page
 async function startGc(dryRun) {
   const target = $("catalog-target").value;
@@ -231,11 +331,11 @@ async function watchStatus() {
     let text = "";
     if (active) {
       text = `${KIND_NAMES[active.kind] || active.kind} #${active.id} is running`
-        + `${active.job ? " (job " + active.job + ")" : ""}: backups can be deleted, and the space freed, once it `
-        + "has ended.";
+        + `${active.job ? " (job " + active.job + ")" : ""}: backups can be deleted, the retention applied and `
+        + "the space freed once it has ended.";
     } else if (data.external) {
       text = `${data.external.label[0].toUpperCase()}${data.external.label.slice(1)} is running: backups can be `
-        + "deleted, and the space freed, once it has ended.";
+        + "deleted, the retention applied and the space freed once it has ended.";
     }
     $("other-run-text").replaceChildren(el("span", text));
     if (active) {
@@ -260,6 +360,8 @@ $("protect-button").addEventListener("click", () => setProtected(true));
 $("unprotect-button").addEventListener("click", () => setProtected(false));
 $("delete-button").addEventListener("click", deleteTicked);
 $("gc-count-button").addEventListener("click", () => startGc(true));
+$("preview-button").addEventListener("click", previewRetention);
+$("prune-button").addEventListener("click", applyRetention);
 $("gc-button").addEventListener("click", () => startGc(false));
 if ($("catalog-target").options.length) loadCatalog();
 else $("catalog-message").textContent = "No destination configured.";

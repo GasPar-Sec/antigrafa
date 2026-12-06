@@ -250,6 +250,23 @@ def gc(request: HttpRequest):
     return JsonResponse({"run": run.id}, status=202)
 
 
+@require_GET
+@api
+def retention(request: HttpRequest):
+    """What the retention of the backup jobs would delete and keep now on ``?target=``."""
+    return JsonResponse(get_manager().retention_preview(request.GET.get("target") or None))
+
+
+@require_POST
+@api
+def prune(request: HttpRequest):
+    """Apply the retention on a target now: only ``backups``, those of the preview."""
+    body = _json(request)
+    run = get_manager().start_prune(_text(body.get("target")), _names(body.get("backups")),
+                                    user=request.user.get_username())
+    return JsonResponse({"run": run.id}, status=202)
+
+
 @require_POST
 @api
 def cancel(request: HttpRequest, run_id: int):

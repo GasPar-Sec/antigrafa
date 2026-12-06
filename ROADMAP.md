@@ -170,7 +170,12 @@ collection, which reads every backup left, may tell that one is no longer used.
       shown, "Count what it would free" (a dry run) and "Run the garbage collection",
       without a gc job, under the run lock, followed and cancellable in the run panel of
       the Backup page
-- [ ] Step 6: apply the retention now, after a preview (command line and web)
+- [x] Step 6: apply the retention now, after a preview (command line and web):
+      `antigrafa prune [--job] [--target] [--dry-run]` (since step 2: the plan, then a
+      confirmation); on the Backups page, for the destination shown, a preview per guest
+      (each backup kept with why, each deleted), then "Apply the retention": under the
+      run lock, planned again, it deletes only the backups of the preview (one due since
+      then waits until the next time), followed in the run panel of the Backup page
 - [ ] Step 7: free the space when deleting (`delete --gc`, a box on the web page, off by
       default): only the chunks of the deleted backups are candidates, kept when any
       other backup still uses them
