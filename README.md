@@ -36,7 +36,7 @@ Edit `/etc/antigrafa/antigrafa.toml`. Every option is explained in the file itse
 |---|---|
 | `[source.<name>]` | what to back up (a cluster) |
 | `[target.<name>]` | where backups go (a folder, an NFS share) |
-| `[job.<name>]` | backups that run on a schedule |
+| `[job.<name>]` | backups that run on a schedule, what each keeps (`keep_daily`...), prunes, garbage collections |
 
 ## Usage
 
@@ -45,12 +45,23 @@ antigrafa guests                        # list the VMs and containers
 antigrafa backup --all --target nas     # back up everything now
 antigrafa list --target nas             # list the backups
 antigrafa verify --target nas           # check the backups can be read
-antigrafa restore-guest --target nas <backup>   # <backup>: a name shown by 'list'
-antigrafa job list                      # scheduled backups
+antigrafa restore-guest --target nas <backup>   # <backup>: its name or its UUID, shown by 'list'
+antigrafa delete --target nas <backup>  # delete a backup (asks first; --dry-run to see)
+antigrafa delete --guest 101 --before 2026-11-01   # older backups of a guest
+antigrafa protect <backup>              # never delete it (unprotect: allow it again)
+antigrafa prune --dry-run               # what the retention of the jobs would delete, and why
+antigrafa gc --dry-run                  # the space the garbage collection would free
+antigrafa job list                      # scheduled backups, prunes and garbage collections
 ```
+
+A deleted backup frees no space by itself: its chunks may be shared with other backups.
+`antigrafa gc` (or a job with `type = "gc"`) removes those no backup uses any more.
+Each Antigrafa machine has its own folder in a target, so two machines never share chunks.
 
 - `-v`: more details, `-q`: errors only, `--help`: all the options of a command.
 - Web page: create a user with `antigrafa web adduser admin`, then open `https://<machine>:8443/`.
+  Backup: start backups, run the jobs now (prune and gc too). Restore: restore a guest.
+  Backups: protect, unprotect and delete backups.
 
 ## Development
 

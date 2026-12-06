@@ -118,6 +118,7 @@ class LiveRun:
         self.progress = progress or Progress(label=f"job {job}", enabled=False)
         self.cancel = threading.Event()
         self.state = "running"
+        self.kind = "backup"  # or "prune": a prune job
         self.cancelled_by = ""
         self.error = ""
         self.source = ""
@@ -171,7 +172,7 @@ class LiveRun:
         ok = sum(1 for r in results if r.ok)
         active = self.state in ACTIVE
         return {
-            "kind": "backup",
+            "kind": self.kind,
             "user": self.user,
             "source": self.source,
             "target": self.target,

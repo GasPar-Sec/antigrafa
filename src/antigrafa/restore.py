@@ -16,12 +16,12 @@ from pathlib import Path
 
 from .catalog import HARDLINK, Entry
 from .chunkstore import ChunkStore, digest_of
-from .index import read_dynamic_index, read_index, read_manifest
+from .index import read_dynamic_index, read_index
 from .pipeline import READ_AHEAD, in_order
 from .platforms.base import Platform, PlatformError, RestoreDisk, RestoreRequest
 from .progress import Progress
 from .tarstream import tar_stream
-from .targets import Repository
+from .targets import Repository, backup_manifest
 from .treestore import load_catalog
 
 log = logging.getLogger(__name__)
@@ -135,9 +135,10 @@ def restore_guest(
     cancel: threading.Event | None = None,
     jobs: int = 4,
 ) -> str:
-    """Restore the backup ``backup`` (path in the repository) as ``request`` says."""
-    backup_dir = repo.resolve(backup)
-    manifest = read_manifest(backup_dir)
+    """Restore the backup ``backup`` (its name in the repository, or its UUID) as ``request`` says."""
+    backup = repo.find_backup(backup)
+    backup_dir = repo.backup_dir(backup)
+    manifest = backup_manifest(backup_dir)
     if manifest.get("source") not in (None, platform.name):
         raise PlatformError(f"{backup} comes from source {manifest.get('source')}, not {platform.name}")
     disks = backup_disks(repo, backup_dir, manifest, jobs)

@@ -43,8 +43,6 @@ the recent results, the hosts of each source, and the disks with the space Antig
 let runningTimer = null;
 let runningCount = null;  // runs going on at the last look: the overview is reloaded when it changes
 
-const KIND_NAMES = {backup: "Backup", restore: "Restore"};
-
 function runningLine(r) {
   // The whole run, not each guest: x/y guests, %, done / total, rate, ETA. Any kind, several
   // at once: each line leads to the page of its kind, scrolled to that run.
@@ -52,11 +50,12 @@ function runningLine(r) {
   const link = el("a", null, "running-run");
   link.href = `${RUN_PAGES[r.kind] || RUN_PAGES.backup}?run=${encodeURIComponent(r.id)}`;
   link.title = `Follow this ${kind.toLowerCase()} on its page`;
-  const where = r.kind === "restore" ? `${r.guest} from ${r.target}` : `${r.source} → ${r.target}`;
+  const where = r.kind === "restore" ? `${r.guest} from ${r.target}`
+    : MAINTENANCE.includes(r.kind) ? `on ${r.target}` : `${r.source} → ${r.target}`;
   const what = `${kind} #${r.id} · ${r.job ? "job " + r.job + " · " : ""}${where}`
     + `${r.state === "cancelling" ? " · cancelling" : ""}`;
   link.append(el("div", what, "running-what"));
-  const guests = r.kind === "restore" ? kind : `${r.guests_done}/${r.guests_total} guests`;
+  const guests = r.kind === "restore" || MAINTENANCE.includes(r.kind) ? kind : `${r.guests_done}/${r.guests_total} guests`;
   if (r.progress) {
     const line = progressLine(guests, r.progress, "overall");
     line.querySelector(".numbers").textContent += `  ·  ${duration(r.progress.elapsed)}`;

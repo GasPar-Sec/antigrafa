@@ -918,7 +918,7 @@ def test_storage_mode_keeps_zvol_snapshots_as_bases_and_drops_the_previous_one()
     assert not any(f"zfs destroy rpool/data/vm-650-disk-0@{SNAP}" in c for c in ssh.commands)  # kept
     assert any(f"lvremove -f pve/snap_vm-650-disk-1_{SNAP}" in c for c in ssh.commands)  # deleted
 
-    platform.drop_previous_bases(RUNNING_VM, SNAP)
+    platform.drop_previous_bases(RUNNING_VM, SNAP, "antigrafa_")
     assert "zfs destroy rpool/data/vm-650-disk-0@antigrafa_A" in ssh.commands
     platform.delete_snapshot(RUNNING_VM, SNAP)  # the backup failed after all: the new base goes too
     assert any(f"zfs destroy rpool/data/vm-650-disk-0@{SNAP}" in c for c in ssh.commands)
@@ -961,7 +961,87 @@ def test_previous_base_deletion_reports_failures():
     platform = _platform(ModeAPI(), ssh)
     platform.plan_backup(RUNNING_VM, SNAP, previous=PREVIOUS)
     with pytest.raises(PlatformError, match="vm-650-disk-0@antigrafa_A: .*refused"):
-        platform.drop_previous_bases(RUNNING_VM, SNAP)
+        platform.drop_previous_bases(RUNNING_VM, SNAP, "antigrafa_")
+
+
+ZVOL_SNAPSHOTS = {
+    "zfs list -H -o name -t snapshot -d 1 rpool/data/vm-650-disk-0": "\n".join(
+        f"rpool/data/vm-650-disk-0@{n}" for n in ("before-upgrade", "antigrafa_B", "antigrafa_P", SNAP, "antigrafa_K")
+    ),
+}
+
+
+def _destroyed(ssh):
+    import re
+
+    return [m.group(1) for c in ssh.commands if c.startswith("if zfs list")
+            for m in [re.search(r"; then zfs destroy \S+@(\S+); fi$", c)] if m]
+
+
+def test_a_base_left_by_a_deleted_backup_goes_after_the_next_backup(caplog):
+    import logging
+
+    # The latest backup (base antigrafa_B) was deleted: this one starts from the backup
+    # before it, whose base is gone. antigrafa_K: the snapshot of a run that was killed.
+    api = ModeAPI()
+    api.snapshots = ["antigrafa_P"]  # a Proxmox snapshot: only Proxmox deletes it
+    ssh = NodeSSH(replies=ZVOL_SNAPSHOTS)
+    platform = _platform(api, ssh)
+    platform.plan_backup(RUNNING_VM, SNAP, previous=PREVIOUS)
+    with caplog.at_level(logging.INFO):
+        platform.drop_previous_bases(RUNNING_VM, SNAP, "antigrafa_")
+    assert _destroyed(ssh) == ["antigrafa_B", "antigrafa_K"]  # never the new base, the user's or Proxmox's
+    assert not any("zfs destroy rpool/data/vm-650-disk-0@antigrafa_A" in c for c in ssh.commands)  # its GUID: gone
+    assert "local-zfs:vm-650-disk-0@antigrafa_B deleted: an old base no backup uses" in caplog.text
+    assert not any("snap_vm-650-disk-1" in c and "lvremove" in c for c in ssh.commands)  # zvols only
+
+
+def test_old_bases_go_whatever_the_mode_of_this_backup():
+    ssh = NodeSSH(replies=ZVOL_SNAPSHOTS)
+    platform = _platform(ModeAPI({"scsi0": "local-zfs:vm-650-disk-0,size=32G"}), ssh, mode="proxmox")
+    platform.plan_backup(Guest("650", "vm", "nextcloud", "pve1", "stopped"), SNAP)
+    platform.drop_previous_bases(RUNNING_VM, SNAP, "antigrafa_")
+    assert _destroyed(ssh) == ["antigrafa_B", "antigrafa_P", "antigrafa_K"]
+
+
+def test_no_zvol_means_nothing_to_look_for():
+    api = ModeAPI({"scsi0": "local-lvm:vm-650-disk-1,size=8G"})
+    ssh = NodeSSH()
+    platform = _platform(api, ssh)
+    platform.plan_backup(RUNNING_VM, SNAP)
+    ssh.commands.clear()
+    platform.drop_previous_bases(RUNNING_VM, SNAP, "antigrafa_")
+    assert ssh.commands == []
+
+
+def test_old_bases_that_cannot_be_deleted_are_reported_the_others_still_go():
+    ssh = NodeSSH(replies=ZVOL_SNAPSHOTS, fail={"if zfs list -H -o name -t snapshot rpool/data/vm-650-disk-0@antigrafa_B": 1})
+    platform = _platform(ModeAPI(), ssh)
+    platform.plan_backup(RUNNING_VM, SNAP)
+    with pytest.raises(PlatformError, match="vm-650-disk-0@antigrafa_B: .*refused"):
+        platform.drop_previous_bases(RUNNING_VM, SNAP, "antigrafa_")
+    assert _destroyed(ssh)[-1] == "antigrafa_K"
+
+
+def test_without_the_proxmox_list_no_old_base_is_deleted():
+    class Down(ModeAPI):
+        def list_snapshots(self, g):
+            raise OSError("connection refused")
+
+    ssh = NodeSSH(replies=ZVOL_SNAPSHOTS)
+    platform = _platform(Down(), ssh)
+    platform.plan_backup(RUNNING_VM, SNAP)
+    with pytest.raises(PlatformError, match="snapshots of .*connection refused"):
+        platform.drop_previous_bases(RUNNING_VM, SNAP, "antigrafa_")
+    assert _destroyed(ssh) == []
+
+
+def test_old_bases_cannot_be_listed():
+    ssh = NodeSSH(fail={"zfs list -H -o name -t snapshot -d 1": 1})
+    platform = _platform(ModeAPI(), ssh)
+    platform.plan_backup(RUNNING_VM, SNAP)
+    with pytest.raises(PlatformError, match="local-zfs:vm-650-disk-0: .*refused"):
+        platform.drop_previous_bases(RUNNING_VM, SNAP, "antigrafa_")
 
 
 def test_incremental_must_be_true_or_false():

@@ -308,7 +308,7 @@ class BackupRunner:
             slot.release()
 
         try:  # the new backup is complete: the base the previous one kept is useless
-            self.platform.drop_previous_bases(g, snapname)
+            self.platform.drop_previous_bases(g, snapname, SNAP_PREFIX)
         except Exception as exc:
             log.warning("%s: previous base snapshot not deleted (remove it by hand): %s", g.label, exc)
         rel = str(dest.relative_to(self.repo.root))
@@ -582,6 +582,7 @@ class BackupRunner:
     def _manifest(self, g: Guest, when: datetime, snapname: str, config: dict, results: list[DiskResult]) -> dict:
         return {
             "format_version": 2,
+            "uuid": self.repo.new_uuid(),  # names the backup, as its path does; no other backup has it
             "antigrafa_version": __version__,
             "source": self.platform.name,
             "platform": self.platform.type,

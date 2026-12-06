@@ -1,6 +1,7 @@
 import io
 import logging
 import os
+import uuid
 
 import pytest
 
@@ -248,6 +249,7 @@ def test_any_platform_end_to_end(repo, tmp_path, caplog):
     assert vm_path.split(os.sep)[:3] == ["lab", "vm", "vm-42"]
     m = snaps[vm_path]
     assert m["format_version"] == 2
+    assert uuid.UUID(m["uuid"]).version == 4  # a new, random UUID per backup
     assert m["platform"] == "memory" and m["source"] == "lab"
     assert m["guest"] == {"id": "vm-42", "kind": "vm", "name": "web", "host": "esx1"}
     assert m["config"] == {"cpus": 2}
@@ -739,7 +741,7 @@ class BasePlatform(MemoryPlatform):
         self.released.append(snapshot)
         return True  # stays in self.snapshots
 
-    def drop_previous_bases(self, guest, snapshot):
+    def drop_previous_bases(self, guest, snapshot, prefix):
         self.dropped.append(snapshot)
 
 
@@ -777,7 +779,7 @@ def test_kept_base_removed_when_the_backup_fails_after_all(repo, monkeypatch):
 
 def test_previous_base_not_deleted_is_only_a_warning(repo, caplog):
     class Stubborn(BasePlatform):
-        def drop_previous_bases(self, guest, snapshot):
+        def drop_previous_bases(self, guest, snapshot, prefix):
             raise RuntimeError("dataset is busy")
 
     guest = Guest("1", "vm", "web", "h1")

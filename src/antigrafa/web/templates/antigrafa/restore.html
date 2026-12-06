@@ -181,7 +181,7 @@ async function loadBackups() {
 function showBackups() {
   const words = $("restore-filter").value.toLowerCase().split(/\s+/).filter(Boolean);
   const shown = backupList.filter((b) => {
-    const text = `${b.kind} ${b.id} ${b.name} ${b.source} ${b.host} ${b.path}`.toLowerCase();
+    const text = `${b.kind} ${b.id} ${b.name} ${b.source} ${b.host} ${b.path} ${b.uuid}`.toLowerCase();
     return words.every((w) => text.includes(w));
   });
   const tbody = $("backups").querySelector("tbody");

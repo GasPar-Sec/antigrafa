@@ -36,6 +36,9 @@ snapshot_mode = "auto"           # default: "proxmox"
 # ZFS disks of VMs: keep the last snapshot on the node, so the next backup reads only
 # the changed parts. While it exists, Proxmox refuses to roll back to an older snapshot:
 # delete the @antigrafa_... snapshot first (the next backup then reads the whole disk).
+# After each backup, the other @antigrafa_... snapshots of the guest's ZFS disks are
+# deleted (an old base, one left by a deleted backup or a killed run), except those
+# Proxmox lists.
 # incremental = true
 
 # "qemu" mode: folder on each node for temporary copies of what a VM writes during its
@@ -64,6 +67,10 @@ host = "10.0.0.12"
 
 # =========================================================================== targets
 # Where backups go: one [target.<name>] per destination (--target local).
+# In each target, every Antigrafa machine has its own folder (its chunks and backups):
+# several machines can use the same share, never the same chunks. A target made by an
+# older version (.chunks right in the path) is moved into this machine's folder by the
+# first backup, deletion or garbage collection.
 
 [target.local]
 kind = "local"            # a folder on this machine
@@ -94,9 +101,9 @@ port = 8443
 # allowed_hosts = ["backup.example.lan"]
 
 # =========================================================================== scheduled backups
-# Backups that run by themselves, started by: antigrafa scheduler.
+# Backups and prunes that run by themselves, started by: antigrafa scheduler.
 # antigrafa job list: the jobs and their last result. antigrafa job run <name>: run one now.
-# Only one backup or restore runs at a time: the others wait their turn.
+# Only one backup, restore or prune runs at a time: the others wait their turn.
 #
 # Which guests:
 #   all = true        every guest, new ones included (exclude = [...] to skip some)
@@ -115,6 +122,26 @@ target = "nas"
 all = true
 exclude = [9000]
 schedule = "0 2 * * *"
+# What to keep of these guests' backups in the target (none set: every backup is kept).
+# As in Proxmox Backup Server, newest first:
+#   keep_last    the N newest backups
+#   keep_daily   the newest of each day, for N days that have a backup; a day already
+#                kept by keep_last does not count. keep_weekly (ISO weeks), keep_monthly
+#                and keep_yearly the same. Days, weeks... in this machine's local time.
+#   keep_days    besides, every backup of the last N days
+# Always kept: the newest backup of each guest (the next one starts from it), protected
+# backups (antigrafa protect; not counted), backups whose manifest cannot be read.
+# all = true: every guest of the source in the target, those no longer on it too.
+# Two jobs backing up the same guest to the same target: kept if either keeps it; one of
+# them without any keep_...: nothing of that guest is deleted.
+# Backups made by 'antigrafa backup' count with the job's. See: antigrafa prune --dry-run
+keep_last = 3
+keep_daily = 7
+keep_weekly = 4
+keep_monthly = 6
+# keep_yearly = 2
+# keep_days = 2
+prune_after = true            # apply it after each run (else: a prune job, or antigrafa prune)
 
 [job.databases]
 source = "cluster1"
@@ -123,11 +150,34 @@ guests = [101, 102]
 every = "6h"
 # enabled = false             # keep the job but do not run it
 
-# Folder shared by the scheduler and the web page (lock, job results). Both services
-# must be able to write in it.
+# A prune job: applies the retention (keep_...) of every enabled backup job, here once a
+# day. Deleting frees no space by itself: the chunks stay until a garbage collection.
+[job.prune]
+type = "prune"
+at = "12:00"
+# target = "nas"              # only this target (default: every target of those jobs)
+
+# A gc job: removes the chunks no backup uses any more (deleted backups), and the
+# backups a stopped run left unfinished. It reads every backup of the target; one it
+# cannot read stops it before anything is removed (antigrafa gc --dry-run says why).
+[job.gc]
+type = "gc"
+schedule = "0 3 * * 0"        # Sundays at 3:00
+# target = "nas"              # only this target (default: every target)
+
+# Folder shared by the scheduler, the web page and the command line: the lock that keeps
+# one backup, restore, deletion or garbage collection at a time, job results, and this
+# machine's id (machine-id: it marks this machine's folder in each target). Every user
+# running Antigrafa must be able to write in it.
 # Default: /var/lib/antigrafa/scheduler (Linux), %PROGRAMDATA%\antigrafa\scheduler (Windows).
 # [scheduler]
 # data_dir = "/var/lib/antigrafa/scheduler"
+
+# This machine's folder in each target. Default: its short host name; set a name to keep
+# the folder when the machine is renamed. Two machines never share one: a folder marked
+# by another machine is refused (nothing is written).
+# [instance]
+# name = "backup01"
 
 # =========================================================================== log file
 # Every command writes its log to a file (more details with -v; -q only quiets the screen).

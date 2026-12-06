@@ -1,5 +1,30 @@
 # Roadmap
 
+## Bugs
+
+- [x] A base snapshot left on the node forever: with `incremental` (ZFS storage
+      snapshots), deleting the latest backup of a guest left the snapshot it kept as the
+      next base, and nothing removed it. Fixed: once a backup is complete, the other
+      `antigrafa_` snapshots of the guest's zvols go (an old base, one left by a deleted
+      backup or a killed run), never one Proxmox lists
+- [x] Manifests read in the system encoding: on Windows (cp1252), a guest named `café`
+      was read `cafÃ©`, and written back that way with its UUID. Fixed: manifests and the
+      configuration are read as UTF-8
+- [x] One unreadable manifest stopped `list`, `delete` and the UUID lookup for the whole
+      target. Fixed: `list` shows it as unreadable, `verify` reports it as an error, the
+      web page and the UUID check skip it, and `delete` removes it by its name or UUID
+- [ ] `delete` warns that after deleting the latest backup of a guest "a container is read
+      whole once": true for a ZFS `incremental` disk, not for a container in the "files"
+      format (only the files changed since the older backup are read)
+- [x] The directory of a guest (`<source>/<vm|ct>/<id>/`) stays, empty, once all its
+      backups are deleted (the garbage collection removes it)
+- [x] The directory of a backup killed during its run (no manifest) is neither listed nor
+      deleted, and keeps its partial indexes (the garbage collection removes it)
+- [ ] Keep the original error when snapshot deletion also fails (the deletion error
+      replaces it today)
+- [ ] Clean error messages in `restore`/`verify`; remove the partial output file of a
+      failed `restore`
+
 ## Reliability (I/O errors)
 
 - [ ] Quarantine corrupted chunks: `verify` renames them to `.bad`, and a backup rewrites
@@ -9,9 +34,6 @@
 - [ ] Stop the whole batch on the first destination error (`ENOSPC`, `EIO`, `ESTALE`)
       instead of snapshotting the remaining guests
 - [ ] Bounded retries for transient errors (SSH, Proxmox API)
-- [ ] Keep the original error when snapshot deletion also fails
-- [ ] Clean error messages in `restore`/`verify`; remove the partial output file of a
-      failed `restore`
 
 ## Configurable chunk size
 
@@ -35,8 +57,8 @@ of different sizes never deduplicate against each other.
 - [ ] Atomic swap: keep the old index until the new one is written and verified
 - [ ] Scope: one backup, one guest or a whole target; resumable after interruption
 - [ ] Throttled like a backup (uses the destination `WriteController`)
-- [ ] Let garbage collection remove the old chunks once no index references them
-      (depends on retention / GC)
+- [x] Let garbage collection remove the old chunks once no index references them
+      (`antigrafa gc` does it, see below)
 
 ## Backup speed
 
@@ -107,6 +129,58 @@ files that changed.
       first backup after "tar" ones reads every file once
 - [ ] Web interface: restore one file or directory of a container
 
+## Deleting backups, retention and garbage collection
+
+Nothing is ever deleted today: the target only grows. A backup deleted is its directory,
+never a chunk: chunks are shared by every backup of the target, and only a garbage
+collection, which reads every backup left, may tell that one is no longer used.
+
+- [x] Step 1: `antigrafa delete` (backups named, or `--guest` with `--source` and
+      `--before`; `--dry-run`, asks first unless `--yes`), under the run lock; the
+      directory moved into `.trash` at once, so an interrupted deletion never leaves half
+      a backup. `antigrafa protect` / `unprotect`: a protected backup is never deleted
+- [x] A UUID for each backup, in its manifest, never the same as another backup of the
+      target; an older backup without one gets it written when the web interface starts
+      (until then, one derived from its name). `delete`, `protect`, `verify`, `restore`,
+      `restore-guest` and the web restore take the name or the UUID
+- [x] Step 2: retention per backup job (`keep_last`, `keep_days`, `keep_daily`,
+      `keep_weekly`, `keep_monthly`, `keep_yearly`, the rules of Proxmox Backup Server),
+      never the last backup of a guest nor a protected one; a `prune` job type in the
+      scheduler, `prune_after` on a backup job, `antigrafa prune [--job] [--target]
+      [--dry-run]` (shows what each rule keeps, asks before deleting)
+- [x] One folder per Antigrafa machine in a target (its own chunks and backups), so that
+      two machines never share or collect each other's chunks: `[instance] name` (default:
+      the short host name), the folder marked with the machine's id (kept in the
+      scheduler's directory) and refused to another machine; a target of the older layout
+      moved into it by the first run that writes
+- [x] Step 3: garbage collection under the run lock: mark the chunks of every backup left
+      (the catalogs of the "files" format decoded), then remove the others; any index that
+      cannot be read stops it before the first removal. Also the trash, the backups a
+      stopped run left unfinished, the empty guest folders, the temporary files of
+      interrupted writes. A `gc` job type, `antigrafa gc [--target] [--dry-run]`. No grace
+      period: `antigrafa backup`, `restore` and `restore-guest` take the run lock (they
+      wait their turn); `verify` does not
+- [x] Step 4: web interface: a Backups page (every backup of a destination, protected or
+      not, readable or not; protect, unprotect, delete after a confirmation that says
+      what changes for the next backups; refused while anything runs); the retention of
+      each backup job in the jobs table; the `prune` and `gc` jobs run now from the page,
+      followed in the run panel of the Backup page with their report and last result
+- [ ] Step 5: run the garbage collection now (command line and web)
+- [ ] Step 6: apply the retention now, after a preview (command line and web)
+- [ ] Step 7: free the space when deleting (`delete --gc`, a box on the web page, off by
+      default): only the chunks of the deleted backups are candidates, kept when any
+      other backup still uses them
+- [ ] Retention lock (compliance), per target: `retention_lock_days` (e.g. 180 for a
+      rule "no backup deleted before 180 days"). A backup younger than that is never
+      deleted, whatever asks: `delete`, `prune`, the web page, `unprotect` changes
+      nothing. The lock is written in the target itself, not only in the configuration:
+      it can be raised, never lowered nor removed, so editing `antigrafa.toml` does not
+      lift it. The age comes from the backup time in its name, not from file dates.
+      Shown by `list` (locked until …) and the web page; `delete --dry-run` and the
+      retention preview say which backups the lock keeps. Limit to document: it binds
+      Antigrafa, not someone with root on the storage; true immutability needs the
+      storage (ZFS snapshot holds, an immutable NAS share, S3 Object Lock)
+
 ## Source load: measure what the guests feel
 
 Today the read throttle (`SourceThrottle`) follows one number: the node's iowait (`wait`
@@ -173,7 +247,8 @@ it took `ps`, `zpool iostat`, `iostat` and `ss` on three machines.
 - [ ] Repair: `verify` removes a damaged chunk and the next backup sends it again (with
       `remote_hash`, a chunk unchanged on the source is never sent again, so a chunk
       damaged at the destination stays damaged until then)
-- [ ] Retention (prune) and garbage collection of orphaned chunks
+- [x] Retention (prune) and garbage collection of orphaned chunks, see
+      [Deleting backups](#deleting-backups-retention-and-garbage-collection)
 - [ ] Content-defined chunking (CDC) for container tar archives (or the "files" format
       below: each file cut on its own, so a change shifts nothing outside it)
 - [x] Containers on ZFS backed up file by file (`container_format = "files"`), see

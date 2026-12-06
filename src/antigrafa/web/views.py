@@ -60,7 +60,7 @@ def api(view):
     return wrapper
 
 
-RUN_KINDS = ("backup", "restore")
+RUN_KINDS = ("backup", "restore", "prune", "gc")
 
 
 def _page(request: HttpRequest, page: str):
@@ -90,22 +90,31 @@ def restore_page(request: HttpRequest):
     return _page(request, "restore")
 
 
+@login_required
+@require_GET
+def backups_page(request: HttpRequest):
+    """The backups of a target: protect them, delete them."""
+    return _page(request, "backups")
+
+
 @require_GET
 @api
 def status(request: HttpRequest):
     """The list of runs, and the details of one: ``?run=<id>`` or the most recent one.
 
-    ``?kind=backup|restore`` keeps the runs of that kind only (each page shows its own); "active" is
-    the running run, whatever its kind: only one runs at a time.
+    ``?kind=`` keeps the runs of those kinds only, comma-separated (each page shows its own:
+    the Backup page its backups and the prune and gc jobs); "active" is the running run,
+    whatever its kind: only one runs at a time.
     """
     manager = get_manager()
     data = manager.status()
     data["active"] = next((r for r in data["runs"] if r["state"] in ("running", "cancelling")), None)
-    kind = request.GET.get("kind") or ""
-    if kind:
-        if kind not in RUN_KINDS:
-            raise ConfigError(f"unknown kind of run {kind!r}: {' or '.join(RUN_KINDS)}")
-        data["runs"] = [r for r in data["runs"] if r["kind"] == kind]
+    kinds = [k for k in (request.GET.get("kind") or "").split(",") if k]
+    if kinds:
+        unknown = [k for k in kinds if k not in RUN_KINDS]
+        if unknown:
+            raise ConfigError(f"unknown kind of run {unknown[0]!r}: {', '.join(RUN_KINDS)}")
+        data["runs"] = [r for r in data["runs"] if r["kind"] in kinds]
     run_id = _int(request.GET.get("run"))
     run = manager.run(run_id) if run_id else None
     if run is None and data["runs"]:
@@ -191,6 +200,42 @@ def _start_backup(request: HttpRequest):
         user=request.user.get_username(),
     )
     return JsonResponse({"run": run.id}, status=202)
+
+
+@require_GET
+@api
+def catalog(request: HttpRequest):
+    """Every backup of a target (``?target=``), protected or not, readable or not."""
+    return JsonResponse({"backups": get_manager().catalog(request.GET.get("target") or None)})
+
+
+def _names(value) -> list[str]:
+    if not isinstance(value, list) or not value or not all(isinstance(v, str) and v for v in value):
+        raise ConfigError("backups must be a list of backup names")
+    return value
+
+
+@require_POST
+@api
+def protect(request: HttpRequest):
+    """Protect backups from deletion (``protected``: true), or allow it again (false)."""
+    body = _json(request)
+    if not isinstance(body.get("protected"), bool):
+        raise ConfigError("protected must be true or false")
+    changed = get_manager().protect(_text(body.get("target")), _names(body.get("backups")), body["protected"])
+    return JsonResponse({"changed": changed})
+
+
+@require_POST
+@api
+def delete(request: HttpRequest):
+    """Delete backups; ``dry_run``: what it would delete and change, nothing done."""
+    body = _json(request)
+    if not isinstance(body.get("dry_run", False), bool):
+        raise ConfigError("dry_run must be true or false")
+    result = get_manager().delete(_text(body.get("target")), _names(body.get("backups")),
+                                  user=request.user.get_username(), dry_run=body.get("dry_run", False))
+    return JsonResponse(result)
 
 
 @require_POST

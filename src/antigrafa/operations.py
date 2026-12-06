@@ -3,6 +3,8 @@ choosing the guests of a backup and describing its results."""
 
 from __future__ import annotations
 
+import time
+import uuid
 from datetime import datetime, timedelta
 
 from . import platforms
@@ -19,9 +21,48 @@ def open_platform(cfg: Config, name: str | None) -> Platform:
     return platforms.create_platform(source.type, source.name, source.settings)
 
 
-def open_repository(cfg: Config, name: str | None) -> Repository:
-    repo = Repository(cfg.target(name))
+MACHINE_ID_FILE = "machine-id"
+
+
+def machine_id(cfg: Config) -> str:
+    """This machine's identity, written in the folder it owns in each target: created once
+    in the scheduler's directory (shared by the command line, the scheduler, the web page)."""
+    path = cfg.scheduler.directory / MACHINE_ID_FILE
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+        for _ in range(20):  # being written by the process that created it
+            if text:
+                break
+            time.sleep(0.05)
+            text = path.read_text(encoding="utf-8").strip()
+        return str(uuid.UUID(text))
+    except (FileNotFoundError, NotADirectoryError):  # Linux, a file in the way: creating it says why
+        pass
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"{path}: not a machine id ({exc}); delete it only if this machine owns no target "
+                          "folder yet") from None
+    created = str(uuid.uuid4())
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:  # a file in the way: FileExistsError on Windows
+        raise ConfigError(f"cannot create {path} ([scheduler] data_dir): {exc}") from None
+    try:
+        with open(path, "x", encoding="utf-8") as f:  # two processes at once: the first one wins
+            print(created, file=f)
+    except FileExistsError:
+        return machine_id(cfg)
+    except OSError as exc:
+        raise ConfigError(f"cannot create {path} ([scheduler] data_dir): {exc}") from None
+    return created
+
+
+def open_repository(cfg: Config, name: str | None, claim: bool = False) -> Repository:
+    """Open a target, in this machine's folder. ``claim``: before writing to it (the caller
+    holds the run lock), the folder is made this machine's (see ``Repository.claim``)."""
+    repo = Repository(cfg.target(name), cfg.instance.folder)
     repo.open()
+    if claim:
+        repo.claim(machine_id(cfg))
     return repo
 
 
@@ -52,7 +93,7 @@ def prepare_backup(
     """Everything checked before the first snapshot: the source, the target, the guests and
     every right of the token (missing one stops everything)."""
     platform = open_platform(cfg, source or None)
-    repo = open_repository(cfg, target or None)
+    repo = open_repository(cfg, target or None, claim=True)
     selected = select_guests(platform.guests(), guests, every, exclude)
     if not selected:
         raise ConfigError("no guest to back up")
