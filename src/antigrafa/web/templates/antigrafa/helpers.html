@@ -7,10 +7,11 @@ const CSRF = document.querySelector('meta[name="csrf-token"]').content;
 const $ = (id) => document.getElementById(id);
 // The page that shows the runs of each kind; ?run=<id> opens one there, scrolled to it
 const RUN_PAGES = {backup: "{% url 'backup_page' %}", restore: "{% url 'restore_page' %}",
-  prune: "{% url 'backup_page' %}", gc: "{% url 'backup_page' %}"};
-const KIND_NAMES = {backup: "Backup", restore: "Restore", prune: "Retention", gc: "Garbage collection"};
-// A prune or gc job: on a target only, no guest
-const MAINTENANCE = ["prune", "gc"];
+  prune: "{% url 'backup_page' %}", gc: "{% url 'backup_page' %}", delete: "{% url 'backup_page' %}"};
+const KIND_NAMES = {backup: "Backup", restore: "Restore", prune: "Retention", gc: "Garbage collection",
+  delete: "Deletion"};
+// A prune, a garbage collection, a deletion that frees its space: on a target only, no guest
+const MAINTENANCE = ["prune", "gc", "delete"];
 
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -49,7 +50,9 @@ async function call(url, options = {}) {
   return data;
 }
 
-function progressLine(name, p, cls) {
+// ``unit``: "items" (backups read, chunk folders swept...) or bytes (the default)
+function progressLine(name, p, cls, unit) {
+  const amount = (n) => (unit === "items" ? `${Math.round(n)}` : bytes(n));
   const line = el("div", null, "progress-line" + (cls ? " " + cls : ""));
   const bar = el("div", null, "bar" + (p.percent === null ? " unknown" : ""));
   const fill = el("span");
@@ -57,8 +60,8 @@ function progressLine(name, p, cls) {
   bar.append(fill);
   const parts = [];
   if (p.percent !== null) parts.push(`${p.approximate ? "~" : ""}${Math.floor(p.percent)}%`);
-  parts.push(p.total ? `${bytes(p.done)} / ${p.approximate ? "~" : ""}${bytes(p.total)}` : bytes(p.done));
-  if (p.done) parts.push(`${bytes(p.rate)}/s`);
+  parts.push(p.total ? `${amount(p.done)} / ${p.approximate ? "~" : ""}${amount(p.total)}` : amount(p.done));
+  if (p.done) parts.push(unit === "items" ? `${p.rate.toFixed(1)}/s` : `${bytes(p.rate)}/s`);
   if (p.eta !== null && p.eta !== undefined) parts.push(`ETA ${duration(p.eta)}`);
   line.append(el("div", name), bar, el("div", parts.join("  ·  "), "numbers"));
   return line;

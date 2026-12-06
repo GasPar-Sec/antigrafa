@@ -129,7 +129,7 @@ def _confirm(question: str) -> bool:
 
 
 def cmd_delete(cfg: Config, args) -> int:
-    from . import cleanup
+    from . import cleanup, garbage
 
     repo = _repo(cfg, args.target)
     before = cleanup.parse_before(args.before) if args.before else None
@@ -148,6 +148,12 @@ def cmd_delete(cfg: Config, args) -> int:
         log.warning("%s", warning)
     count = len(selection.chosen)
     if args.dry_run:
+        if args.gc:
+            progress = _items(args.progress_bar, "free")
+            _, freed = garbage.delete_and_free(repo, selection.chosen, by="the command line", dry_run=True,
+                                               progress=progress)
+            progress.finish()
+            print(garbage.free_line(freed, dry_run=True))
         print(f"dry run: {count} backup(s) would be deleted, nothing changed")
         return 0
     if not args.yes and not _confirm(f"Delete these {count} backup(s) from {repo.cfg.name}?"):
@@ -155,11 +161,19 @@ def cmd_delete(cfg: Config, args) -> int:
         return 1
     with cleanup.run_lock(cfg.scheduler.directory, {"by": "cli", "what": "deletion"}):
         repo.claim(operations.machine_id(cfg))  # the paths stay the same if the folder moves
-        result = cleanup.delete_backups(repo, selection.chosen, by="the command line")
+        if args.gc:
+            progress = _items(args.progress_bar, "free")
+            result, freed = garbage.delete_and_free(repo, selection.chosen, by="the command line",
+                                                    progress=progress)
+            progress.finish()
+        else:
+            result, freed = cleanup.delete_backups(repo, selection.chosen, by="the command line"), None
     print(f"{len(result.deleted)} backup(s) deleted"
           + (f", {len(result.failed)} failed" if result.failed else "")
-          + "; antigrafa gc frees the space of the chunks no backup uses any more")
-    return 1 if result.failed else 0
+          + ("" if freed else "; antigrafa gc frees the space of the chunks no backup uses any more"))
+    if freed:
+        print(garbage.free_line(freed))
+    return 1 if result.failed or (freed and (freed.error or freed.failed)) else 0
 
 
 def cmd_prune(cfg: Config, args) -> int:
@@ -207,15 +221,24 @@ def _print_prune_plan(outcome) -> None:
             print(f"  {'keep  ' if why else 'DELETE'}  {b.path:<48} {why}")
 
 
+def _items(progress: Progress, label: str) -> Progress:
+    """The progress bar counting items (backups read, chunk folders...), not bytes."""
+    progress.unit = "items"
+    progress.label = label
+    return progress
+
+
 def cmd_gc(cfg: Config, args) -> int:
     from . import cleanup, garbage
 
     targets = [cfg.target(args.target).name] if args.target else sorted(cfg.targets)
+    progress = _items(args.progress_bar, "gc")
     if args.dry_run:
-        results = garbage.collect_targets(cfg, targets, dry_run=True)
+        results = garbage.collect_targets(cfg, targets, dry_run=True, progress=progress)
     else:
         with cleanup.run_lock(cfg.scheduler.directory, {"by": "cli", "what": "garbage collection"}):
-            results = garbage.collect_targets(cfg, targets)
+            results = garbage.collect_targets(cfg, targets, progress=progress)
+    progress.finish()
     for result in results:
         print(garbage.report_line(result, dry_run=args.dry_run))
         for name in result.unfinished:
@@ -589,7 +612,7 @@ def build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--target")
     ls.set_defaults(func=cmd_list)
 
-    d = sub.add_parser("delete", help="delete backups (their chunks stay until a garbage collection)")
+    d = sub.add_parser("delete", help="delete backups (their chunks stay until a garbage collection, or --gc)")
     d.add_argument("backups", nargs="*", metavar="BACKUP", help=BACKUP_HELP)
     d.add_argument("--target")
     d.add_argument("--guest", nargs="+", metavar="ID", help="every backup of these guests (see --source, --before)")
@@ -598,6 +621,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="with --guest: only the backups taken before this date (YYYY-MM-DD or YYYY-MM-DDTHH:MM, "
                         "local time)")
     d.add_argument("--dry-run", action="store_true", help="only show what would be deleted")
+    d.add_argument("--gc", action="store_true",
+                   help="then free their space: remove the chunks no other backup uses (reads every backup left)")
     d.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     d.set_defaults(func=cmd_delete)
 

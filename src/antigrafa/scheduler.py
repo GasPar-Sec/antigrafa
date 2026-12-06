@@ -313,18 +313,21 @@ def execute_gc(
     user: str = "",
     cancel: threading.Event | None = None,
     live: LiveRun | None = None,
+    progress: Progress | None = None,
 ) -> tuple[dict, list[str]]:
     """A gc job: the chunks no backup uses removed, on the job's target or on every target
-    (the caller holds the run lock)."""
+    (the caller holds the run lock). Its progress: ``live``'s, or ``progress``."""
     directory = cfg.scheduler.directory
     started = _now()
     record_start(directory, job.name, started)
     targets = [job.target] if job.target else sorted(cfg.targets)
     if live is not None:
         live.kind = "gc"
+        live.progress.unit = "items"
         live.begin("", ", ".join(targets), [])
+        progress = live.progress
     log.info("job %s: garbage collection on %s", job.name, ", ".join(targets))
-    results = garbage.collect_targets(cfg, targets, cancel=cancel)
+    results = garbage.collect_targets(cfg, targets, cancel=cancel, progress=progress)
     done = garbage.summary(results)
     error = done.pop("error")
     state = "cancelled" if cancel is not None and cancel.is_set() else "failed" if error else "ok"

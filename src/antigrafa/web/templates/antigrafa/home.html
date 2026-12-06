@@ -57,7 +57,7 @@ function runningLine(r) {
   link.append(el("div", what, "running-what"));
   const guests = r.kind === "restore" || MAINTENANCE.includes(r.kind) ? kind : `${r.guests_done}/${r.guests_total} guests`;
   if (r.progress) {
-    const line = progressLine(guests, r.progress, "overall");
+    const line = progressLine(guests, r.progress, "overall", r.progress.unit);
     line.querySelector(".numbers").textContent += `  ·  ${duration(r.progress.elapsed)}`;
     link.append(line);
   } else {

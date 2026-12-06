@@ -60,7 +60,7 @@ def api(view):
     return wrapper
 
 
-RUN_KINDS = ("backup", "restore", "prune", "gc")
+RUN_KINDS = ("backup", "restore", "prune", "gc", "delete")
 
 
 def _page(request: HttpRequest, page: str):
@@ -229,13 +229,16 @@ def protect(request: HttpRequest):
 @require_POST
 @api
 def delete(request: HttpRequest):
-    """Delete backups; ``dry_run``: what it would delete and change, nothing done."""
+    """Delete backups; ``dry_run``: what it would delete and change, nothing done; ``free``:
+    then free their space, in the background (the run's id is returned)."""
     body = _json(request)
-    if not isinstance(body.get("dry_run", False), bool):
-        raise ConfigError("dry_run must be true or false")
+    for key in ("dry_run", "free"):
+        if not isinstance(body.get(key, False), bool):
+            raise ConfigError(f"{key} must be true or false")
     result = get_manager().delete(_text(body.get("target")), _names(body.get("backups")),
-                                  user=request.user.get_username(), dry_run=body.get("dry_run", False))
-    return JsonResponse(result)
+                                  user=request.user.get_username(), dry_run=body.get("dry_run", False),
+                                  free=body.get("free", False))
+    return JsonResponse(result, status=202 if "run" in result else 200)
 
 
 @require_POST

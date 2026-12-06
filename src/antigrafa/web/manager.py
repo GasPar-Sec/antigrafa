@@ -59,8 +59,8 @@ LOG_FORMAT = "%(asctime)s %(levelname)-7s %(message)s"
 
 
 RESTORE_MODES = ("new", "overwrite", "disk-only")
-MAINTENANCE = ("prune", "gc")  # the kinds of job that run on the target only, no guest
-KIND_LABELS = {"prune": "retention", "gc": "garbage collection"}  # in messages
+MAINTENANCE = ("prune", "gc", "delete")  # the runs on a target only, no guest (prune and gc: also jobs)
+KIND_LABELS = {"prune": "retention", "gc": "garbage collection", "delete": "deletion"}  # in messages
 STOP_MODES = ("", "stop", "force-stop")
 
 
@@ -91,7 +91,7 @@ class Run:
     report: list[str] = field(default_factory=list)
     logs: deque = field(default_factory=lambda: deque(maxlen=LOG_LINES))  # the last lines
     log_total: int = 0  # lines ever logged (the oldest may be gone from ``logs``)
-    kind: str = "backup"  # or "restore", or a prune or gc job (see MAINTENANCE)
+    kind: str = "backup"  # or "restore", or a prune, gc or delete run (see MAINTENANCE)
     # A restore: the backup restored (path in the target), what was asked, what was done
     backup: str = ""
     request: RestoreRequest | None = None
@@ -331,13 +331,18 @@ class BackupManager:
             log.info("%s: backup %s %s", repo.cfg.name, name, "protected" if protected else "no longer protected")
         return changed
 
-    def delete(self, target: str | None, names: list[str], user: str = "", dry_run: bool = False) -> dict:
+    def delete(self, target: str | None, names: list[str], user: str = "", dry_run: bool = False,
+               free: bool = False) -> dict:
         """Delete backups named (their name or UUID). ``dry_run``: what would be deleted and
         what it changes for the next backups, nothing done and no lock. Otherwise under the
-        run lock (Busy while anything runs), chosen again under it."""
+        run lock (Busy while anything runs), chosen again under it. ``free``: then remove the
+        chunks no other backup uses; it reads every backup left, so it runs in the
+        background, followed like a backup: ``{"run": id}``."""
         if not names:
             raise ConfigError("choose the backups to delete")
         cfg = self.config()
+        if free and not dry_run:
+            return {"run": self._start_delete(cfg, target, names, user).id}
         if dry_run:
             repo = open_repository(cfg, target or None)
             selection = cleanup.select_backups(cleanup.list_backups(repo), names)
@@ -354,6 +359,35 @@ class BackupManager:
         return {"target": repo.cfg.name, "deleted": [b.path for b in result.deleted],
                 "failed": [{"path": b.path, "error": error} for b, error in result.failed],
                 "warnings": selection.warnings}
+
+    def _start_delete(self, cfg: Config, target: str | None, names: list[str], user: str) -> Run:
+        target = cfg.target(target or None).name
+        # Said at once (a backup unknown or protected); chosen again under the lock
+        cleanup.select_backups(cleanup.list_backups(open_repository(cfg, target)), names)
+
+        def work(run: Run, cfg: Config) -> None:
+            repo = open_repository(cfg, target)
+            repo.claim(machine_id(cfg))  # the paths stay the same if the folder moves
+            selection = cleanup.select_backups(cleanup.list_backups(repo), names)
+            for warning in selection.warnings:
+                log.warning("%s", warning)
+            deleted, freed = garbage.delete_and_free(repo, selection.chosen, by="the web page", user=run.user,
+                                                     cancel=run.cancel, progress=run.progress)
+            errors = [f"{len(deleted.failed)} backup(s) not deleted"] if deleted.failed else []
+            if freed.error or freed.failed:
+                errors.append(freed.error or f"{freed.failed} chunk(s) not removed")
+            error = "; ".join(errors)
+            state = "cancelled" if run.cancel.is_set() else "failed" if error else "ok"
+            run.outcome = {"kind": "delete", "started": run.started.isoformat(), "finished": _now().isoformat(),
+                           "state": state, "by": "web", "user": run.user, "deleted": len(deleted.deleted),
+                           "failed": len(deleted.failed), "removed": freed.removed,
+                           "removed_bytes": freed.removed_bytes, "error": error}
+            run.report = [f"{len(deleted.deleted)} backup(s) deleted"
+                          + (f", {len(deleted.failed)} failed" if deleted.failed else "")]
+            run.report += [f"{b.path}: not deleted: {why}" for b, why in deleted.failed]
+            run.report.append(garbage.free_line(freed))
+
+        return self._start_on_target("delete", user, target, work)
 
     def restore_locations(self, source: str | None, kind: str) -> list[dict]:
         """The nodes of a source and, for each, the storages a guest of ``kind`` can go to."""
@@ -520,7 +554,7 @@ class BackupManager:
         job = self.config().jobs.get(name)
         if job is None:
             raise ConfigError(f"unknown job {name}")
-        if job.type in MAINTENANCE:
+        if job.type in ("prune", "gc"):
             return self._start_maintenance(job, user)
         return self.start(source=job.source or None, target=job.target or None, guests=job.guests, every=job.all,
                           exclude=job.exclude, user=user, job=name)
@@ -532,8 +566,9 @@ class BackupManager:
         execute = jobs_state.execute_prune if job.type == "prune" else jobs_state.execute_gc
 
         def work(run: Run, cfg: Config) -> None:
+            more = {"progress": run.progress} if job.type == "gc" else {}  # a prune: its log says where it is
             # It records the job's start and result itself, as for the scheduler
-            run.outcome, run.report = execute(cfg, job, by="web", user=run.user, cancel=run.cancel)
+            run.outcome, run.report = execute(cfg, job, by="web", user=run.user, cancel=run.cancel, **more)
 
         return self._start_on_target(job.type, user, job.target, work, job=job.name)
 
@@ -546,7 +581,8 @@ class BackupManager:
 
         def work(run: Run, cfg: Config) -> None:
             started = run.started
-            results = garbage.collect_targets(cfg, [target], dry_run=dry_run, cancel=run.cancel)
+            results = garbage.collect_targets(cfg, [target], dry_run=dry_run, cancel=run.cancel,
+                                              progress=run.progress)
             done = garbage.summary(results)
             error = done.pop("error")
             state = "cancelled" if run.cancel.is_set() else "failed" if error else "ok"
@@ -627,7 +663,7 @@ class BackupManager:
             with self._lock:
                 run = Run(self._next_id, user, "", target or "every target", [], kind=kind, job=job, lock=lock,
                           message=message)
-                run.progress = Progress(label=kind, enabled=False)
+                run.progress = Progress(label=kind, unit="items", enabled=False)  # backups read, chunks...
                 self._next_id += 1
             thread = threading.Thread(target=self._execute_maintenance, args=(run, cfg, work),
                                       name=f"{kind}-{run.id}", daemon=True)

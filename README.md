@@ -48,6 +48,7 @@ antigrafa verify --target nas           # check the backups can be read
 antigrafa restore-guest --target nas <backup>   # <backup>: its name or its UUID, shown by 'list'
 antigrafa delete --target nas <backup>  # delete a backup (asks first; --dry-run to see)
 antigrafa delete --guest 101 --before 2026-11-01   # older backups of a guest
+antigrafa delete --gc <backup>          # and free their space at once
 antigrafa protect <backup>              # never delete it (unprotect: allow it again)
 antigrafa prune --dry-run               # what the retention of the jobs would delete, and why
 antigrafa gc --dry-run                  # the space the garbage collection would free
@@ -55,14 +56,16 @@ antigrafa job list                      # scheduled backups, prunes and garbage 
 ```
 
 A deleted backup frees no space by itself: its chunks may be shared with other backups.
-`antigrafa gc` (or a job with `type = "gc"`, or the Backups page) removes those no backup uses any more.
+`antigrafa gc` (or a job with `type = "gc"`, or the Backups page) removes those no backup uses any more;
+`delete --gc` (or "and free their space" on the Backups page) removes those of the backups it deletes
+that no other backup uses.
 Each Antigrafa machine has its own folder in a target, so two machines never share chunks.
 
 - `-v`: more details, `-q`: errors only, `--help`: all the options of a command.
 - Web page: create a user with `antigrafa web adduser admin`, then open `https://<machine>:8443/`.
   Backup: start backups, run the jobs now (prune and gc too). Restore: restore a guest.
-  Backups: protect, unprotect and delete backups, apply the retention after a preview,
-  free the space (garbage collection, or its count).
+  Backups: protect, unprotect and delete backups (and free their space), apply the retention
+  after a preview, free the space (garbage collection, or its count).
 
 ## Development
 

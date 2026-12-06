@@ -176,9 +176,16 @@ collection, which reads every backup left, may tell that one is no longer used.
       (each backup kept with why, each deleted), then "Apply the retention": under the
       run lock, planned again, it deletes only the backups of the preview (one due since
       then waits until the next time), followed in the run panel of the Backup page
-- [ ] Step 7: free the space when deleting (`delete --gc`, a box on the web page, off by
-      default): only the chunks of the deleted backups are candidates, kept when any
-      other backup still uses them
+- [x] Step 7: free the space when deleting (`delete --gc`, a box on the web page, off by
+      default): only the chunks of the deleted backups are candidates (read before they
+      go), kept when any other backup still uses them (every backup left is read, as
+      the garbage collection does; one that cannot be read: no chunk removed). On the
+      web page it runs in the background, followed and cancellable like a backup
+- [x] A progress bar for the garbage collection (and for the space freed by a
+      deletion): the backups read, then the chunk folders swept (or the chunks of the
+      deleted backups checked), announced from the start so the percentage spans both
+      phases; on the terminal, in the run panel and on the home page, also for the gc
+      jobs of the scheduler
 - [ ] Retention lock (compliance), per target: `retention_lock_days` (e.g. 180 for a
       rule "no backup deleted before 180 days"). A backup younger than that is never
       deleted, whatever asks: `delete`, `prune`, the web page, `unprotect` changes
