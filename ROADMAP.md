@@ -16,11 +16,10 @@
 - [ ] `delete` warns that after deleting the latest backup of a guest "a container is read
       whole once": true for a ZFS `incremental` disk, not for a container in the "files"
       format (only the files changed since the older backup are read)
-- [ ] The directory of a guest (`<source>/<vm|ct>/<id>/`) stays, empty, once all its
-      backups are deleted
-- [ ] The directory of a backup killed during its run (no manifest) is neither listed nor
-      deleted, and keeps its partial indexes; to remove with the garbage collection
-      (step 3 below)
+- [x] The directory of a guest (`<source>/<vm|ct>/<id>/`) stays, empty, once all its
+      backups are deleted (the garbage collection removes it)
+- [x] The directory of a backup killed during its run (no manifest) is neither listed nor
+      deleted, and keeps its partial indexes (the garbage collection removes it)
 - [ ] Keep the original error when snapshot deletion also fails (the deletion error
       replaces it today)
 - [ ] Clean error messages in `restore`/`verify`; remove the partial output file of a
@@ -58,8 +57,8 @@ of different sizes never deduplicate against each other.
 - [ ] Atomic swap: keep the old index until the new one is written and verified
 - [ ] Scope: one backup, one guest or a whole target; resumable after interruption
 - [ ] Throttled like a backup (uses the destination `WriteController`)
-- [ ] Let garbage collection remove the old chunks once no index references them
-      (depends on retention / GC)
+- [x] Let garbage collection remove the old chunks once no index references them
+      (`antigrafa gc` does it, see below)
 
 ## Backup speed
 
@@ -150,12 +149,18 @@ collection, which reads every backup left, may tell that one is no longer used.
       scheduler, `prune_after` on a backup job, `antigrafa prune [--job] [--target]
       [--dry-run]` (shows what each rule keeps, asks before deleting). The web page
       cannot run a prune job yet (step 4)
-- [ ] Step 3: garbage collection under the run lock: mark the chunks of every backup left
+- [x] One folder per Antigrafa machine in a target (its own chunks and backups), so that
+      two machines never share or collect each other's chunks: `[instance] name` (default:
+      the short host name), the folder marked with the machine's id (kept in the
+      scheduler's directory) and refused to another machine; a target of the older layout
+      moved into it by the first run that writes
+- [x] Step 3: garbage collection under the run lock: mark the chunks of every backup left
       (the catalogs of the "files" format decoded), then remove the others; any index that
-      cannot be read stops it before the first removal. A `gc` job type, `antigrafa gc
-      [--dry-run]`. No grace period: `antigrafa backup` takes the run lock first
-- [ ] One folder per Antigrafa machine in a target (its own chunks and backups), so that
-      two machines never share or collect each other's chunks
+      cannot be read stops it before the first removal. Also the trash, the backups a
+      stopped run left unfinished, the empty guest folders, the temporary files of
+      interrupted writes. A `gc` job type, `antigrafa gc [--target] [--dry-run]`. No grace
+      period: `antigrafa backup`, `restore` and `restore-guest` take the run lock (they
+      wait their turn); `verify` does not
 - [ ] Step 4: web interface: delete backups, protect them, the retention of each job,
       the `prune` and `gc` jobs and their results
 - [ ] Step 5: run the garbage collection now (command line and web)
@@ -240,7 +245,7 @@ it took `ps`, `zpool iostat`, `iostat` and `ss` on three machines.
 - [ ] Repair: `verify` removes a damaged chunk and the next backup sends it again (with
       `remote_hash`, a chunk unchanged on the source is never sent again, so a chunk
       damaged at the destination stays damaged until then)
-- [ ] Retention (prune) and garbage collection of orphaned chunks, see
+- [x] Retention (prune) and garbage collection of orphaned chunks, see
       [Deleting backups](#deleting-backups-retention-and-garbage-collection)
 - [ ] Content-defined chunking (CDC) for container tar archives (or the "files" format
       below: each file cut on its own, so a change shifts nothing outside it)

@@ -21,7 +21,7 @@ from test_reconnect import Stalling
 from test_treestore import _gnu_tar, _snapshot, _write
 
 from antigrafa import cli, filescan, filetree, jobs, restore
-from antigrafa.config import ConfigError, Tuning, build_section
+from antigrafa.config import ConfigError, SchedulerConfig, Tuning, build_section
 from antigrafa.index import read_dynamic_index, read_manifest
 from antigrafa.jobs import BackupRunner
 from antigrafa.platforms.base import DiskSource, Guest, PlatformError
@@ -359,6 +359,11 @@ def test_container_options_are_checked():
 # --------------------------------------------------------------------------- verify, restore
 
 
+def _lock_only(tmp_path):
+    """What the restore commands use of the configuration: the run lock's directory."""
+    return SimpleNamespace(scheduler=SchedulerConfig(data_dir=str(tmp_path / "sched")))
+
+
 def _args(**kw):
     return SimpleNamespace(target=None, jobs=2, progress_bar=Progress(enabled=False), **kw)
 
@@ -407,7 +412,8 @@ def test_restore_writes_the_container_as_a_tar_archive(repo, tree, tmp_path, clo
     path, _, _ = _latest(repo)
     monkeypatch.setattr(cli, "_repo", lambda cfg, target: repo)
     out = tmp_path / "rootfs.tar"
-    assert cli.cmd_restore(None, _args(snapshot=path, disk="rootfs", output=str(out), path=None)) == 0
+    assert cli.cmd_restore(
+        _lock_only(tmp_path), _args(snapshot=path, disk="rootfs", output=str(out), path=None)) == 0
     assert "restored as a tar archive" in capsys.readouterr().out
     _check_restore(out.read_bytes(), tree, tmp_path)
 
@@ -417,7 +423,8 @@ def test_restore_of_one_path_writes_only_what_it_holds(repo, tree, tmp_path, clo
     path, _, _ = _latest(repo)
     monkeypatch.setattr(cli, "_repo", lambda cfg, target: repo)
     out = tmp_path / "etc.tar"
-    assert cli.cmd_restore(None, _args(snapshot=path, disk="rootfs", output=str(out), path="/etc/")) == 0
+    assert cli.cmd_restore(
+        _lock_only(tmp_path), _args(snapshot=path, disk="rootfs", output=str(out), path="/etc/")) == 0
     with tarfile.open(out) as t:
         names = sorted(t.getnames())
         assert t.extractfile("./etc/hostname").read() == b"ct7\n"
@@ -425,11 +432,13 @@ def test_restore_of_one_path_writes_only_what_it_holds(repo, tree, tmp_path, clo
     assert "etc/ from rootfs" in capsys.readouterr().out
 
     one = tmp_path / "hostname.tar"
-    assert cli.cmd_restore(None, _args(snapshot=path, disk="rootfs", output=str(one), path="etc/hostname")) == 0
+    assert cli.cmd_restore(
+        _lock_only(tmp_path), _args(snapshot=path, disk="rootfs", output=str(one), path="etc/hostname")) == 0
     with tarfile.open(one) as t:
         assert t.getnames() == ["./etc/hostname"]
     with pytest.raises(ConfigError, match="not in rootfs"):
-        cli.cmd_restore(None, _args(snapshot=path, disk="rootfs", output=str(tmp_path / "x.tar"), path="nowhere"))
+        cli.cmd_restore(
+        _lock_only(tmp_path), _args(snapshot=path, disk="rootfs", output=str(tmp_path / "x.tar"), path="nowhere"))
 
 
 def test_restore_of_one_path_needs_a_disk_backed_up_file_by_file(repo, tree, tmp_path, clock, monkeypatch):
@@ -437,7 +446,8 @@ def test_restore_of_one_path_needs_a_disk_backed_up_file_by_file(repo, tree, tmp
     path, _, _ = _latest(repo)
     monkeypatch.setattr(cli, "_repo", lambda cfg, target: repo)
     with pytest.raises(ConfigError, match="not backed up file by file"):
-        cli.cmd_restore(None, _args(snapshot=path, disk="rootfs", output=str(tmp_path / "x.tar"), path="etc"))
+        cli.cmd_restore(
+        _lock_only(tmp_path), _args(snapshot=path, disk="rootfs", output=str(tmp_path / "x.tar"), path="etc"))
 
 
 def test_list_counts_a_files_disk_by_the_size_of_its_files(repo, tree, clock, monkeypatch, capsys):
@@ -455,7 +465,8 @@ def test_restore_of_a_hard_link_alone_gives_the_file(repo, tree, tmp_path, clock
     path, _, _ = _latest(repo)
     monkeypatch.setattr(cli, "_repo", lambda cfg, target: repo)
     out = tmp_path / "www.tar"
-    assert cli.cmd_restore(None, _args(snapshot=path, disk="rootfs", output=str(out), path="www")) == 0
+    assert cli.cmd_restore(
+        _lock_only(tmp_path), _args(snapshot=path, disk="rootfs", output=str(out), path="www")) == 0
     with tarfile.open(out) as t:
         link = t.getmember("./www/db.lnk")
         assert link.isfile() and t.extractfile(link).read() == (tree / "var" / "lib" / "db.bin").read_bytes()

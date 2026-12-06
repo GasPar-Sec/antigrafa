@@ -97,7 +97,7 @@ def assign_uuids(cfg: Config) -> None:
     from ..targets import Repository, TargetUnavailable
 
     for target in cfg.targets.values():
-        repo = Repository(target)
+        repo = Repository(target, cfg.instance.folder)
         try:
             repo.open()
             repo.assign_missing_uuids()

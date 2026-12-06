@@ -36,7 +36,7 @@ def mounts(tmp_path):
 @pytest.fixture
 def repo(tmp_path):
     r = Repository(TargetConfig(name="t", path=str(tmp_path / "repo")))
-    r.root.mkdir()
+    r.base.mkdir()
     r.open()
     return r
 
@@ -71,7 +71,7 @@ def test_open_refuses_missing_directory(tmp_path):
 def test_open_creates_a_missing_local_directory(tmp_path):
     repo = Repository(TargetConfig(name="local", path=str(tmp_path / "antigrafa")))
     repo.open()
-    assert (tmp_path / "antigrafa" / ".chunks").is_dir()
+    assert (tmp_path / "antigrafa" / "testhost" / ".chunks").is_dir()  # this machine's folder
     repo.open()  # already there: fine
 
 
@@ -102,7 +102,7 @@ def test_open_nfs_mounted(tmp_path, monkeypatch):
     monkeypatch.setattr(targets, "mount_fstype", lambda path: "nfs4")
     repo = Repository(TargetConfig(name="nas", path=str(tmp_path), kind="nfs"))
     repo.open()
-    assert (tmp_path / ".chunks").is_dir()
+    assert (tmp_path / "testhost" / ".chunks").is_dir()
 
 
 def test_snapshot_dirs_and_listing(repo):

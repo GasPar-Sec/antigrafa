@@ -145,7 +145,7 @@ def prune(
             outcome.error = "cancelled"
             continue
         try:
-            repo = open_repository(cfg, name)
+            repo = open_repository(cfg, name, claim=not dry_run)
             outcome.guests = plan_target(cfg, name, scope, list_backups(repo), now, tz)
             if not dry_run:
                 outcome.result = delete_backups(repo, outcome.remove, by=by, user=user, cancel=cancel)

@@ -67,6 +67,10 @@ host = "10.0.0.12"
 
 # =========================================================================== targets
 # Where backups go: one [target.<name>] per destination (--target local).
+# In each target, every Antigrafa machine has its own folder (its chunks and backups):
+# several machines can use the same share, never the same chunks. A target made by an
+# older version (.chunks right in the path) is moved into this machine's folder by the
+# first backup, deletion or garbage collection.
 
 [target.local]
 kind = "local"            # a folder on this machine
@@ -147,17 +151,33 @@ every = "6h"
 # enabled = false             # keep the job but do not run it
 
 # A prune job: applies the retention (keep_...) of every enabled backup job, here once a
-# day. Deleting frees no space yet: the chunks stay until a garbage collection.
+# day. Deleting frees no space by itself: the chunks stay until a garbage collection.
 [job.prune]
 type = "prune"
 at = "12:00"
 # target = "nas"              # only this target (default: every target of those jobs)
 
-# Folder shared by the scheduler and the web page (lock, job results). Both services
-# must be able to write in it.
+# A gc job: removes the chunks no backup uses any more (deleted backups), and the
+# backups a stopped run left unfinished. It reads every backup of the target; one it
+# cannot read stops it before anything is removed (antigrafa gc --dry-run says why).
+[job.gc]
+type = "gc"
+schedule = "0 3 * * 0"        # Sundays at 3:00
+# target = "nas"              # only this target (default: every target)
+
+# Folder shared by the scheduler, the web page and the command line: the lock that keeps
+# one backup, restore, deletion or garbage collection at a time, job results, and this
+# machine's id (machine-id: it marks this machine's folder in each target). Every user
+# running Antigrafa must be able to write in it.
 # Default: /var/lib/antigrafa/scheduler (Linux), %PROGRAMDATA%\antigrafa\scheduler (Windows).
 # [scheduler]
 # data_dir = "/var/lib/antigrafa/scheduler"
+
+# This machine's folder in each target. Default: its short host name; set a name to keep
+# the folder when the machine is renamed. Two machines never share one: a folder marked
+# by another machine is refused (nothing is written).
+# [instance]
+# name = "backup01"
 
 # =========================================================================== log file
 # Every command writes its log to a file (more details with -v; -q only quiets the screen).

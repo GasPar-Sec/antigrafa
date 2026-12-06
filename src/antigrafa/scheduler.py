@@ -1,4 +1,4 @@
-"""Recurring backups and prunes: the ``[job.<name>]`` sections, run by ``antigrafa scheduler``.
+"""Recurring backups, prunes and garbage collections: the ``[job.<name>]`` sections, run by ``antigrafa scheduler``.
 
 The scheduler reads the configuration again at every check (every 15 seconds): jobs
 added, changed or disabled apply without a restart. A job that is due goes into a
@@ -30,7 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import prune
+from . import garbage, prune
 from .config import Config, ConfigError, JobConfig, load_config
 from .jobs import BackupRunner
 from .liverun import LiveRun
@@ -122,6 +122,8 @@ def describe_job(job: JobConfig) -> str:
     'retention of the backup jobs on nas'."""
     if job.type == "prune":
         return f"retention of the backup jobs on {job.target or 'every target'}"
+    if job.type == "gc":
+        return f"chunks no backup uses removed from {job.target or 'every target'}"
     source = job.source or "the source"
     what = f"every guest of {source}" if job.all else f"guest{'s' if len(job.guests) > 1 else ''} " \
         f"{', '.join(job.guests)} of {source}"
@@ -201,6 +203,8 @@ def execute_job(
     cancel = cancel if cancel is not None else threading.Event()
     if job.type == "prune":
         return execute_prune(cfg, job, by=by, user=user, cancel=cancel, live=live)
+    if job.type == "gc":
+        return execute_gc(cfg, job, by=by, user=user, cancel=cancel, live=live)
     directory = cfg.scheduler.directory
     started = _now()
     clock = time.monotonic()
@@ -295,6 +299,39 @@ def execute_prune(
     lines = prune.report_lines(outcomes) if not error or outcomes else []
     for line in lines:
         log.info("%s", line)
+    log.info("job %s ended: %s", job.name, state)
+    if live is not None:
+        live.finish(state, error, lines)
+    return result, lines
+
+
+def execute_gc(
+    cfg: Config,
+    job: JobConfig,
+    *,
+    by: str,
+    user: str = "",
+    cancel: threading.Event | None = None,
+    live: LiveRun | None = None,
+) -> tuple[dict, list[str]]:
+    """A gc job: the chunks no backup uses removed, on the job's target or on every target
+    (the caller holds the run lock)."""
+    directory = cfg.scheduler.directory
+    started = _now()
+    record_start(directory, job.name, started)
+    targets = [job.target] if job.target else sorted(cfg.targets)
+    if live is not None:
+        live.kind = "gc"
+        live.begin("", ", ".join(targets), [])
+    log.info("job %s: garbage collection on %s", job.name, ", ".join(targets))
+    results = garbage.collect_targets(cfg, targets, cancel=cancel)
+    done = garbage.summary(results)
+    error = done.pop("error")
+    state = "cancelled" if cancel is not None and cancel.is_set() else "failed" if error else "ok"
+    result = {"kind": "gc", "started": _iso(started), "finished": _iso(_now()), "state": state, "by": by,
+              "user": user, **done, "error": error}
+    record_end(directory, job.name, result)
+    lines = [garbage.report_line(r) for r in results]
     log.info("job %s ended: %s", job.name, state)
     if live is not None:
         live.finish(state, error, lines)

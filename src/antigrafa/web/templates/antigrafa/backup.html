@@ -120,6 +120,8 @@ function lastRun(last) {
     : last.by === "cli" ? "from the command line" : "by the scheduler";
   let text = last.kind === "prune"
     ? ` ${time(last.started)} · ${last.deleted} deleted, ${last.kept} kept · ${by}`
+    : last.kind === "gc"
+    ? ` ${time(last.started)} · ${last.removed} chunk(s) removed · ${by}`
     : ` ${time(last.started)} · ${last.guests_ok}/${last.guests_total} OK · ${by}`;
   if (last.pruned) text += ` · ${last.pruned.deleted} old backup(s) deleted`;
   if (last.error) text += ` · ${last.error}`;
