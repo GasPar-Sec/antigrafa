@@ -165,7 +165,11 @@ collection, which reads every backup left, may tell that one is no longer used.
       what changes for the next backups; refused while anything runs); the retention of
       each backup job in the jobs table; the `prune` and `gc` jobs run now from the page,
       followed in the run panel of the Backup page with their report and last result
-- [ ] Step 5: run the garbage collection now (command line and web)
+- [x] Step 5: run the garbage collection now (command line and web): `antigrafa gc
+      [--target] [--dry-run]` (since step 3); on the Backups page, for the destination
+      shown, "Count what it would free" (a dry run) and "Run the garbage collection",
+      without a gc job, under the run lock, followed and cancellable in the run panel of
+      the Backup page
 - [ ] Step 6: apply the retention now, after a preview (command line and web)
 - [ ] Step 7: free the space when deleting (`delete --gc`, a box on the web page, off by
       default): only the chunks of the deleted backups are candidates, kept when any

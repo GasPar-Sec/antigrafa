@@ -240,6 +240,18 @@ def delete(request: HttpRequest):
 
 @require_POST
 @api
+def gc(request: HttpRequest):
+    """The garbage collection of a target now (``dry_run``: only count), followed like a backup."""
+    body = _json(request)
+    if not isinstance(body.get("dry_run", False), bool):
+        raise ConfigError("dry_run must be true or false")
+    run = get_manager().start_gc(_text(body.get("target")), user=request.user.get_username(),
+                                 dry_run=body.get("dry_run", False))
+    return JsonResponse({"run": run.id}, status=202)
+
+
+@require_POST
+@api
 def cancel(request: HttpRequest, run_id: int):
     if not get_manager().cancel(run_id, request.user.get_username()):
         return JsonResponse({"error": "this run is not running"}, status=409)

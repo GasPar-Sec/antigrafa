@@ -17,7 +17,8 @@ state, as the scheduler does: a backup job, a prune job (the retention) or a gc 
 garbage collection), each followed in the run panel.
 
 The backups of a target can be protected, and deleted (under the run lock, refused while
-anything runs), from the Backups page.
+anything runs), from the Backups page; its garbage collection can be run there too, or
+only counted (``start_gc``), without a gc job.
 
 The jobs run by the scheduler (or ``antigrafa job run``) show among the runs of this
 server, with their progress, results and log, and can be cancelled from here: their
@@ -37,7 +38,7 @@ from typing import Callable
 
 from ..config import Config, ConfigError, load_config
 from ..jobs import BackupRunner, GuestResult
-from .. import cleanup, liverun
+from .. import cleanup, garbage, liverun
 from .. import scheduler as jobs_state
 from ..liverun import guest_dict, result_dict
 from ..operations import (backup_state, machine_id, new_data_line, open_platform, open_repository, report_lines,
@@ -527,18 +528,57 @@ class BackupManager:
 
     def _start_maintenance(self, job, user: str) -> Run:
         """A prune or gc job: on the target only, in the background, followed like a backup."""
-        lock = self._claim(job.type, user, job.name)
+        execute = jobs_state.execute_prune if job.type == "prune" else jobs_state.execute_gc
+
+        def work(run: Run, cfg: Config) -> None:
+            # It records the job's start and result itself, as for the scheduler
+            run.outcome, run.report = execute(cfg, job, by="web", user=run.user, cancel=run.cancel)
+
+        return self._start_on_target(job.type, user, job.target, work, job=job.name)
+
+    def start_gc(self, target: str | None, user: str = "", dry_run: bool = False) -> Run:
+        """The garbage collection of one target now, without a gc job: followed like a backup.
+        ``dry_run``: only counts what it would remove (under the run lock all the same: the
+        count is the one a collection started now would find)."""
+        if not target:
+            raise ConfigError("choose the destination")
+
+        def work(run: Run, cfg: Config) -> None:
+            started = run.started
+            results = garbage.collect_targets(cfg, [target], dry_run=dry_run, cancel=run.cancel)
+            done = garbage.summary(results)
+            error = done.pop("error")
+            state = "cancelled" if run.cancel.is_set() else "failed" if error else "ok"
+            run.outcome = {"kind": "gc", "started": started.isoformat(), "finished": _now().isoformat(),
+                           "state": state, "by": "web", "user": run.user, **done, "error": error,
+                           "dry_run": dry_run}
+            run.report = []
+            for result in results:
+                run.report.append(garbage.report_line(result, dry_run=dry_run))
+                run.report += [f"unfinished backup {'to remove' if dry_run else 'removed'}: {name}"
+                               for name in result.unfinished]
+
+        return self._start_on_target("gc", user, target, work,
+                                     message="Dry run: it only counts what it would remove; nothing is removed."
+                                     if dry_run else "")
+
+    def _start_on_target(self, kind: str, user: str, target: str, work: Callable[[Run, Config], None], *,
+                         job: str = "", message: str = "") -> Run:
+        """A prune or a garbage collection, on ``target`` or on every target: in the
+        background, under the run lock, followed like a backup. ``work(run, cfg)`` sets
+        ``run.outcome`` (its ``state`` is the run's) and ``run.report``."""
+        lock = self._claim(kind, user, job)
         try:
             cfg = self.config()
-            if job.target:
-                cfg.target(job.target)  # an unknown target: said at once
+            if target:
+                target = cfg.target(target).name  # an unknown target: said at once
             with self._lock:
-                run = Run(self._next_id, user, "", job.target or "every target", [], kind=job.type, job=job.name,
-                          lock=lock)
-                run.progress = Progress(label=job.type, enabled=False)
+                run = Run(self._next_id, user, "", target or "every target", [], kind=kind, job=job, lock=lock,
+                          message=message)
+                run.progress = Progress(label=kind, enabled=False)
                 self._next_id += 1
-            thread = threading.Thread(target=self._execute_maintenance, args=(run, cfg, job),
-                                      name=f"{job.type}-{run.id}", daemon=True)
+            thread = threading.Thread(target=self._execute_maintenance, args=(run, cfg, work),
+                                      name=f"{kind}-{run.id}", daemon=True)
             with self._lock:
                 self._runs.appendleft(run)
                 self._threads[run.id] = thread
@@ -549,17 +589,16 @@ class BackupManager:
         except BaseException:
             self._unclaim(lock)
             raise
-        log.info("%s %d started by %s: job %s on %s", job.type, run.id, user, job.name, run.target)
+        log.info("%s %d started by %s: %son %s%s", kind, run.id, user, f"job {job} " if job else "", run.target,
+                 f" ({message})" if message else "")
         return run
 
-    def _execute_maintenance(self, run: Run, cfg: Config, job) -> None:
-        execute = jobs_state.execute_prune if job.type == "prune" else jobs_state.execute_gc
+    def _execute_maintenance(self, run: Run, cfg: Config, work: Callable[[Run, Config], None]) -> None:
         try:
-            # It records the job's start and result itself, as for the scheduler
-            run.outcome, run.report = execute(cfg, job, by="web", user=run.user, cancel=run.cancel)
-            run.error = run.outcome.get("error") or ""
-        except BaseException as exc:  # pragma: no cover - execute_* catch what the job does
-            logging.getLogger("antigrafa.scheduler").error("job %s failed: %s", job.name, exc or type(exc).__name__)
+            work(run, cfg)
+            run.error = (run.outcome or {}).get("error") or ""
+        except BaseException as exc:  # what fails in a target is in its result: this is the rest
+            log.error("%s %d failed: %s", run.kind, run.id, exc or type(exc).__name__)
             run.error = str(exc) or type(exc).__name__
         finally:
             self._finish(run, None, 0)

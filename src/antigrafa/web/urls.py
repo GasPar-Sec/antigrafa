@@ -22,6 +22,7 @@ urlpatterns = [
     path("api/catalog", views.catalog, name="catalog"),  # every backup of a target, for the Backups page
     path("api/catalog/protect", views.protect, name="protect"),
     path("api/catalog/delete", views.delete, name="delete"),
+    path("api/catalog/gc", views.gc, name="gc"),  # the garbage collection of a target now
     path("api/jobs", views.jobs, name="jobs"),
     path("api/jobs/<str:name>/run", views.run_job, name="run_job"),
 ]

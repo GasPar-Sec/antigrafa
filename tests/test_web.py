@@ -610,6 +610,116 @@ def test_a_prune_or_gc_job_on_an_unknown_target_is_refused_at_once(lab, tmp_path
     assert not lab.manager.status()["busy"] and lab.manager.status()["runs"] == []
 
 
+def test_the_garbage_collection_of_a_target_counted_then_run_from_the_page(lab, tmp_path):
+    from test_cleanup import _backup, _chunks
+
+    from antigrafa import scheduler as sched
+
+    repo = _scheduled(lab, tmp_path)
+    old = _backup(repo, datetime(2026, 11, 1, 22, 30, tzinfo=timezone.utc), guest="2", source="lab", kind="ct")
+    kept = _backup(repo, datetime(2026, 11, 2, 22, 30, tzinfo=timezone.utc), guest="2", source="lab", kind="ct")
+    repo.delete_backup(old)
+    unfinished = repo.root / "lab" / "ct" / "2" / "2026-11-03T22-30-00Z"
+    unfinished.mkdir()
+    before = _chunks(repo)
+    count = lab.manager.start_gc("local", user="bob", dry_run=True)
+    assert count.kind == "gc" and count.job == "" and count.target == "local" and count.guests == []
+    assert count.message == "Dry run: it only counts what it would remove; nothing is removed."
+    _wait(lambda: not count.active)
+    assert count.state == "ok" and _chunks(repo) == before and unfinished.exists()  # nothing removed
+    assert count.outcome["dry_run"] and count.outcome["removed"] == 1 and count.outcome["user"] == "bob"
+    assert count.report[0].startswith("Garbage collection on local: 1 chunk(s) would be removed (")
+    assert count.report[0].endswith(
+        f"), {len(before) - 1} kept for 1 backup(s); 1 unfinished backup(s) would be removed")
+    assert count.report[1:] == ["unfinished backup to remove: lab/ct/2/2026-11-03T22-30-00Z"]
+    run = lab.manager.start_gc("local", user="bob")
+    assert run.message == "" and run.id == count.id + 1
+    _wait(lambda: not run.active)
+    assert run.state == "ok" and run.error == "" and len(_chunks(repo)) == len(before) - 1 and not unfinished.exists()
+    assert run.outcome["removed"] == 1 and not run.outcome["dry_run"]
+    assert run.report[0].startswith("Garbage collection on local: 1 chunk(s) removed")
+    assert run.report[1] == "unfinished backup removed: lab/ct/2/2026-11-03T22-30-00Z"
+    assert run.details()["outcome"] == run.outcome
+    assert [b["path"] for b in lab.manager.backups("local")] == [kept]
+    assert sched.read_job_state(lab.cfg.scheduler.directory, "gc") in (None, {})  # no job: no job state
+    assert [r["kind"] for r in lab.manager.status()["runs"]] == ["gc", "gc"]
+    assert not lab.manager.status()["busy"]
+
+
+def test_the_garbage_collection_from_the_page_needs_a_known_target_and_a_free_lock(lab, tmp_path):
+    from antigrafa.runlock import RunLock
+
+    _scheduled(lab, tmp_path)
+    with pytest.raises(ConfigError, match="choose the destination"):
+        lab.manager.start_gc(None)
+    with pytest.raises(ConfigError, match="unknown target"):
+        lab.manager.start_gc("nope", dry_run=True)
+    lock = RunLock(lab.cfg.scheduler.directory)
+    assert lock.try_acquire({"by": "scheduler", "job": "nightly", "what": "backup"})
+    try:
+        for dry_run in (True, False):  # a count too: it reads what a collection now would
+            with pytest.raises(Busy, match=r"job nightly \(started by the scheduler\) is running"):
+                lab.manager.start_gc("local", dry_run=dry_run)
+    finally:
+        lock.release()
+    assert not lab.manager.status()["busy"] and lab.manager.status()["runs"] == []
+
+
+def test_the_garbage_collection_from_the_page_fails_when_a_backup_cannot_be_read(lab, tmp_path):
+    from test_cleanup import _backup
+
+    repo = _scheduled(lab, tmp_path)
+    path = _backup(repo, datetime(2026, 11, 1, 22, 30, tzinfo=timezone.utc), guest="2", source="lab", kind="ct")
+    (repo.root / path / "scsi0.img.fidx").write_bytes(b"not an index")
+    run = lab.manager.start_gc("local")
+    _wait(lambda: not run.active)
+    assert run.state == "failed" and "stopped, nothing removed" in run.error and run.outcome["state"] == "failed"
+
+
+def test_the_garbage_collection_from_the_page_holds_the_lock_and_can_be_cancelled(lab, tmp_path, monkeypatch):
+    from antigrafa import garbage
+    from antigrafa.runlock import RunLock
+
+    _scheduled(lab, tmp_path)
+    started, go = threading.Event(), threading.Event()
+
+    def held(cfg, targets, *, dry_run=False, cancel=None):
+        started.set()
+        go.wait(10)
+        return [garbage.GcResult(targets[0], cancelled=cancel.is_set())]
+
+    monkeypatch.setattr(garbage, "collect_targets", held)
+    run = lab.manager.start_gc("local", user="bob")
+    assert started.wait(10)
+    holder = RunLock(lab.cfg.scheduler.directory).holder()
+    assert holder["what"] == "gc" and holder["job"] == "" and holder["user"] == "bob"
+    with pytest.raises(Busy, match="a garbage collection is already running: wait for it to end, or cancel it"):
+        lab.manager.start_gc("local", dry_run=True)
+    assert lab.manager.cancel(run.id, "carol")
+    go.set()
+    _wait(lambda: not run.active)
+    assert run.state == "cancelled" and run.cancelled_by == "carol"
+    assert run.report == ["Garbage collection on local: 0 chunk(s) removed (0 B), 0 kept for 0 backup(s) "
+                          "(cancelled before the end)"]
+    assert not lab.manager.status()["busy"]
+
+
+def test_the_garbage_collection_from_the_page_that_breaks_fails_its_run(lab, tmp_path, monkeypatch, caplog):
+    from antigrafa import garbage
+
+    _scheduled(lab, tmp_path)
+
+    def broken(cfg, targets, *, dry_run=False, cancel=None):
+        raise RuntimeError("out of memory")
+
+    monkeypatch.setattr(garbage, "collect_targets", broken)
+    run = lab.manager.start_gc("local")
+    _wait(lambda: not run.active)
+    assert run.state == "failed" and run.error == "out of memory" and run.outcome is None
+    assert f"gc {run.id} failed: out of memory" in caplog.text
+    assert not lab.manager.status()["busy"]
+
+
 def _three(lab, tmp_path):
     """Three backups of the container in the lab target, oldest first."""
     from test_cleanup import _backup
@@ -1056,6 +1166,12 @@ class FakeManager:
             return {"target": target or "local", "backups": names, "size": 1, "warnings": []}
         return {"target": target or "local", "deleted": names, "failed": [], "warnings": []}
 
+    def start_gc(self, target, user="", dry_run=False):
+        if self.error:
+            raise self.error
+        self.collected = getattr(self, "collected", []) + [(target, user, dry_run)]
+        return self.run_obj
+
 
 @pytest.fixture
 def client(web_config):
@@ -1311,6 +1427,26 @@ def test_backups_page_lists_protects_and_deletes(client):
     assert response.status_code == 200 and response.json()["deleted"] == names
     assert client.fake.deleted == [("nas", names, "alice", True), (None, names, "alice", False)]
     assert client.get("/api/catalog/delete").status_code == 405  # never by a simple link
+
+
+def test_backups_page_runs_the_garbage_collection(client):
+    assert client.post("/api/catalog/gc", "{}", content_type="application/json").status_code == 401
+    _login(client)
+    page = client.get("/backups/").content.decode()
+    assert 'id="gc-button"' in page and 'id="gc-count-button"' in page and "/api/catalog/gc" in page
+    for body in ({"target": "nas", "dry_run": True}, {"target": "local"}):
+        response = client.post("/api/catalog/gc", json.dumps(body), content_type="application/json")
+        assert response.status_code == 202 and response.json() == {"run": 7}
+    assert client.fake.collected == [("nas", "alice", True), ("local", "alice", False)]
+    assert client.get("/api/catalog/gc").status_code == 405
+    for body in ({"target": "nas", "dry_run": "yes"}, {"target": 3}):
+        response = client.post("/api/catalog/gc", json.dumps(body), content_type="application/json")
+        assert response.status_code == 400 and response.json()["error"]
+    client.fake.error = Busy("a backup is already running: wait for it to end")
+    response = client.post("/api/catalog/gc", json.dumps({"target": "nas"}), content_type="application/json")
+    assert response.status_code == 409
+    assert response.json() == {"error": "a backup is already running: wait for it to end"}
+    assert len(client.fake.collected) == 2
 
 
 @pytest.mark.parametrize("url, body", [

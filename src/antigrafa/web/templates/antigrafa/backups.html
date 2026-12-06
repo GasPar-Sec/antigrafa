@@ -1,7 +1,8 @@
 {% extends "antigrafa/base.html" %}
 {% comment %}
-The backups of a destination: protect them, or delete them. A deletion takes the run lock: it is refused
-while a backup, a restore or a job runs (here or in the scheduler), and the page says what runs.
+The backups of a destination: protect them, or delete them; and its garbage collection, which frees the space
+of the backups deleted. A deletion or a garbage collection takes the run lock: it is refused while a backup, a
+restore or a job runs (here or in the scheduler), and the page says what runs.
 {% endcomment %}
 {% block title %}Backups · Antigrafa{% endblock %}
 {% block body %}
@@ -41,7 +42,20 @@ while a backup, a restore or a job runs (here or in the scheduler), and the page
     <p class="state-ok" id="catalog-done"></p>
     <p class="muted">A protected backup is never deleted, by hand or by the retention. A backup deleted is removed
       from the destination at once; the space of the chunks no other backup uses is freed by the garbage collection
-      (a gc job, or <code>antigrafa gc</code>).</p>
+      (below, a gc job, or <code>antigrafa gc</code>).</p>
+  </section>
+
+  <section id="gc-box">
+    <h2>Free the space</h2>
+    <p class="muted">The garbage collection of <strong id="gc-target"></strong> reads every backup left on it, then
+      removes the chunks none of them uses: the space of the backups deleted. It also removes the backups a stopped
+      run left unfinished. It reads every backup, which takes a while on a large destination; nothing else runs
+      meanwhile. It is followed on the Backup page, and can be cancelled there.</p>
+    <div class="row">
+      <div style="flex: 0 0 auto;"><button id="gc-count-button" type="button">Count what it would free</button></div>
+      <div style="flex: 0 0 auto;"><button id="gc-button" class="primary" type="button">Run the garbage collection</button></div>
+      <div><p class="error" id="gc-error" style="margin: 0;"></p></div>
+    </div>
   </section>
 </main>
 
@@ -129,6 +143,9 @@ function updateButtons() {
   $("protect-button").disabled = chosen.length === protectedCount;
   $("unprotect-button").disabled = !protectedCount;
   $("delete-button").disabled = busy || !chosen.length || protectedCount > 0;
+  const target = $("catalog-target").value;
+  $("gc-target").textContent = target;
+  $("gc-count-button").disabled = $("gc-button").disabled = busy || !target;
   let text = chosen.length ? `${chosen.length} ticked (${bytes(chosen.reduce((n, b) => n + b.size, 0))})` : "";
   if (protectedCount) text += ` · ${protectedCount} protected: unprotect them to delete them`;
   else if (busy && chosen.length) text += " · deletion waits until the run in progress ends";
@@ -176,7 +193,7 @@ async function deleteTicked() {
     if (!confirm(question)) return;
     const data = await call("{% url 'delete' %}", {method: "POST", body: JSON.stringify(body)});
     $("catalog-done").textContent = `${data.deleted.length} backup(s) deleted. Their space is freed by the next `
-      + "garbage collection.";
+      + "garbage collection (Free the space, below).";
     if (data.failed.length) {
       $("catalog-error").textContent = data.failed.map((f) => `${f.path}: not deleted: ${f.error}`).join("\n");
     }
@@ -184,6 +201,22 @@ async function deleteTicked() {
   } catch (e) {
     $("catalog-error").textContent = e.message;
   } finally {
+    updateButtons();
+  }
+}
+
+// The garbage collection of the destination chosen, followed in the run panel of the Backup page
+async function startGc(dryRun) {
+  const target = $("catalog-target").value;
+  if (!dryRun && !confirm(`Run the garbage collection of ${target} now? The chunks no backup uses any more are `
+    + "removed, which frees their space.")) return;
+  $("gc-error").textContent = "";
+  $("gc-count-button").disabled = $("gc-button").disabled = true;
+  try {
+    const data = await call("{% url 'gc' %}", {method: "POST", body: JSON.stringify({target: target, dry_run: dryRun})});
+    window.location.href = `${RUN_PAGES.gc}?run=${encodeURIComponent(data.run)}`;
+  } catch (e) {
+    $("gc-error").textContent = e.message;
     updateButtons();
   }
 }
@@ -198,10 +231,11 @@ async function watchStatus() {
     let text = "";
     if (active) {
       text = `${KIND_NAMES[active.kind] || active.kind} #${active.id} is running`
-        + `${active.job ? " (job " + active.job + ")" : ""}: backups can be deleted once it has ended.`;
+        + `${active.job ? " (job " + active.job + ")" : ""}: backups can be deleted, and the space freed, once it `
+        + "has ended.";
     } else if (data.external) {
       text = `${data.external.label[0].toUpperCase()}${data.external.label.slice(1)} is running: backups can be `
-        + "deleted once it has ended.";
+        + "deleted, and the space freed, once it has ended.";
     }
     $("other-run-text").replaceChildren(el("span", text));
     if (active) {
@@ -225,6 +259,8 @@ $("check-all").addEventListener("change", tickAll);
 $("protect-button").addEventListener("click", () => setProtected(true));
 $("unprotect-button").addEventListener("click", () => setProtected(false));
 $("delete-button").addEventListener("click", deleteTicked);
+$("gc-count-button").addEventListener("click", () => startGc(true));
+$("gc-button").addEventListener("click", () => startGc(false));
 if ($("catalog-target").options.length) loadCatalog();
 else $("catalog-message").textContent = "No destination configured.";
 watchStatus();
