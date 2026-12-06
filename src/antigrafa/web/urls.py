@@ -23,6 +23,8 @@ urlpatterns = [
     path("api/catalog/protect", views.protect, name="protect"),
     path("api/catalog/delete", views.delete, name="delete"),
     path("api/catalog/gc", views.gc, name="gc"),  # the garbage collection of a target now
+    path("api/catalog/retention", views.retention, name="retention"),  # GET: what the retention would delete
+    path("api/catalog/prune", views.prune, name="prune"),  # POST: apply it, the backups of the preview only
     path("api/jobs", views.jobs, name="jobs"),
     path("api/jobs/<str:name>/run", views.run_job, name="run_job"),
 ]

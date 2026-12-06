@@ -18,7 +18,8 @@ garbage collection), each followed in the run panel.
 
 The backups of a target can be protected, and deleted (under the run lock, refused while
 anything runs), from the Backups page; its garbage collection can be run there too, or
-only counted (``start_gc``), without a gc job.
+only counted (``start_gc``), and its retention applied after a preview
+(``retention_preview``, ``start_prune``), without a gc or prune job.
 
 The jobs run by the scheduler (or ``antigrafa job run``) show among the runs of this
 server, with their progress, results and log, and can be cancelled from here: their
@@ -38,7 +39,7 @@ from typing import Callable
 
 from ..config import Config, ConfigError, load_config
 from ..jobs import BackupRunner, GuestResult
-from .. import cleanup, garbage, liverun
+from .. import cleanup, garbage, liverun, prune
 from .. import scheduler as jobs_state
 from ..liverun import guest_dict, result_dict
 from ..operations import (backup_state, machine_id, new_data_line, open_platform, open_repository, report_lines,
@@ -561,6 +562,57 @@ class BackupManager:
         return self._start_on_target("gc", user, target, work,
                                      message="Dry run: it only counts what it would remove; nothing is removed."
                                      if dry_run else "")
+
+    def retention_preview(self, target: str | None) -> dict:
+        """What the retention of the backup jobs would delete and keep now on ``target``
+        (every enabled backup job with one, as ``antigrafa prune``): per guest, each backup
+        kept with why, each deleted. No lock: nothing is done."""
+        if not target:
+            raise ConfigError("choose the destination")
+        cfg = self.config()
+        scope = prune.jobs_in_scope(cfg)
+        targets = prune.targets_of(cfg, scope, target)
+        outcomes = prune.prune(cfg, scope, targets, by="the web page", dry_run=True)
+        guests = [g for o in outcomes for g in o.guests]
+        remove = [b for g in guests for b in g.remove]
+        return {
+            "target": cfg.target(target).name,
+            "jobs": [j.name for j in scope if prune.job_target(cfg, j) == target],
+            "guests": [{"label": g.label, "jobs": g.jobs,
+                        "keep": [{"path": b.path, "time": b.time.isoformat(), "why": why} for b, why in g.keep],
+                        "remove": [{"path": b.path, "time": b.time.isoformat(), "size": b.size} for b in g.remove]}
+                       for g in guests],
+            "delete": len(remove),
+            "size": sum(b.size for b in remove),
+            "kept": sum(len(g.keep) for g in guests),
+            "error": "; ".join(o.error for o in outcomes if o.error),
+        }
+
+    def start_prune(self, target: str | None, backups: list[str], user: str = "") -> Run:
+        """Apply the retention on ``target`` now, followed like a backup: planned again under
+        the run lock, it deletes only ``backups`` (those of the preview the user confirmed);
+        one due since the preview is kept until the next time."""
+        if not target:
+            raise ConfigError("choose the destination")
+        if not backups:
+            raise ConfigError("the preview deletes nothing: nothing to apply")
+        only = set(backups)
+
+        def work(run: Run, cfg: Config) -> None:
+            scope = prune.jobs_in_scope(cfg)
+            outcomes = prune.prune(cfg, scope, prune.targets_of(cfg, scope, target), by="the web page",
+                                   user=run.user, cancel=run.cancel, only=only)
+            done = prune.summary(outcomes)
+            error = done.pop("error")
+            state = "cancelled" if run.cancel.is_set() else "failed" if error else "ok"
+            run.outcome = {"kind": "prune", "started": run.started.isoformat(), "finished": _now().isoformat(),
+                           "state": state, "by": "web", "user": run.user, **done, "error": error}
+            run.report = prune.report_lines(outcomes)
+            later = sum(1 for o in outcomes for g in o.guests for _, why in g.keep if why == prune.NOT_PREVIEWED)
+            if later:
+                run.report.append(f"{later} backup(s) due since the preview kept: deleted next time")
+
+        return self._start_on_target("prune", user, target, work)
 
     def _start_on_target(self, kind: str, user: str, target: str, work: Callable[[Run, Config], None], *,
                          job: str = "", message: str = "") -> Run:

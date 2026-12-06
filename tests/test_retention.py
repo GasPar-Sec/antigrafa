@@ -316,6 +316,19 @@ def test_a_disabled_job_is_not_run_but_its_retention_counts(lab):
     assert len(_left(lab.repos["nas"], "101")) == 10  # only old covers it: not pruned
 
 
+def test_only_the_backups_of_the_preview_are_deleted(lab):
+    lab.cfg.jobs = {"n": _job("n", target="nas", all=False, guests=["100"], keep_last=3)}
+    [preview] = prune.prune(lab.cfg, [lab.cfg.jobs["n"]], ["nas"], by="t", now=lab.now, dry_run=True)
+    previewed = {b.path for b in preview.remove[1:]}  # the newest of them was not in the preview
+    [o] = prune.prune(lab.cfg, [lab.cfg.jobs["n"]], ["nas"], by="t", now=lab.now, only=previewed)
+    assert _days(lab.repos["nas"], "100") == [7, 8, 9, 10] and len(o.result.deleted) == 6
+    [plan] = o.guests
+    assert plan.keep[-1] == (preview.remove[0], prune.NOT_PREVIEWED) and o.kept == 4
+    assert [b.time for b, _ in plan.keep] == sorted((b.time for b, _ in plan.keep), reverse=True)
+    [o] = prune.prune(lab.cfg, [lab.cfg.jobs["n"]], ["nas"], by="t", now=lab.now, only=set())
+    assert o.result.deleted == [] and _days(lab.repos["nas"], "100") == [7, 8, 9, 10]
+
+
 def test_a_dry_run_deletes_nothing(lab):
     lab.cfg.jobs = {"n": _job("n", target="nas", keep_last=1)}
     outcomes = prune.prune(lab.cfg, [lab.cfg.jobs["n"]], ["nas"], by="t", dry_run=True, now=lab.now)

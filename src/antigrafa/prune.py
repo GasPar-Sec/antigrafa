@@ -29,6 +29,8 @@ from .targets import TargetUnavailable
 
 log = logging.getLogger(__name__)
 
+NOT_PREVIEWED = "due since the preview: deleted next time"
+
 
 @dataclass
 class GuestPlan:
@@ -133,9 +135,12 @@ def prune(
     cancel: threading.Event | None = None,
     now: datetime | None = None,
     tz: tzinfo | None = None,
+    only: set[str] | None = None,
 ) -> list[TargetOutcome]:
     """Apply the retention of ``scope`` to ``targets``; a target that fails does not stop
-    the others. Not a dry run: the caller holds the run lock."""
+    the others. Not a dry run: the caller holds the run lock. ``only``: the paths of the
+    backups that may be deleted (those of a preview the user confirmed); one the
+    retention would delete now but is not among them is kept, until the next time."""
     now = now or datetime.now(timezone.utc)
     outcomes = []
     for name in targets:
@@ -147,6 +152,12 @@ def prune(
         try:
             repo = open_repository(cfg, name, claim=not dry_run)
             outcome.guests = plan_target(cfg, name, scope, list_backups(repo), now, tz)
+            if only is not None:
+                for plan in outcome.guests:
+                    later = [b for b in plan.remove if b.path not in only]
+                    plan.remove = [b for b in plan.remove if b.path in only]
+                    plan.keep += [(b, NOT_PREVIEWED) for b in later]
+                    plan.keep.sort(key=lambda kept: kept[0].time, reverse=True)
             if not dry_run:
                 outcome.result = delete_backups(repo, outcome.remove, by=by, user=user, cancel=cancel)
                 done = len(outcome.result.deleted) + len(outcome.result.failed)
