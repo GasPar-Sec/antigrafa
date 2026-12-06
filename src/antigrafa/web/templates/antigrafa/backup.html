@@ -38,7 +38,7 @@
     <p id="scheduler-state" class="muted"></p>
     <p class="muted" id="jobs-message">Loading jobs…</p>
     <table id="jobs" class="hidden">
-      <thead><tr><th>Job</th><th>What</th><th>When</th><th>Next run</th><th>Last run</th><th></th></tr></thead>
+      <thead><tr><th>Job</th><th>What</th><th>Retention</th><th>When</th><th>Next run</th><th>Last run</th><th></th></tr></thead>
       <tbody></tbody>
     </table>
     <p class="error" id="jobs-error"></p>
@@ -158,11 +158,11 @@ async function loadJobs() {
       const button = el("button", "Run now");
       button.type = "button";
       button.disabled = busy;
-      button.addEventListener("click", () => runJob(j.name, button));
+      button.addEventListener("click", () => runJob(j, button));
       const action = el("td");
       action.append(button);
       const running = data.scheduler.running === j.name;
-      tr.append(name, el("td", j.what), el("td", j.schedule),
+      tr.append(name, el("td", j.what), retentionCell(j), el("td", j.schedule),
         el("td", running ? "running now" : j.next ? time(j.next) : "—"), lastRun(j.last), action);
       tbody.append(tr);
     }
@@ -176,8 +176,26 @@ async function loadJobs() {
   }
 }
 
-async function runJob(name, button) {
-  if (!confirm(`Run job ${name} now?`)) return;
+// What a backup job keeps; a prune or gc job has none of its own
+function retentionCell(j) {
+  if (j.type !== "backup") return el("td", "—", "muted");
+  if (!j.retention) return el("td", "every backup kept", "muted");
+  const cell = el("td", j.retention);
+  cell.append(el("div", j.prune_after ? "applied after each run" : "applied by a prune job", "muted"));
+  return cell;
+}
+
+const RUN_QUESTIONS = {
+  prune: (name) => `Apply the retention now (job ${name})? The backups the retention of the backup jobs `
+    + "does not keep are deleted (never a protected one, nor the latest of a guest).",
+  gc: (name) => `Run the garbage collection now (job ${name})? The chunks no backup uses any more are `
+    + "removed, which frees their space.",
+};
+
+async function runJob(job, button) {
+  const name = job.name;
+  const question = RUN_QUESTIONS[job.type] ? RUN_QUESTIONS[job.type](name) : `Run job ${name} now?`;
+  if (!confirm(question)) return;
   $("jobs-error").textContent = "";
   button.disabled = true;
   try {

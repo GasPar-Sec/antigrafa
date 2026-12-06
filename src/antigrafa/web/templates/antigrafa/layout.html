@@ -1,8 +1,8 @@
 {% extends "antigrafa/base.html" %}
 {% comment %}
 The pages of the interface (backup, restore): the header with the tabs, the page's own form, then the
-run panel and the list of the page's runs. One run at a time for the whole server: the other page's
-running run is pointed to, not shown.
+run panel and the list of the page's runs (the Backup page: the backups, and the prune and gc jobs).
+One run at a time for the whole server: the other page's running run is pointed to, not shown.
 {% endcomment %}
 {% block body %}
 {% include "antigrafa/header.html" %}
@@ -36,7 +36,7 @@ running run is pointed to, not shown.
   </section>
 
   <section>
-    <h2>{% if page == "restore" %}Recent restores{% else %}Recent backups{% endif %}</h2>
+    <h2>{% if page == "restore" %}Recent restores{% else %}Recent backups, retention and garbage collection{% endif %}</h2>
     <p class="muted" id="runs-empty">None since the server started.</p>
     <table id="runs" class="hidden">
       <thead><tr><th>#</th><th>Started</th><th>By</th><th>{% if page == "restore" %}From → to{% else %}Source → destination{% endif %}</th><th>Guests</th><th>State</th></tr></thead>
@@ -48,7 +48,8 @@ running run is pointed to, not shown.
 {% include "antigrafa/helpers.html" %}
 <script>
 "use strict";
-const PAGE = "{{ page }}";  // the kind of runs this page shows: backup or restore
+const PAGE = "{{ page }}";  // backup or restore
+const PAGE_KINDS = PAGE === "restore" ? ["restore"] : ["backup", ...MAINTENANCE];  // the runs this page shows
 const PAGES = RUN_PAGES;
 let selectedRun = null;   // run shown; null: the most recent one of this page
 let scrollToRun = false;  // opened from a link to one run: scroll to it once it is shown
@@ -69,7 +70,7 @@ function showProgress(run) {
   const box = $("progress");
   box.replaceChildren();
   const p = run.progress;
-  if (!p) return;
+  if (!p || MAINTENANCE.includes(run.kind)) return;  // a prune or gc job: its log says where it is
   const name = run.kind === "restore" ? "Restore" : `${run.guests_done}/${run.guests_total} guests`;
   const overall = progressLine(name, p, "overall");
   overall.querySelector(".numbers").textContent += `  ·  ${duration(p.elapsed)}`
@@ -101,13 +102,15 @@ function showRun(run) {
   if (!run) return;
   if (shownRun !== run.id) { shownRun = run.id; logTotal = 0; $("log").textContent = ""; }
   const restoring = run.kind === "restore";
-  $("run-kind").textContent = restoring ? "Restore" : "Backup";
+  $("run-kind").textContent = KIND_NAMES[run.kind] || run.kind;
   $("run-id").textContent = `#${run.id}`;
   $("run-state").textContent = run.state;
   $("run-state").className = `badge state-${run.state}`;
   let info = `${run.job ? "job " + run.job + " · " : ""}${run.source} → ${run.target}`
     + ` · started ${time(run.started)} by ${run.user}`;
-  if (restoring) {
+  if (MAINTENANCE.includes(run.kind)) {
+    info = `${run.job ? "job " + run.job + " · " : ""}on ${run.target} · started ${time(run.started)} by ${run.user}`;
+  } else if (restoring) {
     const r = run.restore, g = run.guests[0] || {};
     const how = {new: "new guest", overwrite: "replacing the guest", "disk-only": "disks added as unused"}[r.mode] || r.mode;
     info = `${run.backup} (${run.target}) → ${(g.kind || "").toUpperCase()} ${r.guest_id} on ${g.host || "?"}`
@@ -143,10 +146,12 @@ function showRuns(runs) {
     tr.style.cursor = "pointer";
     tr.addEventListener("click", () => { selectedRun = r.id; refresh(); });
     const restoring = r.kind === "restore";
-    const guests = restoring ? r.guest
+    const maintenance = MAINTENANCE.includes(r.kind);
+    const guests = restoring ? r.guest : maintenance ? KIND_NAMES[r.kind]
       : `${r.guests_done}/${r.guests_total}` + (r.guests_failed ? ` (${r.guests_failed} failed)` : "");
+    const where = restoring ? `${r.target} → ${r.source}` : maintenance ? r.target : `${r.source} → ${r.target}`;
     tr.append(el("td", `#${r.id}`), el("td", time(r.started)), el("td", r.user),
-      el("td", (restoring ? `${r.target} → ${r.source}` : `${r.source} → ${r.target}`) + (r.job ? ` (job ${r.job})` : "")),
+      el("td", where + (r.job ? ` (job ${r.job})` : "")),
       el("td", guests), el("td", r.state, `state-${r.state}`));
     tbody.append(tr);
   }
@@ -156,7 +161,7 @@ function showRuns(runs) {
 
 // The run of the other page, or of the scheduler, that keeps this one from starting
 function showOtherRun(active, external) {
-  const other = active && active.kind !== PAGE ? active : null;
+  const other = active && !PAGE_KINDS.includes(active.kind) ? active : null;
   // A job of the scheduler is in the runs list, followed like the others: no banner for it
   const elsewhere = external && !(active && external.run === active.id) ? external : null;
   $("other-run").classList.toggle("hidden", !other && !elsewhere);
@@ -168,7 +173,7 @@ function showOtherRun(active, external) {
     }
     return;
   }
-  const what = other.kind === "restore" ? "Restore" : "Backup";
+  const what = KIND_NAMES[other.kind] || other.kind;
   const text = $("other-run-text");
   text.replaceChildren(
     el("span", `${what} #${other.id} is running (${other.job ? "job " + other.job + ", " : ""}started by ${other.user}): `
@@ -183,7 +188,7 @@ async function refresh() {
   clearTimeout(timer);
   let active = false;
   try {
-    const params = new URLSearchParams({kind: PAGE});
+    const params = new URLSearchParams({kind: PAGE_KINDS.join(",")});
     if (selectedRun !== null) params.set("run", selectedRun);
     const target = selectedRun !== null ? selectedRun : shownRun;
     if (target !== null && target === shownRun) params.set("logs_after", logTotal);
@@ -212,8 +217,11 @@ async function refresh() {
 
 async function cancelRun() {
   const id = $("cancel-button").dataset.run;
-  const question = $("cancel-button").dataset.kind === "restore"
+  const kind = $("cancel-button").dataset.kind;
+  const question = kind === "restore"
     ? `Cancel restore #${id}? What it created is removed and the guest unlocked (a guest it already stopped stays stopped).`
+    : MAINTENANCE.includes(kind)
+    ? `Cancel ${KIND_NAMES[kind].toLowerCase()} #${id}? What it already removed stays removed; it stops there.`
     : `Cancel backup #${id}? The snapshots are deleted and the unfinished backups removed.`;
   if (!confirm(question)) return;
   try {

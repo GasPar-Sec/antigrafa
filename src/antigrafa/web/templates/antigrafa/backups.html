@@ -1,0 +1,268 @@
+{% extends "antigrafa/base.html" %}
+{% comment %}
+The backups of a destination: protect them, or delete them; and its garbage collection, which frees the space
+of the backups deleted. A deletion or a garbage collection takes the run lock: it is refused while a backup, a
+restore or a job runs (here or in the scheduler), and the page says what runs.
+{% endcomment %}
+{% block title %}Backups · Antigrafa{% endblock %}
+{% block body %}
+{% include "antigrafa/header.html" %}
+<main>
+  {% if config_error %}<section><p class="error">Configuration: {{ config_error }}</p></section>{% endif %}
+  <section id="other-run" class="hidden"><p id="other-run-text" style="margin: 0;"></p></section>
+
+  <section id="catalog">
+    <h2>Backups</h2>
+    <div class="row">
+      <div>
+        <label for="catalog-target">Destination</label>
+        <select id="catalog-target">{% for name in choices.targets %}<option>{{ name }}</option>{% endfor %}</select>
+      </div>
+      <div>
+        <label for="catalog-filter">Filter</label>
+        <input type="text" id="catalog-filter" placeholder="ID, name, source, node or protected" autocomplete="off">
+      </div>
+      <div style="flex: 0 0 auto;"><button id="load-catalog" type="button">Reload backups</button></div>
+    </div>
+    <p class="muted" id="catalog-message">Loading backups…</p>
+    <div class="table-box">
+      <table id="catalog-table" class="hidden">
+        <thead><tr><th><input type="checkbox" id="check-all" aria-label="Tick every backup shown"></th><th>Guest</th>
+          <th>Source</th><th>Node</th><th>Backed up</th><th>Size</th><th>State</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="row">
+      <div style="flex: 0 0 auto;"><button id="protect-button" type="button">Protect</button></div>
+      <div style="flex: 0 0 auto;"><button id="unprotect-button" type="button">Unprotect</button></div>
+      <div style="flex: 0 0 auto;"><button id="delete-button" class="danger" type="button">Delete</button></div>
+      <div><p class="muted" id="ticked" style="margin: 0;"></p></div>
+    </div>
+    <p class="error" id="catalog-error"></p>
+    <p class="state-ok" id="catalog-done"></p>
+    <p class="muted">A protected backup is never deleted, by hand or by the retention. A backup deleted is removed
+      from the destination at once; the space of the chunks no other backup uses is freed by the garbage collection
+      (below, a gc job, or <code>antigrafa gc</code>).</p>
+  </section>
+
+  <section id="gc-box">
+    <h2>Free the space</h2>
+    <p class="muted">The garbage collection of <strong id="gc-target"></strong> reads every backup left on it, then
+      removes the chunks none of them uses: the space of the backups deleted. It also removes the backups a stopped
+      run left unfinished. It reads every backup, which takes a while on a large destination; nothing else runs
+      meanwhile. It is followed on the Backup page, and can be cancelled there.</p>
+    <div class="row">
+      <div style="flex: 0 0 auto;"><button id="gc-count-button" type="button">Count what it would free</button></div>
+      <div style="flex: 0 0 auto;"><button id="gc-button" class="primary" type="button">Run the garbage collection</button></div>
+      <div><p class="error" id="gc-error" style="margin: 0;"></p></div>
+    </div>
+  </section>
+</main>
+
+{% include "antigrafa/helpers.html" %}
+<script>
+"use strict";
+
+const MAX_ROWS = 300;  // backups listed at once: the filter narrows them
+let catalog = [];
+let ticked = new Set();  // paths
+let busy = false;        // something runs: no deletion
+let statusTimer = null;
+
+function guestName(b) { return `${b.kind.toUpperCase()} ${b.id}${b.name ? " (" + b.name + ")" : ""}`; }
+
+async function loadCatalog() {
+  ticked = new Set();
+  $("catalog-table").classList.add("hidden");
+  $("catalog-message").textContent = "Loading backups…";
+  $("catalog-message").className = "muted";
+  try {
+    const data = await call(`{% url 'catalog' %}?target=${encodeURIComponent($("catalog-target").value)}`);
+    catalog = data.backups;
+    showCatalog();
+  } catch (e) {
+    catalog = [];
+    $("catalog-message").textContent = e.message;
+    $("catalog-message").className = "error";
+    updateButtons();
+  }
+}
+
+function shownBackups() {
+  const words = $("catalog-filter").value.toLowerCase().split(/\s+/).filter(Boolean);
+  return catalog.filter((b) => {
+    const text = `${b.kind} ${b.id} ${b.name} ${b.source} ${b.host} ${b.path} ${b.uuid}`
+      + `${b.protected ? " protected" : ""}${b.unreadable ? " unreadable" : ""}`;
+    return words.every((w) => text.toLowerCase().includes(w));
+  }).slice(0, MAX_ROWS);
+}
+
+function stateCell(b) {
+  const cell = el("td");
+  if (b.protected) cell.append(el("span", "protected", "badge state-ok"), " ");
+  if (b.unreadable) cell.append(el("span", `unreadable: ${b.unreadable}`, "state-failed"), " ");
+  if (b.latest) cell.append(el("span", "latest of this guest", "muted"));
+  return cell;
+}
+
+function showCatalog() {
+  const shown = shownBackups();
+  const tbody = $("catalog-table").querySelector("tbody");
+  tbody.replaceChildren();
+  for (const b of shown) {
+    const tr = el("tr");
+    const box = el("input");
+    box.type = "checkbox";
+    box.checked = ticked.has(b.path);
+    box.setAttribute("aria-label", b.path);
+    box.addEventListener("change", () => {
+      if (box.checked) ticked.add(b.path); else ticked.delete(b.path);
+      updateButtons();
+    });
+    const cell = el("td");
+    cell.append(box);
+    tr.append(cell, el("td", guestName(b)), el("td", b.source), el("td", b.host), el("td", time(b.time)),
+      el("td", b.unreadable ? "?" : bytes(b.size)), stateCell(b));
+    tbody.append(tr);
+  }
+  let message = "";
+  if (!catalog.length) message = "No backup on this destination.";
+  else if (!shown.length) message = "No backup matches the filter.";
+  $("catalog-message").textContent = message;
+  $("catalog-message").className = "muted";
+  $("catalog-table").classList.toggle("hidden", !shown.length);
+  $("check-all").checked = shown.length > 0 && shown.every((b) => ticked.has(b.path));
+  updateButtons();
+}
+
+function tickedBackups() { return catalog.filter((b) => ticked.has(b.path)); }
+
+function updateButtons() {
+  const chosen = tickedBackups();
+  const protectedCount = chosen.filter((b) => b.protected).length;
+  $("protect-button").disabled = chosen.length === protectedCount;
+  $("unprotect-button").disabled = !protectedCount;
+  $("delete-button").disabled = busy || !chosen.length || protectedCount > 0;
+  const target = $("catalog-target").value;
+  $("gc-target").textContent = target;
+  $("gc-count-button").disabled = $("gc-button").disabled = busy || !target;
+  let text = chosen.length ? `${chosen.length} ticked (${bytes(chosen.reduce((n, b) => n + b.size, 0))})` : "";
+  if (protectedCount) text += ` · ${protectedCount} protected: unprotect them to delete them`;
+  else if (busy && chosen.length) text += " · deletion waits until the run in progress ends";
+  $("ticked").textContent = text;
+}
+
+function tickAll() {
+  for (const b of shownBackups()) {
+    if ($("check-all").checked) ticked.add(b.path); else ticked.delete(b.path);
+  }
+  showCatalog();
+}
+
+async function setProtected(protect) {
+  const chosen = tickedBackups().filter((b) => b.protected !== protect);
+  if (!chosen.length) return;
+  $("catalog-error").textContent = "";
+  $("catalog-done").textContent = "";
+  try {
+    const data = await call("{% url 'protect' %}", {method: "POST", body: JSON.stringify({
+      target: $("catalog-target").value, backups: chosen.map((b) => b.path), protected: protect})});
+    $("catalog-done").textContent = `${data.changed.length} backup(s) ${protect ? "protected" : "no longer protected"}.`;
+  } catch (e) {
+    $("catalog-error").textContent = e.message;
+  }
+  const keep = ticked;
+  await loadCatalog();
+  ticked = new Set(catalog.filter((b) => keep.has(b.path)).map((b) => b.path));
+  showCatalog();
+}
+
+async function deleteTicked() {
+  const chosen = tickedBackups();
+  if (!chosen.length) return;
+  const target = $("catalog-target").value;
+  const body = {target: target, backups: chosen.map((b) => b.path)};
+  $("catalog-error").textContent = "";
+  $("catalog-done").textContent = "";
+  $("delete-button").disabled = true;
+  try {
+    // First what it would do: what it changes for the next backups is in the question
+    const plan = await call("{% url 'delete' %}", {method: "POST", body: JSON.stringify({...body, dry_run: true})});
+    let question = `Delete these ${plan.backups.length} backup(s) from ${plan.target}? This cannot be undone.`;
+    if (plan.warnings.length) question += "\n\n" + plan.warnings.join("\n");
+    if (!confirm(question)) return;
+    const data = await call("{% url 'delete' %}", {method: "POST", body: JSON.stringify(body)});
+    $("catalog-done").textContent = `${data.deleted.length} backup(s) deleted. Their space is freed by the next `
+      + "garbage collection (Free the space, below).";
+    if (data.failed.length) {
+      $("catalog-error").textContent = data.failed.map((f) => `${f.path}: not deleted: ${f.error}`).join("\n");
+    }
+    await loadCatalog();
+  } catch (e) {
+    $("catalog-error").textContent = e.message;
+  } finally {
+    updateButtons();
+  }
+}
+
+// The garbage collection of the destination chosen, followed in the run panel of the Backup page
+async function startGc(dryRun) {
+  const target = $("catalog-target").value;
+  if (!dryRun && !confirm(`Run the garbage collection of ${target} now? The chunks no backup uses any more are `
+    + "removed, which frees their space.")) return;
+  $("gc-error").textContent = "";
+  $("gc-count-button").disabled = $("gc-button").disabled = true;
+  try {
+    const data = await call("{% url 'gc' %}", {method: "POST", body: JSON.stringify({target: target, dry_run: dryRun})});
+    window.location.href = `${RUN_PAGES.gc}?run=${encodeURIComponent(data.run)}`;
+  } catch (e) {
+    $("gc-error").textContent = e.message;
+    updateButtons();
+  }
+}
+
+// What runs, here or in the scheduler: a deletion waits until it ends
+async function watchStatus() {
+  clearTimeout(statusTimer);
+  try {
+    const data = await call("{% url 'status' %}");
+    busy = data.busy;
+    const active = data.active;
+    let text = "";
+    if (active) {
+      text = `${KIND_NAMES[active.kind] || active.kind} #${active.id} is running`
+        + `${active.job ? " (job " + active.job + ")" : ""}: backups can be deleted, and the space freed, once it `
+        + "has ended.";
+    } else if (data.external) {
+      text = `${data.external.label[0].toUpperCase()}${data.external.label.slice(1)} is running: backups can be `
+        + "deleted, and the space freed, once it has ended.";
+    }
+    $("other-run-text").replaceChildren(el("span", text));
+    if (active) {
+      const link = el("a", ` See #${active.id}`);
+      link.href = `${RUN_PAGES[active.kind] || RUN_PAGES.backup}?run=${encodeURIComponent(active.id)}`;
+      $("other-run-text").append(link);
+    }
+    $("other-run").classList.toggle("hidden", !text);
+  } catch (e) {
+    $("catalog-error").textContent = e.message;
+  } finally {
+    updateButtons();
+    statusTimer = setTimeout(watchStatus, busy ? 2000 : 5000);
+  }
+}
+
+$("catalog-target").addEventListener("change", loadCatalog);
+$("load-catalog").addEventListener("click", loadCatalog);
+$("catalog-filter").addEventListener("input", showCatalog);
+$("check-all").addEventListener("change", tickAll);
+$("protect-button").addEventListener("click", () => setProtected(true));
+$("unprotect-button").addEventListener("click", () => setProtected(false));
+$("delete-button").addEventListener("click", deleteTicked);
+$("gc-count-button").addEventListener("click", () => startGc(true));
+$("gc-button").addEventListener("click", () => startGc(false));
+if ($("catalog-target").options.length) loadCatalog();
+else $("catalog-message").textContent = "No destination configured.";
+watchStatus();
+</script>
+{% endblock %}
