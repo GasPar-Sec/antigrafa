@@ -19,6 +19,7 @@ from antigrafa import cli, garbage
 from antigrafa import scheduler as sched
 from antigrafa.config import Config, ConfigError, JobConfig, SchedulerConfig, Tuning, load_config
 from antigrafa.index import read_dynamic_index, read_index
+from antigrafa.progress import Progress
 from antigrafa.restore import disk_digests
 from antigrafa.runlock import RunLock
 from antigrafa.targets import INSTANCE_FILE, TRASH_DIR, Repository, TargetConfig
@@ -45,6 +46,21 @@ def _used(repo):
         for disk in manifest["disks"]:
             used.update(d.hex() for d in disk_digests(repo.store, repo.root / path, disk)[0])
     return used
+
+
+CHUNK_SIZE = 64 * 1024  # as test_cleanup._backup writes them (test_cli.CHUNK)
+
+
+def _digests(repo, path):
+    return read_index(repo.root / path / "scsi0.img.fidx")[2]
+
+
+def _add_chunk(repo, path, digest):
+    """One more chunk in the disk of a backup."""
+    from antigrafa.index import write_index
+
+    digests = _digests(repo, path) + [digest]
+    write_index(repo.root / path / "scsi0.img.fidx", len(digests) * CHUNK_SIZE, CHUNK_SIZE, digests)
 
 
 def _whole(repo):
@@ -106,6 +122,195 @@ def test_a_container_backed_up_file_by_file_keeps_its_catalog_and_files(tmp_path
     assert result.removed > 0 and set(_chunks(repo)) == _used(repo)
     assert {d.hex() for _, d in catalog} <= set(_chunks(repo))  # the catalog's own chunks
     assert _whole(repo)
+
+
+# --------------------------------------------------------------------------- the space of a deletion
+
+
+def _listed(repo, *paths):
+    from antigrafa.cleanup import list_backups
+
+    return [b for b in list_backups(repo) if b.path in paths]
+
+
+def test_deleting_with_free_removes_only_the_chunks_no_other_backup_uses(repo, caplog):
+    caplog.set_level(logging.INFO)
+    orphan = _unused_chunk(repo)  # a chunk a garbage collection would remove: not a candidate
+    old, mine = _backup(repo, T0, guest="101"), _backup(repo, T0 + DAY, guest="101")
+    shared = repo.store.insert(os.urandom(CHUNK_SIZE))  # used by mine and by a backup kept
+    _add_chunk(repo, mine, shared)
+    kept = _backup(repo, T0, guest="102")
+    _add_chunk(repo, kept, shared)
+    before = set(_chunks(repo))
+    deleted, freed = garbage.delete_and_free(repo, _listed(repo, old, mine), by="the command line", user="alice")
+    assert [b.path for b in deleted.deleted] == [old, mine] and not deleted.failed
+    assert freed.candidates == 4 and freed.removed == 2 and freed.still_used == 2 and freed.removed_bytes > 0
+    gone = before - set(_chunks(repo))
+    assert len(gone) == 2 and shared.hex() not in gone and set(orphan) - set(_chunks(repo)) == set()
+    assert _whole(repo) and not freed.error and not freed.unknown
+    line = garbage.free_line(freed)
+    assert line.startswith("Space freed on nas: 2 chunk(s) removed (") and line.endswith(
+        "), 2 still used by other backups")
+    assert line in caplog.text and f"backup {old} deleted (VM 101 (web), by the command line, alice)" in caplog.text
+
+
+def test_deleting_with_free_counts_first_in_a_dry_run(repo):
+    old, kept = _backup(repo, T0), _backup(repo, T0 + DAY)
+    before = _chunks(repo)
+    deleted, freed = garbage.delete_and_free(repo, _listed(repo, old), by="t", dry_run=True)
+    assert deleted is None and freed.candidates == 2 and freed.removed == 1 and freed.still_used == 1
+    assert _chunks(repo) == before and len(repo.list_snapshots()) == 2  # nothing done
+    assert "1 chunk(s) would be removed" in garbage.free_line(freed, dry_run=True)
+    _, done = garbage.delete_and_free(repo, _listed(repo, old), by="t")
+    assert (done.removed, done.removed_bytes) == (freed.removed, freed.removed_bytes)
+
+
+def test_the_last_backup_deleted_with_free_takes_every_chunk(repo):
+    _, freed = garbage.delete_and_free(repo, _listed(repo, _backup(repo, T0)), by="t")
+    assert freed.removed == 2 and _chunks(repo) == []
+
+
+def test_a_backup_left_that_cannot_be_read_keeps_every_chunk(repo, caplog):
+    old = _backup(repo, T0)
+    broken = _backup(repo, T0, guest="102")
+    (repo.root / broken / "manifest.json").write_bytes(b"{")
+    before = _chunks(repo)
+    deleted, freed = garbage.delete_and_free(repo, _listed(repo, old), by="t")
+    assert [b.path for b in deleted.deleted] == [old] and _chunks(repo) == before  # deleted, nothing freed
+    assert freed.removed == 0 and freed.error.startswith(
+        f"no chunk removed, a backup left cannot be read: {broken}: manifest unreadable")
+    assert garbage.free_line(freed) == f"Space on nas not freed: {freed.error}"
+    assert freed.error in caplog.text
+
+
+def test_the_chunks_of_an_unreadable_backup_deleted_are_left_to_a_garbage_collection(repo, caplog):
+    broken, old = _backup(repo, T0, guest="102"), _backup(repo, T0)
+    (repo.root / broken / "scsi0.img.fidx").write_bytes(b"not an index")
+    chosen = _listed(repo, broken, old)
+    deleted, freed = garbage.delete_and_free(repo, chosen, by="t")
+    assert len(deleted.deleted) == 2 and freed.unknown == [broken] and freed.candidates == 2
+    assert freed.removed == 2  # old's chunks (the zero chunk too: no backup is left)
+    assert len(_chunks(repo)) == 1 and garbage.collect(repo).removed == 1  # broken's own chunk, unknown until then
+    assert "the chunks of 1 unreadable backup(s) are left to a garbage collection" in garbage.free_line(freed)
+    assert f"chunks of {broken} unknown, left to a garbage collection" in caplog.text
+
+
+def test_a_backup_not_deleted_frees_nothing_of_its_own(repo, monkeypatch):
+    first, second = _backup(repo, T0), _backup(repo, T0, guest="101")
+    real = Repository.delete_backup
+
+    def refused(self, name):
+        if name == second:
+            raise PermissionError(13, "Access is denied")
+        real(self, name)
+
+    monkeypatch.setattr(Repository, "delete_backup", refused)
+    deleted, freed = garbage.delete_and_free(repo, _listed(repo, first, second), by="t")
+    assert [b.path for b, _ in deleted.failed] == [second]
+    assert freed.candidates == 2 and freed.removed == 1 and _whole(repo)  # first's own chunk only
+
+
+def test_a_deletion_cancelled_frees_nothing(repo):
+    old = _backup(repo, T0)
+    cancel = threading.Event()
+    cancel.set()
+    before = _chunks(repo)
+    deleted, freed = garbage.delete_and_free(repo, _listed(repo, old), by="t", cancel=cancel)
+    assert deleted.deleted == [] and _chunks(repo) == before
+    assert freed.error == "cancelled: the space is freed by the next garbage collection"
+
+
+def test_a_chunk_freed_that_cannot_be_removed_or_is_gone(repo, monkeypatch, caplog):
+    old = _backup(repo, T0)
+    [own] = [d for d in _digests(repo, old) if d != repo.store.insert(bytes(CHUNK_SIZE))]
+    zero = repo.store.insert(bytes(CHUNK_SIZE))
+    real = Path.unlink
+
+    def unlink(self, missing_ok=False):
+        if self.name == own.hex():
+            raise PermissionError(13, "Access is denied")
+        real(self, missing_ok=missing_ok)
+
+    repo.store.path_for(zero).unlink()  # gone meanwhile: not an error
+    monkeypatch.setattr(Path, "unlink", unlink)
+    _, freed = garbage.delete_and_free(repo, _listed(repo, old), by="t")
+    assert freed.failed == 1 and freed.removed == 0 and freed.still_used == 1
+    assert "1 chunk(s) could not be removed" in garbage.free_line(freed)
+    assert f"chunk {own.hex()} not removed" in caplog.text
+
+
+def test_deleting_a_container_backed_up_file_by_file_frees_what_a_collection_would(tmp_path, tree, clock):
+    from antigrafa.cleanup import list_backups
+
+    repo = Repository(TargetConfig(name="t", path=str(tmp_path / "repo")))
+    repo.open()
+    _files_backup(repo, TreeDisk(tree))
+    (tree / "var" / "lib" / "db.bin").write_bytes(os.urandom(300_000))
+    _files_backup(repo, TreeDisk(tree))
+    first = list_backups(repo)[0]
+    _, counted = garbage.delete_and_free(repo, [first], by="t", dry_run=True)
+    _, freed = garbage.delete_and_free(repo, [first], by="t")
+    assert freed.removed == counted.removed > 0 and set(_chunks(repo)) == _used(repo) and _whole(repo)
+    assert garbage.collect(repo).removed == 0  # nothing left for a garbage collection
+
+
+# --------------------------------------------------------------------------- its progress
+
+
+class Phases(Progress):
+    """A progress that records each task with the total announced when it started."""
+
+    def __init__(self):
+        super().__init__(unit="items", enabled=False)
+        self.started = []
+
+    def task(self, total=None, name="", approximate=False):
+        task = super().task(total, name=name, approximate=approximate)
+        self.started.append((name, total, self._overall()[0]))  # the overall total, this task in
+        return task
+
+
+def test_the_garbage_collection_counts_the_backups_read_then_the_folders_swept(repo):
+    old, _ = _backup(repo, T0), _backup(repo, T0 + DAY)
+    repo.delete_backup(old)
+    folders = len([p for p in repo.store.chunk_dir.iterdir() if p.is_dir()])
+    progress = Phases()
+    result = garbage.collect(repo, progress=progress)
+    # The sweep is announced from the start: the overall total never shrinks
+    assert progress.started == [("nas: backups read", 1, 1 + folders),
+                                ("nas: chunk folders swept", folders, 1 + folders)]
+    snap = progress.snapshot()
+    assert snap["done"] == snap["total"] == result.backups + folders and snap["percent"] == 100
+    assert snap["tasks"] == [] and snap["unit"] == "items"
+
+
+def test_a_garbage_collection_stopped_drops_the_sweep_it_announced(repo):
+    broken = _backup(repo, T0)
+    (repo.root / broken / "manifest.json").write_bytes(b"{")
+    progress = Phases()
+    assert garbage.collect(repo, progress=progress).error
+    assert [name for name, _, _ in progress.started] == ["nas: backups read"]
+    assert progress.snapshot()["total"] == 1
+
+
+def test_freeing_the_space_counts_the_backups_left_then_the_chunks_checked(repo):
+    old, _ = _backup(repo, T0), _backup(repo, T0 + DAY)
+    progress = Phases()
+    _, freed = garbage.delete_and_free(repo, _listed(repo, old), by="t", progress=progress)
+    assert progress.started == [("nas: backups read", 1, 3), ("nas: chunks of the deleted backups", 2, 3)]
+    assert progress.snapshot()["done"] == 3 and freed.removed == 1
+    broken = _backup(repo, T0, guest="102")
+    (repo.root / broken / "manifest.json").write_bytes(b"{")
+    progress = Phases()
+    garbage.delete_and_free(repo, _listed(repo, _backup(repo, T0, guest="103")), by="t", progress=progress)
+    assert [name for name, _, _ in progress.started] == ["nas: backups read"]  # stopped: nothing checked
+
+
+def test_gc_shows_its_progress_on_the_terminal(gc_config, capsys):
+    assert cli.main(["-c", gc_config.path, "--progress", "gc"]) == 0
+    captured = capsys.readouterr()
+    assert "gc " in captured.err and "local: " in captured.err  # the bar, then erased for the summary
+    assert "Garbage collection on local: 1 chunk(s) removed" in captured.out
 
 
 # --------------------------------------------------------------------------- what stops it
@@ -345,6 +550,15 @@ def test_a_gc_job_is_followed_as_a_gc(lab):
         sched.execute_job(lab.cfg, lab.cfg.jobs["gc"], by="cli", live=live)
     data = json.loads(live.path.read_text())
     assert data["kind"] == "gc" and data["state"] == "ok" and data["target"] == "nas"
+    assert live.progress.unit == "items" and live.progress.done == live.progress.total > 0  # followed on the page
+
+
+def test_a_gc_job_run_from_the_page_reports_its_progress(lab):
+    lab.cfg.targets.pop("usb")
+    progress = Progress(unit="items", enabled=False)
+    result, _ = sched.execute_gc(lab.cfg, JobConfig(name="gc", type="gc", schedule="0 3 * * 0"), by="web",
+                                 progress=progress)
+    assert result["removed"] == 1 and progress.done == progress.total > 0
 
 
 def test_the_scheduler_takes_the_lock_as_a_gc(lab):
@@ -401,6 +615,30 @@ def test_gc(gc_config, capsys):
     assert "Garbage collection on local: 1 chunk(s) removed" in out and "1 unfinished backup(s) removed" in out
     assert "  unfinished backup removed: cluster1/vm/300/2026-11-01T22-30-00Z" in out
     assert len(_chunks(gc_config.repo)) == 2 and _whole(gc_config.repo)
+
+
+def test_delete_with_gc_counts_then_frees_the_space(gc_config, capsys):
+    repo = gc_config.repo
+    [(path, _)] = repo.list_snapshots()
+    name = path.replace(os.sep, "/")
+    assert cli.main(["-c", gc_config.path, "delete", "--gc", "--dry-run", name]) == 0
+    out = capsys.readouterr().out
+    assert "Space freed on local: 2 chunk(s) would be removed (" in out and "dry run: 1 backup(s)" in out
+    assert len(_chunks(repo)) == 3 and len(repo.list_snapshots()) == 1
+    assert cli.main(["-c", gc_config.path, "delete", "--gc", "--yes", name]) == 0
+    out = capsys.readouterr().out
+    assert "1 backup(s) deleted\n" in out and "antigrafa gc frees" not in out
+    assert "Space freed on local: 2 chunk(s) removed (" in out and ", 0 still used by other backups" in out
+    assert len(_chunks(repo)) == 1  # the chunk of the backup deleted before: left to a garbage collection
+
+
+def test_delete_with_gc_that_cannot_free_fails(gc_config, capsys):
+    repo = gc_config.repo
+    [(path, _)] = repo.list_snapshots()
+    broken = _backup(repo, T0 + 2 * DAY, source="cluster1", guest="102")
+    (repo.root / broken / "manifest.json").write_bytes(b"{")
+    assert cli.main(["-c", gc_config.path, "delete", "--gc", "--yes", path.replace(os.sep, "/")]) == 1
+    assert "Space on local not freed: no chunk removed, a backup left cannot be read" in capsys.readouterr().out
 
 
 def test_gc_waits_for_nobody(gc_config, tmp_path, caplog):

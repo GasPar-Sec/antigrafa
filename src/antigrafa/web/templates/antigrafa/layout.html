@@ -70,7 +70,15 @@ function showProgress(run) {
   const box = $("progress");
   box.replaceChildren();
   const p = run.progress;
-  if (!p || MAINTENANCE.includes(run.kind)) return;  // a prune or gc job: its log says where it is
+  if (!p) return;
+  if (MAINTENANCE.includes(run.kind)) {  // a garbage collection: the backups read, then the chunks
+    if (!p.done && !p.tasks.length && !p.total) return;  // a prune: its log says where it is
+    const overall = progressLine(KIND_NAMES[run.kind] || run.kind, p, "overall", p.unit);
+    overall.querySelector(".numbers").textContent += `  ·  ${duration(p.elapsed)}`;
+    box.append(overall);
+    for (const t of p.tasks) box.append(progressLine(t.name, t, "", p.unit));
+    return;
+  }
   const name = run.kind === "restore" ? "Restore" : `${run.guests_done}/${run.guests_total} guests`;
   const overall = progressLine(name, p, "overall");
   overall.querySelector(".numbers").textContent += `  ·  ${duration(p.elapsed)}`

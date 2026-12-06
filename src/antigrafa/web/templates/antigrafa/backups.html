@@ -37,13 +37,19 @@ restore or a job runs (here or in the scheduler), and the page says what runs.
       <div style="flex: 0 0 auto;"><button id="protect-button" type="button">Protect</button></div>
       <div style="flex: 0 0 auto;"><button id="unprotect-button" type="button">Unprotect</button></div>
       <div style="flex: 0 0 auto;"><button id="delete-button" class="danger" type="button">Delete</button></div>
+      <div style="flex: 0 0 auto;">
+        <label style="display: inline; color: inherit;"
+               title="Reads every backup left: on a large destination, a while">
+          <input type="checkbox" id="free-space"> and free their space</label>
+      </div>
       <div><p class="muted" id="ticked" style="margin: 0;"></p></div>
     </div>
     <p class="error" id="catalog-error"></p>
     <p class="state-ok" id="catalog-done"></p>
     <p class="muted">A protected backup is never deleted, by hand or by the retention. A backup deleted is removed
       from the destination at once; the space of the chunks no other backup uses is freed by the garbage collection
-      (below, a gc job, or <code>antigrafa gc</code>).</p>
+      (below, a gc job, or <code>antigrafa gc</code>), or at once with "and free their space" (only their chunks
+      are candidates, each kept when another backup uses it).</p>
   </section>
 
   <section id="retention-box">
@@ -216,12 +222,22 @@ async function deleteTicked() {
   try {
     // First what it would do: what it changes for the next backups is in the question
     const plan = await call("{% url 'delete' %}", {method: "POST", body: JSON.stringify({...body, dry_run: true})});
+    const free = $("free-space").checked;
     let question = `Delete these ${plan.backups.length} backup(s) from ${plan.target}? This cannot be undone.`;
+    if (free) {
+      question += "\n\nThen their space is freed: the chunks no other backup uses are removed. Every backup "
+        + "left is read for it, followed on the Backup page.";
+    }
     if (plan.warnings.length) question += "\n\n" + plan.warnings.join("\n");
     if (!confirm(question)) return;
+    if (free) {
+      const started = await call("{% url 'delete' %}", {method: "POST", body: JSON.stringify({...body, free: true})});
+      window.location.href = `${RUN_PAGES.delete}?run=${encodeURIComponent(started.run)}`;
+      return;
+    }
     const data = await call("{% url 'delete' %}", {method: "POST", body: JSON.stringify(body)});
     $("catalog-done").textContent = `${data.deleted.length} backup(s) deleted. Their space is freed by the next `
-      + "garbage collection (Free the space, below).";
+      + "garbage collection (Free the space, below), or tick \"and free their space\" next time.";
     if (data.failed.length) {
       $("catalog-error").textContent = data.failed.map((f) => `${f.path}: not deleted: ${f.error}`).join("\n");
     }
