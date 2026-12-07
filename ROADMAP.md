@@ -186,7 +186,7 @@ collection, which reads every backup left, may tell that one is no longer used.
       deleted backups checked), announced from the start so the percentage spans both
       phases; on the terminal, in the run panel and on the home page, also for the gc
       jobs of the scheduler
-- [ ] Retention lock (compliance), per target: `retention_lock_days` (e.g. 180 for a
+- [x] Retention lock (compliance), per target: `retention_lock_days` (e.g. 180 for a
       rule "no backup deleted before 180 days"). A backup younger than that is never
       deleted, whatever asks: `delete`, `prune`, the web page, `unprotect` changes
       nothing. The lock is written in the target itself, not only in the configuration:
@@ -195,7 +195,10 @@ collection, which reads every backup left, may tell that one is no longer used.
       Shown by `list` (locked until …) and the web page; `delete --dry-run` and the
       retention preview say which backups the lock keeps. Limit to document: it binds
       Antigrafa, not someone with root on the storage; true immutability needs the
-      storage (ZFS snapshot holds, an immutable NAS share, S3 Object Lock)
+      storage (ZFS snapshot holds, an immutable NAS share, S3 Object Lock). Done: written
+      in this machine's folder (`.retention-lock.json`, with its history) by the next run
+      that writes; one that cannot be read deletes nothing and is never rewritten; a
+      backup the rules would delete is kept "locked until ..." and still counts for them
 
 ## Source load: measure what the guests feel
 

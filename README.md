@@ -56,15 +56,17 @@ antigrafa job list                      # scheduled backups, prunes and garbage 
 ```
 
 A deleted backup frees no space by itself: its chunks may be shared with other backups.
-`antigrafa gc` (or a job with `type = "gc"`, or the Backups page) removes those no backup uses any more;
-`delete --gc` (or "and free their space" on the Backups page) removes those of the backups it deletes
+`antigrafa gc` (or a job with `type = "gc"`, or the Manage page) removes those no backup uses any more;
+`delete --gc` (or "and free their space" on the Manage page) removes those of the backups it deletes
 that no other backup uses.
 Each Antigrafa machine has its own folder in a target, so two machines never share chunks.
+`retention_lock_days` on a target (e.g. 180) keeps every backup younger than that, whatever asks;
+written in the target, it can be raised, never lowered (`list` shows "locked until ...").
 
 - `-v`: more details, `-q`: errors only, `--help`: all the options of a command.
 - Web page: create a user with `antigrafa web adduser admin`, then open `https://<machine>:8443/`.
   Backup: start backups, run the jobs now (prune and gc too). Restore: restore a guest.
-  Backups: protect, unprotect and delete backups (and free their space), apply the retention
+  Manage: protect, unprotect and delete backups (and free their space), apply the retention
   after a preview, free the space (garbage collection, or its count).
 
 ## Development

@@ -92,9 +92,10 @@ def restore_page(request: HttpRequest):
 
 @login_required
 @require_GET
-def backups_page(request: HttpRequest):
-    """The backups of a target: protect them, delete them."""
-    return _page(request, "backups")
+def manage_page(request: HttpRequest):
+    """The Manage page: the backups of a target, to protect or delete them; its retention and
+    garbage collection."""
+    return _page(request, "manage")
 
 
 @require_GET
@@ -205,8 +206,11 @@ def _start_backup(request: HttpRequest):
 @require_GET
 @api
 def catalog(request: HttpRequest):
-    """Every backup of a target (``?target=``), protected or not, readable or not."""
-    return JsonResponse({"backups": get_manager().catalog(request.GET.get("target") or None)})
+    """Every backup of a target (``?target=``), protected or not, readable or not, and its
+    retention lock in days."""
+    target = request.GET.get("target") or None
+    manager = get_manager()
+    return JsonResponse({"backups": manager.catalog(target), "lock_days": manager.lock_days(target)})
 
 
 def _names(value) -> list[str]:

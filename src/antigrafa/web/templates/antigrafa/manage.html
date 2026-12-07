@@ -1,11 +1,11 @@
 {% extends "antigrafa/base.html" %}
 {% comment %}
-The backups of a destination: protect them, or delete them; its retention, applied after a preview; and its
-garbage collection, which frees the space of the backups deleted. A deletion, a retention or a garbage collection
-takes the run lock: it is refused while a backup, a
-restore or a job runs (here or in the scheduler), and the page says what runs.
+The Manage page: the backups of a destination, to protect or delete them; its retention, applied after a
+preview; and its garbage collection, which frees the space of the backups deleted. A deletion, a retention or a
+garbage collection takes the run lock: it is refused while a backup, a restore or a job runs (here or in the
+scheduler), and the page says what runs.
 {% endcomment %}
-{% block title %}Backups · Antigrafa{% endblock %}
+{% block title %}Manage · Antigrafa{% endblock %}
 {% block body %}
 {% include "antigrafa/header.html" %}
 <main>
@@ -13,7 +13,7 @@ restore or a job runs (here or in the scheduler), and the page says what runs.
   <section id="other-run" class="hidden"><p id="other-run-text" style="margin: 0;"></p></section>
 
   <section id="catalog">
-    <h2>Backups</h2>
+    <h2>Stored backups</h2>
     <div class="row">
       <div>
         <label for="catalog-target">Destination</label>
@@ -26,6 +26,7 @@ restore or a job runs (here or in the scheduler), and the page says what runs.
       <div style="flex: 0 0 auto;"><button id="load-catalog" type="button">Reload backups</button></div>
     </div>
     <p class="muted" id="catalog-message">Loading backups…</p>
+    <p class="muted hidden" id="lock-message"></p>
     <div class="table-box">
       <table id="catalog-table" class="hidden">
         <thead><tr><th><input type="checkbox" id="check-all" aria-label="Tick every backup shown"></th><th>Guest</th>
@@ -46,22 +47,27 @@ restore or a job runs (here or in the scheduler), and the page says what runs.
     </div>
     <p class="error" id="catalog-error"></p>
     <p class="state-ok" id="catalog-done"></p>
-    <p class="muted">A protected backup is never deleted, by hand or by the retention. A backup deleted is removed
-      from the destination at once; the space of the chunks no other backup uses is freed by the garbage collection
-      (below, a gc job, or <code>antigrafa gc</code>), or at once with "and free their space" (only their chunks
-      are candidates, each kept when another backup uses it).</p>
+    <ul class="muted">
+      <li>A <strong>protected</strong> backup is never deleted.</li>
+      <li>A <strong>locked</strong> backup cannot be deleted before the date shown.</li>
+      <li>Deleting a backup does not free disk space right away: other backups may share its data. Tick
+        <em>and free their space</em> to free it now, or use <em>Free the space</em> below later.</li>
+    </ul>
   </section>
 
   <section id="retention-box">
-    <h2>Apply the retention</h2>
-    <p class="muted">What the retention of the backup jobs (<code>keep_last</code>, <code>keep_daily</code>...) keeps
-      of each guest on <strong id="retention-target"></strong>, and what it deletes, now. A protected backup and the
-      latest of each guest are always kept. Only the backups of the preview are deleted: one due since then waits
-      until the next time.</p>
+    <h2>Delete old backups</h2>
+    <p class="muted">Deletes the backups on <strong id="retention-target"></strong> that your backup jobs no longer
+      keep (their <code>keep_last</code>, <code>keep_daily</code>... settings).</p>
+    <ol class="muted">
+      <li><em>Preview</em> shows what is kept and what is deleted. Nothing changes yet.</li>
+      <li><em>Delete</em> deletes exactly what the preview showed.</li>
+    </ol>
+    <p class="muted">The latest backup of each guest, protected backups and locked backups are always kept.</p>
     <div class="row">
-      <div style="flex: 0 0 auto;"><button id="preview-button" type="button">Preview the retention</button></div>
+      <div style="flex: 0 0 auto;"><button id="preview-button" type="button">Preview</button></div>
       <div style="flex: 0 0 auto;">
-        <button id="prune-button" class="danger" type="button">Apply the retention</button>
+        <button id="prune-button" class="danger" type="button">Delete</button>
       </div>
       <div><p class="error" id="retention-error" style="margin: 0;"></p></div>
     </div>
@@ -76,13 +82,16 @@ restore or a job runs (here or in the scheduler), and the page says what runs.
 
   <section id="gc-box">
     <h2>Free the space</h2>
-    <p class="muted">The garbage collection of <strong id="gc-target"></strong> reads every backup left on it, then
-      removes the chunks none of them uses: the space of the backups deleted. It also removes the backups a stopped
-      run left unfinished. It reads every backup, which takes a while on a large destination; nothing else runs
-      meanwhile. It is followed on the Backup page, and can be cancelled there.</p>
+    <p class="muted">Frees the disk space of the backups deleted from <strong id="gc-target"></strong>: removes the
+      data no backup uses any more (a "garbage collection").</p>
+    <ul class="muted">
+      <li><em>Count</em> only shows how much it would free.</li>
+      <li>It reads every backup, so it can take a while. Nothing else runs meanwhile.</li>
+      <li>You can follow it, and cancel it, on the Backup page.</li>
+    </ul>
     <div class="row">
-      <div style="flex: 0 0 auto;"><button id="gc-count-button" type="button">Count what it would free</button></div>
-      <div style="flex: 0 0 auto;"><button id="gc-button" class="primary" type="button">Run the garbage collection</button></div>
+      <div style="flex: 0 0 auto;"><button id="gc-count-button" type="button">Count</button></div>
+      <div style="flex: 0 0 auto;"><button id="gc-button" class="primary" type="button">Free the space</button></div>
       <div><p class="error" id="gc-error" style="margin: 0;"></p></div>
     </div>
   </section>
@@ -94,6 +103,7 @@ restore or a job runs (here or in the scheduler), and the page says what runs.
 
 const MAX_ROWS = 300;  // backups listed at once: the filter narrows them
 let catalog = [];
+let lockDays = 0;        // the retention lock of the destination shown, in days
 let ticked = new Set();  // paths
 let busy = false;        // something runs: no deletion
 let statusTimer = null;
@@ -110,9 +120,11 @@ async function loadCatalog() {
   try {
     const data = await call(`{% url 'catalog' %}?target=${encodeURIComponent($("catalog-target").value)}`);
     catalog = data.backups;
+    lockDays = data.lock_days;
     showCatalog();
   } catch (e) {
     catalog = [];
+    lockDays = 0;
     $("catalog-message").textContent = e.message;
     $("catalog-message").className = "error";
     updateButtons();
@@ -123,7 +135,7 @@ function shownBackups() {
   const words = $("catalog-filter").value.toLowerCase().split(/\s+/).filter(Boolean);
   return catalog.filter((b) => {
     const text = `${b.kind} ${b.id} ${b.name} ${b.source} ${b.host} ${b.path} ${b.uuid}`
-      + `${b.protected ? " protected" : ""}${b.unreadable ? " unreadable" : ""}`;
+      + `${b.protected ? " protected" : ""}${b.unreadable ? " unreadable" : ""}${b.locked_until ? " locked" : ""}`;
     return words.every((w) => text.toLowerCase().includes(w));
   }).slice(0, MAX_ROWS);
 }
@@ -131,6 +143,7 @@ function shownBackups() {
 function stateCell(b) {
   const cell = el("td");
   if (b.protected) cell.append(el("span", "protected", "badge state-ok"), " ");
+  if (b.locked_until) cell.append(el("span", `locked until ${time(b.locked_until)}`, "badge"), " ");
   if (b.unreadable) cell.append(el("span", `unreadable: ${b.unreadable}`, "state-failed"), " ");
   if (b.latest) cell.append(el("span", "latest of this guest", "muted"));
   return cell;
@@ -161,6 +174,9 @@ function showCatalog() {
   else if (!shown.length) message = "No backup matches the filter.";
   $("catalog-message").textContent = message;
   $("catalog-message").className = "muted";
+  $("lock-message").textContent = lockDays ? `Retention lock: a backup on this destination cannot be deleted `
+    + `before it is ${lockDays} day(s) old. This lock can be raised, never lowered.` : "";
+  $("lock-message").classList.toggle("hidden", !lockDays);
   $("catalog-table").classList.toggle("hidden", !shown.length);
   $("check-all").checked = shown.length > 0 && shown.every((b) => ticked.has(b.path));
   updateButtons();
@@ -171,9 +187,10 @@ function tickedBackups() { return catalog.filter((b) => ticked.has(b.path)); }
 function updateButtons() {
   const chosen = tickedBackups();
   const protectedCount = chosen.filter((b) => b.protected).length;
+  const lockedCount = chosen.filter((b) => b.locked_until).length;
   $("protect-button").disabled = chosen.length === protectedCount;
   $("unprotect-button").disabled = !protectedCount;
-  $("delete-button").disabled = busy || !chosen.length || protectedCount > 0;
+  $("delete-button").disabled = busy || !chosen.length || protectedCount > 0 || lockedCount > 0;
   const target = $("catalog-target").value;
   $("gc-target").textContent = target;
   $("gc-count-button").disabled = $("gc-button").disabled = busy || !target;
@@ -181,8 +198,9 @@ function updateButtons() {
   $("preview-button").disabled = !target;
   $("prune-button").disabled = busy || !preview || !preview.delete;
   let text = chosen.length ? `${chosen.length} ticked (${bytes(chosen.reduce((n, b) => n + b.size, 0))})` : "";
-  if (protectedCount) text += ` · ${protectedCount} protected: unprotect them to delete them`;
-  else if (busy && chosen.length) text += " · deletion waits until the run in progress ends";
+  if (protectedCount) text += ` · ${protectedCount} protected: unprotect them first`;
+  if (lockedCount) text += ` · ${lockedCount} locked: they cannot be deleted yet`;
+  else if (busy && chosen.length) text += " · wait until the current run ends";
   $("ticked").textContent = text;
 }
 
@@ -225,8 +243,8 @@ async function deleteTicked() {
     const free = $("free-space").checked;
     let question = `Delete these ${plan.backups.length} backup(s) from ${plan.target}? This cannot be undone.`;
     if (free) {
-      question += "\n\nThen their space is freed: the chunks no other backup uses are removed. Every backup "
-        + "left is read for it, followed on the Backup page.";
+      question += "\n\nTheir disk space is then freed. This reads every other backup, so it can take a while; "
+        + "you follow it on the Backup page.";
     }
     if (plan.warnings.length) question += "\n\n" + plan.warnings.join("\n");
     if (!confirm(question)) return;
@@ -236,8 +254,8 @@ async function deleteTicked() {
       return;
     }
     const data = await call("{% url 'delete' %}", {method: "POST", body: JSON.stringify(body)});
-    $("catalog-done").textContent = `${data.deleted.length} backup(s) deleted. Their space is freed by the next `
-      + "garbage collection (Free the space, below), or tick \"and free their space\" next time.";
+    $("catalog-done").textContent = `${data.deleted.length} backup(s) deleted. To get the disk space back, use `
+      + "\"Free the space\" below.";
     if (data.failed.length) {
       $("catalog-error").textContent = data.failed.map((f) => `${f.path}: not deleted: ${f.error}`).join("\n");
     }
@@ -292,12 +310,12 @@ function showPreview() {
   }
   let text;
   if (!preview.jobs.length) {
-    text = `No enabled backup job with a retention backs up to ${preview.target}: every backup is kept.`;
+    text = `No backup job with keep_... settings writes to ${preview.target}: every backup is kept.`;
   } else if (!preview.delete) {
-    text = `Nothing to delete: the retention of ${preview.jobs.join(", ")} keeps all ${preview.kept} backup(s).`;
+    text = `Nothing to delete: all ${preview.kept} backup(s) are kept (jobs ${preview.jobs.join(", ")}).`;
   } else {
-    text = `${preview.delete} backup(s) to delete (${bytes(preview.size)}), ${preview.kept} kept: retention of `
-      + `${preview.jobs.join(", ")}.`;
+    text = `${preview.delete} backup(s) to delete (${bytes(preview.size)}), ${preview.kept} kept `
+      + `(jobs ${preview.jobs.join(", ")}).`;
   }
   $("retention-message").textContent = text;
   $("retention-error").textContent = preview.error;
@@ -307,8 +325,8 @@ function showPreview() {
 async function applyRetention() {
   if (!preview || !preview.delete) return;
   const paths = preview.guests.flatMap((g) => g.remove.map((b) => b.path));
-  if (!confirm(`Delete these ${paths.length} backup(s) (${bytes(preview.size)}) from ${preview.target}, as the `
-    + "preview shows? This cannot be undone.")) return;
+  if (!confirm(`Delete the ${paths.length} backup(s) of the preview (${bytes(preview.size)}) from `
+    + `${preview.target}? This cannot be undone.`)) return;
   $("retention-error").textContent = "";
   $("prune-button").disabled = true;
   try {
@@ -324,8 +342,9 @@ async function applyRetention() {
 // The garbage collection of the destination chosen, followed in the run panel of the Backup page
 async function startGc(dryRun) {
   const target = $("catalog-target").value;
-  if (!dryRun && !confirm(`Run the garbage collection of ${target} now? The chunks no backup uses any more are `
-    + "removed, which frees their space.")) return;
+  if (!dryRun && !confirm(`Free the disk space on ${target} now? The data no backup uses any more is removed.`)) {
+    return;
+  }
   $("gc-error").textContent = "";
   $("gc-count-button").disabled = $("gc-button").disabled = true;
   try {
@@ -347,11 +366,10 @@ async function watchStatus() {
     let text = "";
     if (active) {
       text = `${KIND_NAMES[active.kind] || active.kind} #${active.id} is running`
-        + `${active.job ? " (job " + active.job + ")" : ""}: backups can be deleted, the retention applied and `
-        + "the space freed once it has ended.";
+        + `${active.job ? " (job " + active.job + ")" : ""}. Deleting and freeing space wait until it ends.`;
     } else if (data.external) {
-      text = `${data.external.label[0].toUpperCase()}${data.external.label.slice(1)} is running: backups can be `
-        + "deleted, the retention applied and the space freed once it has ended.";
+      text = `${data.external.label[0].toUpperCase()}${data.external.label.slice(1)} is running. Deleting and `
+        + "freeing space wait until it ends.";
     }
     $("other-run-text").replaceChildren(el("span", text));
     if (active) {

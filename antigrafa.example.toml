@@ -83,6 +83,12 @@ path = "/mnt/nas/antigrafa"
 #   "file": after each piece (safest, slowest); "filesystem": once at the end (default);
 #   "none": let the system decide.
 sync = "filesystem"
+# Retention lock (compliance): no backup deleted before it is this many days old, whatever
+# asks (delete, the retention, the web page; protected or not). Written in the target by
+# the next backup, deletion or garbage collection: it can then be raised, never lowered;
+# lowering or removing it here changes nothing. It binds Antigrafa, not someone with root on
+# the storage (for that: ZFS snapshot holds, an immutable share, S3 Object Lock).
+# retention_lock_days = 180
 
 # =========================================================================== web
 # Web page: antigrafa web serve (needs pip install 'antigrafa[web]').
