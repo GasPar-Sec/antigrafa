@@ -9,7 +9,8 @@ import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 
 from . import operations
 from .config import Config, ConfigError, default_config_path, load_config
@@ -21,7 +22,8 @@ from .progress import Progress, ProgressLogHandler, human_bytes, human_duration
 from .restore import FilesDisk, disk_digests
 from .ssh import RemoteCommandError
 from .cleanup import RunBusy
-from .targets import BackupNotFound, ManifestUnreadable, TargetUnavailable, backup_manifest, backup_uuid
+from .targets import (BackupNotFound, LockUnreadable, ManifestUnreadable, TargetUnavailable, backup_manifest,
+                      backup_time, backup_uuid, lock_end)
 
 log = logging.getLogger("antigrafa")
 
@@ -107,10 +109,29 @@ def _backup_report(results, started: datetime, elapsed: float) -> None:
     print("\n".join(report_lines(results, started, elapsed)))
 
 
+def _locked_until(name: str, days: int) -> str:
+    """'locked until 2027-06-03 02:00 UTC' while the retention lock keeps backup ``name``."""
+    end = lock_end(backup_time(Path(name).name), days)
+    return f"locked until {end:%Y-%m-%d %H:%M} UTC" if end and datetime.now(timezone.utc) < end else ""
+
+
+def _lock_days(repo) -> int:
+    """The retention lock of ``repo``, to show it; one that cannot be read is logged (only
+    deleting needs it, and refuses)."""
+    try:
+        return repo.lock_days()
+    except LockUnreadable as exc:
+        log.error("%s", exc)
+        return 0
+
+
 def cmd_list(cfg: Config, args) -> int:
     repo = _repo(cfg, args.target)
+    days = _lock_days(repo)
     for path, m, unreadable in repo.scan_backups():
         protected = "  protected" if repo.is_protected(repo.root / path) else ""
+        locked = _locked_until(path, days)
+        protected += f"  {locked}" if locked else ""
         uuid = backup_uuid(path, m)
         if unreadable:  # listed all the same: deleted by its name
             print(f"{path:<48} {uuid}  {unreadable}{protected}")
@@ -139,6 +160,8 @@ def cmd_delete(cfg: Config, args) -> int:
                                        args.source, before)
     for b in selection.protected:
         print(f"kept (protected)  {b.path}  {b.label}")
+    for b in selection.locked:
+        print(f"kept (locked until {cleanup.locked_text(b)})  {b.path}  {b.label}")
     if not selection.chosen:
         print("no backup to delete")
         return 0
@@ -250,6 +273,7 @@ def cmd_gc(cfg: Config, args) -> int:
 
 def cmd_protect(cfg: Config, args) -> int:
     repo = _repo(cfg, args.target)
+    days = _lock_days(repo)
     for name in args.backups:
         try:
             name = repo.find_backup(name)
@@ -257,7 +281,9 @@ def cmd_protect(cfg: Config, args) -> int:
         except (BackupNotFound, ValueError) as exc:
             raise ConfigError(str(exc)) from None
         state = "protected" if args.protected else "no longer protected"
-        print(f"{name}: {state}" if changed else f"{name}: already {state}")
+        locked = "" if args.protected else _locked_until(name, days)
+        print((f"{name}: {state}" if changed else f"{name}: already {state}")
+              + (f", but {locked} by the retention lock" if locked else ""))
     return 0
 
 

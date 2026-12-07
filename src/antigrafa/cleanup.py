@@ -2,7 +2,8 @@
 
 A backup deleted is its directory, never a chunk: chunks are shared by every backup of
 the target, and only a garbage collection, which reads every backup left, may tell that
-one is no longer used. A protected backup (``antigrafa protect``) is never deleted.
+one is no longer used. A protected backup (``antigrafa protect``) is never deleted, nor
+one younger than the retention lock of its target (``retention_lock_days``).
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from pathlib import Path
 
 from .config import ConfigError
 from .runlock import RunLock, describe
-from .targets import Repository, as_uuid, backup_parts, backup_time, backup_uuid
+from .targets import Repository, as_uuid, backup_parts, backup_time, backup_uuid, lock_end
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +40,11 @@ class Backup:
     protected: bool = False
     uuid: str = ""
     unreadable: str = ""  # why its manifest cannot be read ("": it reads)
+    locked_until: datetime | None = None  # the retention lock keeps it until then (UTC)
+
+    def locked(self, now: datetime | None = None) -> bool:
+        """The retention lock keeps it at ``now`` (default: now)."""
+        return self.locked_until is not None and (now or datetime.now(timezone.utc)) < self.locked_until
 
     @property
     def guest(self) -> tuple[str, str, str]:
@@ -58,7 +64,10 @@ class Backup:
 
 def list_backups(repo: Repository) -> list[Backup]:
     """Every complete backup of the target, oldest first within each guest; one whose
-    manifest cannot be read too, to be deleted (its ``unreadable`` says why)."""
+    manifest cannot be read too, to be deleted (its ``unreadable`` says why). Each with the
+    end of its retention lock, from the time in its name; LockUnreadable when the lock
+    written in the target cannot be read."""
+    days = repo.lock_days()
     found = []
     for path, manifest, why in repo.scan_backups():
         path = path.replace("\\", "/")
@@ -67,8 +76,9 @@ def list_backups(repo: Repository) -> list[Backup]:
         except ValueError as exc:  # not made by Antigrafa: never chosen, never deleted
             log.warning("%s: %s skipped: %s", repo.cfg.name, path, exc)
             continue
-        found.append(Backup(path, source, kind, guest_id, backup_time(when), manifest,
-                            repo.is_protected(repo.root / path), backup_uuid(path, manifest), why))
+        taken = backup_time(when)
+        found.append(Backup(path, source, kind, guest_id, taken, manifest, repo.is_protected(repo.root / path),
+                            backup_uuid(path, manifest), why, lock_end(taken, days)))
     return found
 
 
@@ -85,6 +95,7 @@ def parse_before(text: str) -> datetime:
 class Selection:
     chosen: list[Backup] = field(default_factory=list)
     protected: list[Backup] = field(default_factory=list)  # matched, but kept
+    locked: list[Backup] = field(default_factory=list)  # matched, but kept by the retention lock
     warnings: list[str] = field(default_factory=list)
 
 
@@ -94,10 +105,12 @@ def select_backups(
     guests: Iterable[str] = (),
     source: str | None = None,
     before: datetime | None = None,
+    now: datetime | None = None,
 ) -> Selection:
     """The backups to delete: the ``paths`` named (a name or a UUID), or those of ``guests`` (from ``source``,
-    taken before ``before``). A protected backup named is refused; one matched by its guest
-    is kept and reported."""
+    taken before ``before``). A backup protected or locked (at ``now``) named is refused; one
+    matched by its guest is kept and reported."""
+    now = now or datetime.now(timezone.utc)
     paths, guests = list(paths), set(guests)
     if bool(paths) == bool(guests):
         raise ConfigError("name the backups to delete, or use --guest (not both)")
@@ -122,17 +135,26 @@ def select_backups(
                 continue
             if backup.protected:
                 raise ConfigError(f"{backup.path} is protected: antigrafa unprotect {backup.path} to delete it")
+            if backup.locked(now):
+                raise ConfigError(f"{backup.path} is locked until {locked_text(backup)} by the retention lock "
+                                  "of its destination: it cannot be deleted before")
             selection.chosen.append(backup)
     else:
         for b in backups:
             if b.guest_id in guests and (source is None or b.source == source) and (before is None or b.time < before):
-                (selection.protected if b.protected else selection.chosen).append(b)
+                kept = selection.protected if b.protected else selection.locked if b.locked(now) else None
+                (selection.chosen if kept is None else kept).append(b)
         missing = guests - {b.guest_id for b in backups if source is None or b.source == source}
         if missing:
             raise ConfigError(f"no backup of guest(s) {', '.join(sorted(missing))}"
                               + (f" from {source}" if source else ""))
     selection.warnings = latest_warnings(backups, selection.chosen)
     return selection
+
+
+def locked_text(backup: Backup) -> str:
+    """'2027-06-03 02:00 UTC': the end of its retention lock."""
+    return f"{backup.locked_until:%Y-%m-%d %H:%M} UTC" if backup.locked_until else ""
 
 
 def latest_warnings(backups: list[Backup], chosen: list[Backup]) -> list[str]:

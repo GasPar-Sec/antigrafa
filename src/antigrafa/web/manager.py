@@ -17,7 +17,7 @@ state, as the scheduler does: a backup job, a prune job (the retention) or a gc 
 garbage collection), each followed in the run panel.
 
 The backups of a target can be protected, and deleted (under the run lock, refused while
-anything runs), from the Backups page; its garbage collection can be run there too, or
+anything runs), from the Manage page; its garbage collection can be run there too, or
 only counted (``start_gc``), and its retention applied after a preview
 (``retention_preview``, ``start_prune``), without a gc or prune job.
 
@@ -201,7 +201,7 @@ def _request_dict(r: RestoreRequest) -> dict:
 
 
 def catalog_dict(b: cleanup.Backup, latest: bool) -> dict:
-    """One backup of a target, as the Backups page lists it."""
+    """One backup of a target, as the Manage page lists it."""
     guest = b.manifest.get("guest") or {}
     return {
         "path": b.path,
@@ -216,6 +216,8 @@ def catalog_dict(b: cleanup.Backup, latest: bool) -> dict:
         "protected": b.protected,
         "unreadable": b.unreadable,
         "latest": latest,
+        # "": not locked (any more); else the end of the retention lock
+        "locked_until": b.locked_until.isoformat() if b.locked() else "",
     }
 
 
@@ -302,7 +304,7 @@ class BackupManager:
         return sorted(found, key=lambda b: (b["time"], b["path"]), reverse=True)
 
     def catalog(self, target: str | None) -> list[dict]:
-        """Every backup of a target for the Backups page, the most recent first: those whose
+        """Every backup of a target for the Manage page, the most recent first: those whose
         manifest cannot be read too (they can be deleted), whether each is protected, and
         whether it is the latest of its guest."""
         repo = open_repository(self.config(), target or None)
@@ -313,6 +315,11 @@ class BackupManager:
                 latest[b.guest] = b
         out = [catalog_dict(b, latest[b.guest] is b) for b in found]
         return sorted(out, key=lambda b: (b["time"], b["path"]), reverse=True)
+
+    def lock_days(self, target: str | None) -> int:
+        """The retention lock of a target, in days (0: none): the configuration's, or the
+        higher one written in the target."""
+        return open_repository(self.config(), target or None).lock_days()
 
     def protect(self, target: str | None, names: list[str], protected: bool = True) -> list[str]:
         """Protect backups from deletion, or allow it again; the names changed. Like

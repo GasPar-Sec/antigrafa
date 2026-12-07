@@ -729,7 +729,7 @@ def _three(lab, tmp_path):
                           kind="ct", name="dns") for d in (1, 2, 3)]
 
 
-def test_the_backups_page_lists_every_backup_protected_or_unreadable(lab, tmp_path):
+def test_the_manage_page_lists_every_backup_protected_or_unreadable(lab, tmp_path):
     repo, paths = _three(lab, tmp_path)
     repo.protect(paths[0])
     (repo.root / paths[1] / "manifest.json").write_bytes(b"{")
@@ -1339,6 +1339,9 @@ class FakeManager:
             raise self.error
         return [{"path": "lab/ct/2/2026-11-21T20-40-09Z", "target": target, "protected": True}]
 
+    def lock_days(self, target):
+        return 180 if target == "locked" else 0
+
     def protect(self, target, names, protected=True):
         if self.error:
             raise self.error
@@ -1600,19 +1603,23 @@ def test_jobs_listed_and_run_now(client):
     assert client.get("/api/jobs").status_code == 400
 
 
-def test_backups_page_lists_protects_and_deletes(client):
-    for url in ("/backups/", "/api/catalog"):
+def test_manage_page_lists_protects_and_deletes(client):
+    for url in ("/manage/", "/api/catalog"):
         assert client.get(url).status_code in (302, 401)
     for url in ("/api/catalog/protect", "/api/catalog/delete"):
         assert client.post(url, "{}", content_type="application/json").status_code == 401
     _login(client)
-    page = client.get("/backups/").content.decode()
-    assert '<a href="/backups/" aria-current="page">Backups</a>' in page
+    page = client.get("/manage/").content.decode()
+    assert '<a href="/manage/" aria-current="page">Manage</a>' in page
     assert 'id="catalog-target"' in page and "<option>nas</option>" in page and "/api/catalog/delete" in page
-    assert 'href="/backups/"' in client.get("/restore/").content.decode()  # the tab on every page
-    assert client.post("/backups/").status_code == 405
+    assert 'href="/manage/"' in client.get("/restore/").content.decode()  # the tab on every page
+    assert client.post("/manage/").status_code == 405
+    old = client.get("/backups/")  # its former address, in a bookmark
+    assert old.status_code == 301 and old["Location"] == "/manage/"
     assert client.get("/api/catalog?target=nas").json() == {
-        "backups": [{"path": "lab/ct/2/2026-11-21T20-40-09Z", "target": "nas", "protected": True}]}
+        "backups": [{"path": "lab/ct/2/2026-11-21T20-40-09Z", "target": "nas", "protected": True}],
+        "lock_days": 0}
+    assert client.get("/api/catalog?target=locked").json()["lock_days"] == 180
     names = ["lab/ct/2/2026-11-21T20-40-09Z"]
 
     def post(url, body):
@@ -1632,11 +1639,11 @@ def test_backups_page_lists_protects_and_deletes(client):
     assert 'id="free-space"' in page
 
 
-def test_backups_page_previews_and_applies_the_retention(client):
+def test_manage_page_previews_and_applies_the_retention(client):
     assert client.get("/api/catalog/retention?target=nas").status_code == 401
     assert client.post("/api/catalog/prune", "{}", content_type="application/json").status_code == 401
     _login(client)
-    page = client.get("/backups/").content.decode()
+    page = client.get("/manage/").content.decode()
     assert 'id="preview-button"' in page and 'id="prune-button"' in page
     assert "/api/catalog/retention" in page and "/api/catalog/prune" in page
     assert client.get("/api/catalog/retention?target=nas").json()["target"] == "nas"
@@ -1655,10 +1662,10 @@ def test_backups_page_previews_and_applies_the_retention(client):
     assert client.get("/api/catalog/retention?target=nope").status_code == 400
 
 
-def test_backups_page_runs_the_garbage_collection(client):
+def test_manage_page_runs_the_garbage_collection(client):
     assert client.post("/api/catalog/gc", "{}", content_type="application/json").status_code == 401
     _login(client)
-    page = client.get("/backups/").content.decode()
+    page = client.get("/manage/").content.decode()
     assert 'id="gc-button"' in page and 'id="gc-count-button"' in page and "/api/catalog/gc" in page
     for body in ({"target": "nas", "dry_run": True}, {"target": "local"}):
         response = client.post("/api/catalog/gc", json.dumps(body), content_type="application/json")
@@ -1686,7 +1693,7 @@ def test_backups_page_runs_the_garbage_collection(client):
     ("/api/catalog/delete", {"backups": ["x"], "free": 1}),
     ("/api/catalog/delete", {"backups": ["x"], "target": 3}),
 ])
-def test_backups_page_rejects_bad_requests(client, url, body):
+def test_manage_page_rejects_bad_requests(client, url, body):
     _login(client)
     response = client.post(url, json.dumps(body), content_type="application/json")
     assert response.status_code == 400 and response.json()["error"]
@@ -1698,7 +1705,7 @@ def test_backups_page_rejects_bad_requests(client, url, body):
     (ConfigError("x.y is protected"), 400),
     (OSError("NFS gone"), 502),
 ])
-def test_backups_page_errors_become_json(client, error, status):
+def test_manage_page_errors_become_json(client, error, status):
     _login(client)
     client.fake.error = error
     response = client.post("/api/catalog/delete", json.dumps({"backups": ["x"]}), content_type="application/json")

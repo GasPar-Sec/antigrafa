@@ -25,9 +25,9 @@ NOW = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
 DAY = timedelta(days=1)
 
 
-def _b(when, protected=False, unreadable=""):
+def _b(when, protected=False, unreadable="", locked_until=None):
     return SimpleNamespace(path=when.strftime("s/vm/1/%Y-%m-%dT%H-%M-%SZ"), time=when, protected=protected,
-                           unreadable=unreadable)
+                           unreadable=unreadable, locked_until=locked_until)
 
 
 def _kept(backups, *policies, now=NOW, tz=UTC):

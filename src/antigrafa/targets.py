@@ -15,6 +15,7 @@ collection can remove what the other one is writing.
             <disk>.catalog.didx                    or, a container file by file: its catalog
             protected                              present: never deleted (see ``protect``)
         .trash/                                    backups being deleted (see ``delete_backup``)
+        .retention-lock.json                       the retention lock (see ``lock_days``)
 
 ``<source>`` is the name of the ``[source.<name>]`` section: guests of different
 clusters or platforms never mix, even when their ids are the same.
@@ -39,7 +40,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
 from .chunkstore import ChunkStore
@@ -51,6 +52,7 @@ TRASH_DIR = ".trash"
 CHUNKS_DIR = ".chunks"
 INSTANCE_FILE = ".instance.json"  # in the machine's folder: which machine it belongs to
 PROTECTED_NAME = "protected"
+LOCK_FILE = ".retention-lock.json"  # in the machine's folder: the retention lock, in days
 # The UUID of a backup made before backups had one: derived from its name, so always the same
 LEGACY_UUID_NAMESPACE = uuid.UUID("6f1c3b0e-8a52-4d7e-9b1a-2c4f5e6d7a80")
 
@@ -67,6 +69,14 @@ class BackupNotFound(Exception):
 
 class BackupProtected(Exception):
     pass
+
+
+class BackupLocked(Exception):
+    """The backup is younger than the retention lock: it cannot be deleted yet."""
+
+
+class LockUnreadable(TargetUnavailable):
+    """The retention lock written in the target cannot be read: nothing is deleted."""
 
 
 class TargetOwned(TargetUnavailable):
@@ -98,6 +108,11 @@ def backup_manifest(backup_dir: Path) -> dict:
 def backup_time(name: str) -> datetime:
     """When a backup was taken, from the name of its directory (UTC)."""
     return datetime.strptime(name, TS_FORMAT).replace(tzinfo=timezone.utc)
+
+
+def lock_end(when: datetime, days: int) -> datetime | None:
+    """Until when the retention lock of ``days`` keeps a backup taken ``when`` (None: no lock)."""
+    return when + timedelta(days=days) if days else None
 
 
 def backup_uuid(name: str, manifest: dict) -> str:
@@ -143,12 +158,18 @@ class TargetConfig:
     # "file": fsync every chunk (safe, slow); "filesystem": syncfs at the end of the
     # backup, before the manifest (default); "none": leave it to the kernel.
     sync: str = "filesystem"
+    # No backup deleted before it is this old, whatever asks; written in the target by the
+    # next run that writes, then never lowered (see ``Repository.lock_days``). 0: no lock
+    retention_lock_days: int = 0
 
     def __post_init__(self) -> None:
         if self.kind not in ("local", "nfs"):
             raise ValueError(f"target {self.name}: unknown kind {self.kind!r}")
         if self.sync not in ("file", "filesystem", "none"):
             raise ValueError(f"target {self.name}: unknown sync mode {self.sync!r}")
+        days = self.retention_lock_days
+        if isinstance(days, bool) or not isinstance(days, int) or days < 0:
+            raise ValueError(f"retention_lock_days must be a whole number of days, 0 or more, not {days!r}")
 
 
 def write_json_file(path: Path, data: dict) -> None:
@@ -279,7 +300,8 @@ class Repository:
     def claim(self, machine_id: str) -> None:
         """Before writing (backup, deletion, garbage collection; the caller holds the run
         lock): the machine's folder is this machine's. A target of the older layout is moved
-        into it; a folder that another machine wrote first is refused (``TargetOwned``)."""
+        into it; a folder that another machine wrote first is refused (``TargetOwned``). The
+        retention lock of the configuration is then written in it, when higher."""
         if self.legacy:
             self._move_legacy()
         marker = self.root / INSTANCE_FILE
@@ -293,13 +315,60 @@ class Repository:
             write_json_file(marker, {"instance": self.instance, "machine_id": machine_id, "host": socket.gethostname(),
                                      "since": datetime.now(timezone.utc).isoformat()})
             log.info("target %s: folder %s belongs to this machine", self.cfg.name, self.root)
-            return
-        if not isinstance(owner, dict) or owner.get("machine_id") != machine_id:
+        elif not isinstance(owner, dict) or owner.get("machine_id") != machine_id:
             host = owner.get("host", "?") if isinstance(owner, dict) else "?"
             raise TargetOwned(
                 f"{self.cfg.name}: {self.root} belongs to another Antigrafa machine ({host}): nothing written. "
                 f"Give this one its own folder ([instance] name), or, if it replaces that machine, "
                 f"delete {marker}")
+        self._raise_lock()
+
+    # ------------------------------------------------------------------ retention lock
+
+    def _read_lock(self) -> dict:
+        """The retention lock written in the target ({} when there is none); LockUnreadable
+        when it cannot be read: then nothing is deleted, rather than a lock lifted."""
+        path = self.root / LOCK_FILE
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            raise LockUnreadable(f"{self.cfg.name}: the retention lock {path} cannot be read ({exc}): "
+                                 "no backup is deleted until it reads") from None
+        days = data.get("days") if isinstance(data, dict) else None
+        if isinstance(days, bool) or not isinstance(days, int) or days < 0:
+            raise LockUnreadable(f"{self.cfg.name}: the retention lock {path} holds no number of days: "
+                                 "no backup is deleted until it does")
+        return data
+
+    def lock_days(self) -> int:
+        """The retention lock, in days: no backup younger than that is deleted, whatever asks
+        (``delete``, the retention, the web page; protected or not). The larger of
+        ``retention_lock_days`` and the lock written in the target, so lowering or removing it
+        from the configuration lifts nothing. 0: no lock."""
+        return max(self.cfg.retention_lock_days, self._read_lock().get("days", 0))
+
+    def _raise_lock(self) -> None:
+        """Write ``retention_lock_days`` in the target when it is above the lock already
+        there (claimed, under the run lock); a lower one changes nothing."""
+        wanted = self.cfg.retention_lock_days
+        try:
+            data = self._read_lock()
+        except LockUnreadable as exc:  # left as it is: rewriting it could lower it
+            log.error("%s", exc)
+            return
+        stored = data.get("days", 0)
+        if wanted < stored:
+            log.warning("target %s: retention_lock_days = %d, but the target keeps its lock of %d days "
+                        "(a retention lock is never lowered)", self.cfg.name, wanted, stored)
+        if wanted <= stored:
+            return
+        history = data.get("history") if isinstance(data.get("history"), list) else []
+        history.append({"days": wanted, "at": datetime.now(timezone.utc).isoformat(), "host": socket.gethostname()})
+        write_json_file(self.root / LOCK_FILE, {"days": wanted, "history": history})
+        log.warning("target %s: retention lock of %d days%s: no backup younger than that is deleted, and the "
+                    "lock can never be lowered", self.cfg.name, wanted, f" (was {stored})" if stored else "")
 
     def _move_legacy(self) -> None:
         """The older layout into the machine's folder: ``.chunks`` first (two machines
@@ -493,6 +562,11 @@ class Repository:
         path = self.backup_dir(name)
         if self.is_protected(path):
             raise BackupProtected(f"{self.cfg.name}: {name} is protected (antigrafa unprotect to delete it)")
+        days = self.lock_days()
+        end = lock_end(backup_time(path.name), days)
+        if end is not None and datetime.now(timezone.utc) < end:
+            raise BackupLocked(f"{self.cfg.name}: {name} is locked until {end:%Y-%m-%d %H:%M} UTC "
+                               f"(retention lock of {days} days)")
         trash = self.root / TRASH_DIR
         trash.mkdir(exist_ok=True)
         moved = trash / f"{'_'.join(backup_parts(name))}.{os.getpid()}.{time.time_ns()}"
