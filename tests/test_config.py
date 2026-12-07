@@ -427,3 +427,19 @@ def test_job_needs_a_source_and_picks_the_only_one(tmp_path):
         load_config(_write(tmp_path, MINIMAL + "[scheduler]\nx = 1\n"))
     with pytest.raises(ConfigError, match="data_dir must be a string"):
         load_config(_write(tmp_path, MINIMAL + "[scheduler]\ndata_dir = 1\n"))
+
+
+def test_max_parallel_jobs_defaults_to_one_and_is_read(tmp_path):
+    assert Tuning().max_parallel_jobs == 1  # one backup at a time, as before
+    cfg = load_config(_write(tmp_path, '[target.local]\npath = "/x"\n[tuning]\nmax_parallel_jobs = 3\n'))
+    assert cfg.tuning.max_parallel_jobs == 3
+
+
+@pytest.mark.parametrize("key, value", [
+    ("max_parallel_jobs", 0), ("max_parallel_jobs", 33), ("max_parallel_jobs", "2"), ("max_parallel_jobs", True),
+    ("max_parallel_guests", 0), ("max_parallel_per_host", -1),
+])
+def test_invalid_parallel_limits(tmp_path, key, value):
+    text = '[target.local]\npath = "/x"\n[tuning]\n' + f"{key} = {value!r}\n".replace("True", "true").replace("'", '"')
+    with pytest.raises(ConfigError, match=f"{key} must be a whole number from 1"):
+        load_config(_write(tmp_path, text))

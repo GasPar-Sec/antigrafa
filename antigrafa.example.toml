@@ -137,7 +137,8 @@ port = 8443                   # open https://<this machine>:8443/
 # A job runs by itself on a schedule. They are run by the antigrafa-scheduler service.
 #   antigrafa job list        the jobs and their last result
 #   antigrafa job run <name>  run one now
-# Only one backup, restore or prune runs at a time; the others wait their turn.
+# Backups and restores run up to [tuning] max_parallel_jobs at a time (1 by default); the
+# others wait their turn. A prune or a gc waits until no backup or restore runs.
 # Changes in this file are picked up within 15 seconds: no restart needed.
 #
 # Which guests:
@@ -246,8 +247,13 @@ compression = "zip"
 # The default values suit most setups: change them only to fix a measured problem.
 [tuning]
 chunk_size_mib = 4            # disks are cut into pieces ("chunks") of this size
-max_parallel_guests = 4       # guests backed up at the same time
-max_parallel_per_host = 1     # guests backed up at the same time on one node
+max_parallel_jobs = 1         # backups and restores at the same time (jobs, web page,
+                              # command line); the next one waits. 1 to 32
+max_parallel_guests = 4       # guests backed up at the same time, in each backup
+max_parallel_per_host = 1     # guests read at the same time on one node, every backup
+                              # together
+# A deletion, a prune or a garbage collection waits until no backup or restore runs;
+# backups keep starting meanwhile.
 
 # Writing to the target: Antigrafa writes more pieces at once while the target keeps up,
 # and fewer when a write takes longer than writer_target_latency_ms.

@@ -20,6 +20,7 @@ from typing import Any
 
 from .platforms.base import check_name
 from .retention import RETENTION_RULES, Retention
+from .runlock import MAX_SLOTS
 from .schedule import Schedule, parse_schedule
 from .targets import TargetConfig, default_instance_name
 
@@ -64,8 +65,9 @@ CONTAINER_FORMATS = ("tar", "files")
 @dataclass
 class Tuning:
     chunk_size_mib: int = 4
-    max_parallel_guests: int = 4
-    max_parallel_per_host: int = 1
+    max_parallel_jobs: int = 1  # backups and restores at once, whoever starts them
+    max_parallel_guests: int = 4  # per backup
+    max_parallel_per_host: int = 1  # per node, every backup together
     # Destination
     writer_min_concurrency: int = 1
     writer_max_concurrency: int = 8
@@ -92,6 +94,12 @@ class Tuning:
     container_full_read_days: int = 30  # "files": every file read again after that; 0 = never
 
     def __post_init__(self) -> None:
+        for name, highest in (("max_parallel_jobs", MAX_SLOTS), ("max_parallel_guests", None),
+                              ("max_parallel_per_host", None)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1 or (highest and value > highest):
+                raise ValueError(f"{name} must be a whole number from 1{f' to {highest}' if highest else ''}, "
+                                 f"not {value!r}")
         if self.container_format not in CONTAINER_FORMATS:
             raise ValueError(f"container_format must be {' or '.join(map(repr, CONTAINER_FORMATS))}, "
                              f"not {self.container_format!r}")

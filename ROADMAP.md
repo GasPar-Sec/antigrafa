@@ -208,6 +208,30 @@ collection, which reads every backup left, may tell that one is no longer used.
       and when the next retention runs (the prune job, or the backup job with
       `prune_after`)
 
+## Parallel backups
+
+Several backups at once, whoever starts them (the scheduler, the web page, the command
+line), within limits shared by every run of the machine.
+
+- [x] Step 1: run slots instead of one run lock: `[tuning] max_parallel_jobs` (1 by
+      default, up to 32) backups and restores at once; the next waits for a free slot.
+      A deletion, a prune or a garbage collection takes every slot at once or none: it
+      waits until nothing runs (`delete`, `prune` and `gc` wait instead of refusing), and
+      backups keep starting meanwhile. `max_parallel_per_host` counts the guests read on a
+      node by every backup together; `max_parallel_guests` stays per backup. A guest that
+      another backup is busy with goes to the end of the line: the job backs up its other
+      guests first. The scheduler starts its jobs in parallel (a prune or gc job does not
+      count in the limit)
+- [ ] Step 2: web interface: several runs at once (backups, restores), each followed and
+      cancelled on its own; a deletion, a prune or a gc started from the page waits
+      until nothing runs (shown as waiting, cancellable) instead of being refused
+- [ ] One write controller per target shared by the backups of a process (today each
+      backup adapts its writes and compression on its own: two backups to the same NFS
+      target each think they have it to themselves)
+- [ ] `restore-guest` waits for a backup of the guest it replaces
+- [ ] Measure on a real cluster: two jobs at once on different nodes, then on one node
+      with `max_parallel_per_host = 1`
+
 ## Source load: measure what the guests feel
 
 Today the read throttle (`SourceThrottle`) follows one number: the node's iowait (`wait`

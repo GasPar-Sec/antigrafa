@@ -642,14 +642,18 @@ def test_delete_with_gc_that_cannot_free_fails(gc_config, capsys):
     assert "Space on local not freed: no chunk removed, a backup left cannot be read" in capsys.readouterr().out
 
 
-def test_gc_waits_for_nobody(gc_config, tmp_path, caplog):
+def test_gc_waits_until_no_backup_runs(gc_config, tmp_path, quick_lock, caplog):
+    caplog.set_level(logging.INFO)
     lock = RunLock(tmp_path / "scheduler")
     assert lock.try_acquire({"by": "scheduler", "job": "nightly"})
+    timer = threading.Timer(0.3, lock.release)
+    timer.start()
     try:
-        assert cli.main(["-c", gc_config.path, "gc"]) == 1
+        assert cli.main(["-c", gc_config.path, "gc"]) == 0
     finally:
-        lock.release()
-    assert "job nightly (started by the scheduler) is running" in caplog.text and len(_chunks(gc_config.repo)) == 3
+        timer.join()
+    assert "waiting until no backup or restore runs (now: job nightly (started by the scheduler)" in caplog.text
+    assert len(_chunks(gc_config.repo)) < 3  # collected once the backup ended
 
 
 def test_gc_reports_a_backup_that_cannot_be_read(gc_config, capsys):

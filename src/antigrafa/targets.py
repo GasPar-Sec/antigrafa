@@ -52,6 +52,7 @@ TRASH_DIR = ".trash"
 CHUNKS_DIR = ".chunks"
 INSTANCE_FILE = ".instance.json"  # in the machine's folder: which machine it belongs to
 PROTECTED_NAME = "protected"
+_CLAIMING = threading.Lock()  # claim(): one at a time in this process
 LOCK_FILE = ".retention-lock.json"  # in the machine's folder: the retention lock, in days
 # The UUID of a backup made before backups had one: derived from its name, so always the same
 LEGACY_UUID_NAMESPACE = uuid.UUID("6f1c3b0e-8a52-4d7e-9b1a-2c4f5e6d7a80")
@@ -174,7 +175,7 @@ class TargetConfig:
 
 def write_json_file(path: Path, data: dict) -> None:
     """Replace ``path`` at once: a reader never sees half a file."""
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
     os.replace(tmp, path)
 
@@ -301,7 +302,12 @@ class Repository:
         """Before writing (backup, deletion, garbage collection; the caller holds the run
         lock): the machine's folder is this machine's. A target of the older layout is moved
         into it; a folder that another machine wrote first is refused (``TargetOwned``). The
-        retention lock of the configuration is then written in it, when higher."""
+        retention lock of the configuration is then written in it, when higher. Backups that
+        run at once in this process claim one after the other."""
+        with _CLAIMING:
+            self._claim(machine_id)
+
+    def _claim(self, machine_id: str) -> None:
         if self.legacy:
             self._move_legacy()
         marker = self.root / INSTANCE_FILE

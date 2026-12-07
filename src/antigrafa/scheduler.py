@@ -36,7 +36,7 @@ from .jobs import BackupRunner
 from .liverun import LiveRun
 from .operations import backup_state, new_data_line, prepare_backup, report_lines
 from .progress import Progress
-from .runlock import RunLock, describe, read_json, write_json
+from .runlock import RunLock, describe, for_run, locks_dir, read_json, write_json
 from .schedule import Every
 
 log = logging.getLogger("antigrafa.scheduler")
@@ -143,6 +143,9 @@ def scheduler_status(directory: Path, now: datetime | None = None) -> dict:
     """The scheduler as it last said: running or not, its queue and the job it runs."""
     now = now or _now()
     status = read_json(Path(directory) / STATUS_FILE) or {}
+    running = status.get("running") or []
+    if isinstance(running, str):  # written by a version that ran one job at a time
+        running = [running]
     beat = _parse(status.get("heartbeat"))
     alive = bool(beat) and not status.get("stopped") and abs((now - beat).total_seconds()) <= HEARTBEAT_STALE
     return {
@@ -152,7 +155,7 @@ def scheduler_status(directory: Path, now: datetime | None = None) -> dict:
         "heartbeat": status.get("heartbeat"),
         "stopped": status.get("stopped"),
         "queue": status.get("queue", []) if alive else [],
-        "running": status.get("running") if alive else None,
+        "running": running if alive else [],
     }
 
 
@@ -219,7 +222,8 @@ def execute_job(
         log.info("job %s: %d guest(s) of %s to %s", job.name, len(selected), platform.name, repo.cfg.name)
         if live is not None:
             live.begin(platform.name, repo.cfg.name, selected)
-        runner = runner_class(cfg.tuning, platform, repo, progress=progress, cancel=cancel, on_result=results.append)
+        runner = runner_class(cfg.tuning, platform, repo, progress=progress, cancel=cancel, on_result=results.append,
+                              locks=locks_dir(cfg.scheduler.directory))
         runner.run(selected)
     except Exception as exc:  # the job failed as a whole: its state and the log say why
         error = str(exc) or type(exc).__name__
@@ -361,7 +365,9 @@ class Scheduler:
         self.started = now()
         self._cond = threading.Condition()
         self._queue: deque[str] = deque()
-        self._running: str | None = None
+        self._running: list[str] = []  # in the order they started
+        self._max_jobs = 1  # backup jobs at once (max_parallel_jobs, as last read)
+        self._kinds: dict[str, str] = {}  # job name -> its type, as last read
         self._next: dict[str, tuple[tuple, datetime]] = {}  # cron and at: name -> (schedule, next time)
         self._started_here: dict[str, datetime] = {}  # every: the last starts, if the state is not writable
         self._config_error = ""
@@ -374,8 +380,9 @@ class Scheduler:
             return list(self._queue)
 
     @property
-    def running(self) -> str | None:
-        return self._running
+    def running(self) -> list[str]:
+        with self._cond:
+            return list(self._running)
 
     def check(self, now: datetime | None = None) -> list[str]:
         """Queue the jobs that are due; the names queued."""
@@ -391,6 +398,11 @@ class Scheduler:
             log.info("configuration fixed")
             self._config_error = ""
         self._directory = cfg.scheduler.directory
+        with self._cond:
+            self._kinds = {n: j.type for n, j in cfg.jobs.items()}
+            if self._max_jobs != cfg.tuning.max_parallel_jobs:
+                self._max_jobs = cfg.tuning.max_parallel_jobs
+                self._cond.notify_all()
         queued = []
         for name in set(self._next) - {n for n, j in cfg.jobs.items() if j.enabled}:
             del self._next[name]  # removed or disabled
@@ -408,7 +420,7 @@ class Scheduler:
 
     def _due(self, name: str, job: JobConfig, cfg: Config, now: datetime) -> bool:
         with self._cond:
-            queued, running = name in self._queue, name == self._running
+            queued, running = name in self._queue, name in self._running
         if isinstance(job.timing, Every):
             if queued or running:  # its next time counts from this run's start
                 return False
@@ -433,7 +445,7 @@ class Scheduler:
             return
         with self._cond:
             status = {"pid": os.getpid(), "started": _iso(self.started), "heartbeat": _iso(self._now()),
-                      "queue": list(self._queue), "running": self._running}
+                      "queue": list(self._queue), "running": list(self._running)}
         if stopped:
             status["stopped"] = status["heartbeat"]
         try:
@@ -445,23 +457,44 @@ class Scheduler:
     # -------------------------------------------------------------- running
 
     def work(self) -> None:
-        """The worker: runs the queue, one job at a time, until ``stop``."""
+        """The dispatcher: starts the queued jobs in their order, each in its thread, until
+        ``stop``; then waits for them to end. At most ``max_parallel_jobs`` backup jobs at
+        once; a prune or gc job starts at once and waits, in its thread, until nothing
+        runs (the backups due meanwhile still start)."""
+        threads: list[threading.Thread] = []
         while not self.stop.is_set():
             with self._cond:
-                if not self._queue:
+                name = self._next_job()
+                if name is None:
                     self._cond.wait(self._tick)
                     continue
-                name = self._queue.popleft()
-                self._running = name
+                self._running.append(name)
             self._write_status()
-            try:
-                self.run_job(name)
-            except Exception:  # pragma: no cover - never stops the scheduler
-                log.exception("job %s", name)
-            finally:
-                with self._cond:
-                    self._running = None
-                self._write_status()
+            thread = threading.Thread(target=self._run_one, args=(name,), name=f"job-{name}", daemon=True)
+            thread.start()
+            threads = [t for t in threads if t.is_alive()] + [thread]
+        for thread in threads:
+            thread.join()
+
+    def _next_job(self) -> str | None:
+        """The first queued job that may start now (the caller holds ``_cond``)."""
+        backups = sum(1 for name in self._running if self._kinds.get(name, "backup") == "backup")
+        for name in self._queue:
+            if self._kinds.get(name, "backup") != "backup" or backups < self._max_jobs:
+                self._queue.remove(name)
+                return name
+        return None
+
+    def _run_one(self, name: str) -> None:
+        try:
+            self.run_job(name)
+        except Exception:  # pragma: no cover - never stops the scheduler
+            log.exception("job %s", name)
+        finally:
+            with self._cond:
+                self._running.remove(name)
+                self._cond.notify_all()
+            self._write_status()
 
     def run_job(self, name: str) -> dict | None:
         try:
@@ -473,7 +506,7 @@ class Scheduler:
         if job is None or not job.enabled:
             log.info("job %s not run: %s since it was queued", name, "removed" if job is None else "disabled")
             return None
-        lock = RunLock(cfg.scheduler.directory)
+        lock = for_run(cfg.scheduler.directory, job.type, cfg.tuning.max_parallel_jobs)
         try:
             got = lock.acquire({"by": "scheduler", "job": name, "what": job.type}, self.stop, self._lock_poll,
                                on_wait=lambda holder: log.info("job %s waits for %s to end", name, describe(holder)))
@@ -508,7 +541,9 @@ class Scheduler:
                 self.check()
                 self.stop.wait(self._tick)
         except KeyboardInterrupt:
-            log.info("scheduler stopping%s", f": job {self._running} is cancelled" if self._running else "")
+            running = self.running
+            log.info("scheduler stopping%s", f": job{'s' if len(running) > 1 else ''} {', '.join(running)} "
+                     f"cancelled" if running else "")
         finally:
             self.stop.set()
             with self._cond:

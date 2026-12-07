@@ -54,17 +54,25 @@ def cmd_guests(cfg: Config, args) -> int:
 
 @contextmanager
 def _run_lock(cfg: Config, info: dict) -> Iterator[None]:
-    """The run lock, waiting for the backup, restore or deletion running elsewhere (the
-    scheduler, the web page): one run at a time, so a garbage collection never removes a
-    chunk that a run is writing or reading."""
+    """The run lock, waiting for its turn: a backup or a restore for one of the
+    ``max_parallel_jobs`` run slots; a deletion, a prune or a garbage collection until no
+    backup or restore runs anywhere (the scheduler, the web page, another command), so that
+    it never removes a chunk a run is writing or reading. Ctrl+C gives up."""
     import threading
 
-    from .runlock import RunLock, describe
+    from .runlock import EXCLUSIVE, describe, for_run
 
-    lock = RunLock(cfg.scheduler.directory)
+    what = info["what"]
+    lock = for_run(cfg.scheduler.directory, what, cfg.tuning.max_parallel_jobs)
+
+    def waiting(holder) -> None:
+        if what in EXCLUSIVE:
+            log.info("waiting until no backup or restore runs (now: %s; Ctrl+C to give up)", describe(holder))
+        else:
+            log.info("waiting for %s to end", describe(holder))
+
     try:
-        lock.acquire({"by": "cli", **info}, threading.Event(),
-                     on_wait=lambda holder: log.info("waiting for %s to end", describe(holder)))
+        lock.acquire({"by": "cli", **info}, threading.Event(), on_wait=waiting)
     except OSError as exc:
         raise ConfigError(f"cannot take the run lock in {cfg.scheduler.directory}: {exc}") from None
     try:
@@ -75,6 +83,7 @@ def _run_lock(cfg: Config, info: dict) -> Iterator[None]:
 
 def cmd_backup(cfg: Config, args) -> int:
     from .jobs import BackupRunner
+    from .runlock import locks_dir
 
     platform = _platform(cfg, args.source)
     guests = select_guests(platform.guests(), args.guest, args.all, args.exclude)
@@ -84,7 +93,8 @@ def cmd_backup(cfg: Config, args) -> int:
     progress = args.progress_bar
     with _run_lock(cfg, {"what": "backup"}):
         repo = _repo(cfg, args.target, claim=True)
-        runner = BackupRunner(cfg.tuning, platform, repo, progress=progress, full_read=args.full_read)
+        runner = BackupRunner(cfg.tuning, platform, repo, progress=progress, full_read=args.full_read,
+                              locks=locks_dir(cfg.scheduler.directory))
         started = datetime.now().astimezone()
         start = time.monotonic()
         try:
@@ -182,7 +192,7 @@ def cmd_delete(cfg: Config, args) -> int:
     if not args.yes and not _confirm(f"Delete these {count} backup(s) from {repo.cfg.name}?"):
         print("nothing deleted")
         return 1
-    with cleanup.run_lock(cfg.scheduler.directory, {"by": "cli", "what": "deletion"}):
+    with _run_lock(cfg, {"what": "deletion"}):
         repo.claim(operations.machine_id(cfg))  # the paths stay the same if the folder moves
         if args.gc:
             progress = _items(args.progress_bar, "free")
@@ -226,7 +236,7 @@ def cmd_prune(cfg: Config, args) -> int:
         print("nothing deleted")
         return 1
     # Planned again under the lock: what changed since the preview is taken into account
-    with cleanup.run_lock(cfg.scheduler.directory, {"by": "cli", "what": "prune"}):
+    with _run_lock(cfg, {"what": "prune"}):
         outcomes = prune.prune(cfg, scope, targets, by="the command line")
     for line in prune.report_lines(outcomes):
         print(line)
@@ -259,7 +269,7 @@ def cmd_gc(cfg: Config, args) -> int:
     if args.dry_run:
         results = garbage.collect_targets(cfg, targets, dry_run=True, progress=progress)
     else:
-        with cleanup.run_lock(cfg.scheduler.directory, {"by": "cli", "what": "garbage collection"}):
+        with _run_lock(cfg, {"what": "garbage collection"}):
             results = garbage.collect_targets(cfg, targets, progress=progress)
     progress.finish()
     for result in results:
@@ -523,7 +533,7 @@ def _print_jobs(cfg: Config) -> None:
     status = scheduler_status(cfg.scheduler.directory)
     if status["alive"]:
         print(f"scheduler: running since {_when(status['started'])} (pid {status['pid']})"
-              + (f", running {status['running']}" if status["running"] else "")
+              + (f", running {', '.join(status['running'])}" if status["running"] else "")
               + (f", queue: {', '.join(status['queue'])}" if status["queue"] else ""))
     else:
         print("scheduler: not running (antigrafa scheduler): jobs only run with it")
@@ -558,13 +568,13 @@ def cmd_job_run(cfg: Config, args) -> int:
     import threading
 
     from .liverun import LiveRun
-    from .runlock import RunLock, describe
+    from .runlock import describe, for_run
     from .scheduler import execute_job
 
     job = cfg.jobs.get(args.name)
     if job is None:
         raise ConfigError(f"unknown job {args.name} ({', '.join(sorted(cfg.jobs)) or 'none configured'})")
-    lock = RunLock(cfg.scheduler.directory)
+    lock = for_run(cfg.scheduler.directory, job.type, cfg.tuning.max_parallel_jobs)
     stop = threading.Event()
     try:
         lock.acquire({"by": "cli", "job": job.name, "what": job.type}, stop,

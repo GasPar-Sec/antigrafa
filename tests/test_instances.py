@@ -258,14 +258,6 @@ def test_a_machine_id_that_cannot_be_made_is_an_error(tmp_path):
 # --------------------------------------------------------------------------- the commands
 
 
-@pytest.fixture
-def quick_lock(monkeypatch):
-    """The commands wait for the run lock checking every 50 ms, not 5 s."""
-    real = runlock.RunLock.acquire
-    monkeypatch.setattr(runlock.RunLock, "acquire", lambda self, info, stop, poll=5.0, on_wait=None:
-                        real(self, info, stop, 0.05, on_wait))
-
-
 def _held_for(directory, seconds):
     lock = runlock.RunLock(directory)
     assert lock.try_acquire({"by": "scheduler", "job": "nightly"})

@@ -3,6 +3,8 @@
 import logging
 import os
 import shutil
+import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -369,15 +371,20 @@ def test_delete_without_a_terminal_needs_yes(lock_config, backup, monkeypatch, c
     assert "add --yes" in caplog.text and len(backup[0].list_snapshots()) == 1
 
 
-def test_delete_waits_for_nobody(lock_config, backup, tmp_path, caplog):
+def test_delete_waits_until_no_restore_runs(lock_config, backup, tmp_path, quick_lock, caplog):
+    caplog.set_level(logging.INFO)
     other = RunLock(tmp_path / "sched")
     assert other.try_acquire({"by": "web", "what": "restore", "run": 4})
+    timer = threading.Timer(0.3, other.release)
+    timer.start()
+    start = time.monotonic()
     try:
-        assert cli.main(["-c", lock_config, "delete", "--yes", SNAP]) == 1
+        assert cli.main(["-c", lock_config, "delete", "--yes", SNAP]) == 0
     finally:
-        other.release()
-    assert "restore #4 of the web interface is running" in caplog.text
-    assert len(backup[0].list_snapshots()) == 1
+        timer.join()
+    assert time.monotonic() - start >= 0.25  # deleted only once the restore ended
+    assert "waiting until no backup or restore runs (now: restore #4 of the web interface" in caplog.text
+    assert backup[0].list_snapshots() == []
 
 
 def test_delete_by_guest(lock_config, backup, capsys):

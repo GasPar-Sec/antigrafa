@@ -361,7 +361,7 @@ def test_container_options_are_checked():
 
 def _lock_only(tmp_path):
     """What the restore commands use of the configuration: the run lock's directory."""
-    return SimpleNamespace(scheduler=SchedulerConfig(data_dir=str(tmp_path / "sched")))
+    return SimpleNamespace(scheduler=SchedulerConfig(data_dir=str(tmp_path / "sched")), tuning=Tuning())
 
 
 def _args(**kw):

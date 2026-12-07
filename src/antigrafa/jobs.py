@@ -16,11 +16,12 @@ import logging
 import shutil
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, TypeVar
+from typing import Callable, Protocol, TypeVar
 
 from . import __version__
 from .adaptive import MiB, SourceThrottle, WriteController, WriteTuning
@@ -43,6 +44,7 @@ from .pipeline import ChunkWriter, StreamStats, backup_records, raw_records
 from .treestore import load_catalog, store_catalog
 from .platforms.base import DiskSource, Guest, Platform
 from .progress import Progress, human_bytes
+from .runlock import FileSlot
 from .reconnect import Meter, ReconnectingReader, ReconnectingScan, StreamWatch
 from .targets import Repository
 
@@ -51,6 +53,30 @@ log = logging.getLogger(__name__)
 SNAP_PREFIX = "antigrafa_"
 
 T = TypeVar("T")
+
+GUEST_POLL = 2.0  # seconds between two looks at a guest another backup is busy with
+
+
+class _Slot(Protocol):
+    def acquire(self, stop: threading.Event) -> bool: ...
+
+    def release(self) -> None: ...
+
+
+class _Semaphore:
+    """A ``threading.Semaphore`` waited for as a ``FileSlot`` is: until it is free or ``stop``."""
+
+    def __init__(self, semaphore: threading.Semaphore) -> None:
+        self._semaphore = semaphore
+
+    def acquire(self, stop: threading.Event, poll: float = 0.2) -> bool:
+        while not stop.is_set():
+            if self._semaphore.acquire(timeout=poll):
+                return True
+        return False
+
+    def release(self) -> None:
+        self._semaphore.release()
 
 # Phases of a guest backup, in order (keys of GuestResult.timings)
 PHASES = ("wait", "prepare", "snapshot", "transfer", "cleanup", "flush")
@@ -157,8 +183,13 @@ class BackupRunner:
         cancel: threading.Event | None = None,
         on_result: Callable[[GuestResult], None] | None = None,
         full_read: bool = False,
+        locks: Path | None = None,
     ) -> None:
         self.tuning = tuning
+        # Folder of the locks shared by every backup of this machine (other jobs, the web
+        # page, the command line): the guests read at once on a node, one backup of a guest
+        # at a time. None: this backup's own limits only
+        self.locks = Path(locks) if locks is not None else None
         # Containers read file by file: every file read again, none taken as unchanged
         self.full_read = full_read
         # Set: the disks being read stop at the next chunk, guests not started never start
@@ -205,19 +236,61 @@ class BackupRunner:
                 )
             return self._throttles[host]
 
-    def _host_slot(self, host: str) -> threading.Semaphore:
+    def _host_slot(self, host: str) -> _Slot:
+        """The right to read one more guest of ``host``: ``max_parallel_per_host`` for every
+        backup of the machine together (only this one's without ``locks``)."""
+        if self.locks is not None:
+            return FileSlot(self.locks / "hosts", f"{self.platform.name}.{host}", self.tuning.max_parallel_per_host)
         with self._lock:
             if host not in self._host_slots:
                 self._host_slots[host] = threading.Semaphore(self.tuning.max_parallel_per_host)
-            return self._host_slots[host]
+            return _Semaphore(self._host_slots[host])
+
+    def _guest_lock(self, g: Guest) -> FileSlot | None:
+        """Held while ``g`` is backed up: another job that backs it up at the same time waits."""
+        if self.locks is None:
+            return None
+        return FileSlot(self.locks / "guests", f"{self.platform.name}.{g.kind}.{g.id}")
 
     def run(self, guests: list[Guest]) -> list[GuestResult]:
+        """Back up ``guests``, ``max_parallel_guests`` at a time; the results in their order.
+        A guest another backup is busy with goes to the end of the line: the others first,
+        then it, once that backup has ended."""
         self._guests_total = len(guests)
         self._guests_done = 0
         self._announce(guests)
         self._update_status()
-        with ThreadPoolExecutor(max_workers=self.tuning.max_parallel_guests, thread_name_prefix="guest") as pool:
-            return list(pool.map(self._safe_backup, guests))
+        results: list[GuestResult | None] = [None] * len(guests)
+        line = deque(enumerate(guests))
+        line_lock = threading.Lock()
+        told: set[int] = set()
+
+        def worker() -> None:
+            while True:
+                with line_lock:
+                    if not line:
+                        return
+                    i, g = line.popleft()
+                lock = self._guest_lock(g)
+                if self.cancel.is_set() or lock is None or lock.try_acquire():
+                    try:
+                        results[i] = self._safe_backup(g)
+                    finally:
+                        if lock is not None:
+                            lock.release()
+                    continue
+                if i not in told:
+                    told.add(i)
+                    log.info("%s: another backup of this guest is running: it waits for it to end", g.label)
+                with line_lock:
+                    line.append((i, g))
+                self.cancel.wait(GUEST_POLL)
+
+        workers = max(1, min(self.tuning.max_parallel_guests, len(guests)))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="guest") as pool:
+            for future in [pool.submit(worker) for _ in range(workers)]:
+                future.result()
+        return [r for r in results if r is not None]
 
     def _announce(self, guests: list[Guest]) -> None:
         """Every disk of the run in the overall progress from the start (estimated sizes)."""
@@ -263,10 +336,11 @@ class BackupRunner:
     def backup_guest(self, g: Guest, timings: dict[str, float] | None = None) -> GuestResult:
         timings = {} if timings is None else timings
         slot = self._host_slot(g.host)
-        with _timed(timings, "wait"):  # other guests of the same host first
-            slot.acquire()
+        with _timed(timings, "wait"):  # other guests of the same host first, from any backup
+            if not slot.acquire(self.cancel):
+                raise BackupCancelled()  # cancelled while waiting: nothing done yet
         try:
-            self._check_cancel()  # cancelled while waiting: nothing done yet
+            self._check_cancel()
             with _timed(timings, "prepare"):
                 now = datetime.now(timezone.utc)
                 snapname = SNAP_PREFIX + now.strftime("%Y%m%dT%H%M%S")
