@@ -127,7 +127,7 @@ class FakeRunner:
     fail = set()
     raw_bytes = 3 * 1024 * 1024
 
-    def __init__(self, tuning, platform, repo, progress=None, full_read=False):
+    def __init__(self, tuning, platform, repo, progress=None, full_read=False, locks=None):
         self.platform = platform
         self.full_read = full_read
         self.controller = FakeController(FakeRunner.raw_bytes)
@@ -545,9 +545,9 @@ def test_backup_hands_the_progress_line_to_the_runner(config, fake_runner, loggi
     seen = {}
     original = fake_runner.__init__
 
-    def init(self, tuning, platform, repo, progress=None, full_read=False):
+    def init(self, tuning, platform, repo, progress=None, full_read=False, locks=None):
         seen["progress"] = progress
-        original(self, tuning, platform, repo, progress, full_read)
+        original(self, tuning, platform, repo, progress, full_read, locks)
 
     fake_runner.__init__ = init
     try:

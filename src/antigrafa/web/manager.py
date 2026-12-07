@@ -10,8 +10,10 @@ run is also written to the scheduler's ``runs/`` directory when it starts and wh
 ends, as the scheduler's jobs are (see ``antigrafa.liverun``): the last runs (state,
 results, log, report) stay listed after the server or the machine restarts.
 
-One run at a time, with the scheduler too: a run holds the run lock of the scheduler's
-directory (see ``antigrafa.runlock``); while a scheduled job runs, nothing starts here.
+One run at a time here; with the scheduler and the command line, up to
+``max_parallel_jobs`` backups and restores at once: a run holds a run slot of the
+scheduler's directory (see ``antigrafa.runlock``), and is refused when none is free. A
+deletion, a prune or a garbage collection is refused while anything runs.
 A job started from the page ("run now") records its start and result in the job's
 state, as the scheduler does: a backup job, a prune job (the retention) or a gc job (the
 garbage collection), each followed in the run panel.
@@ -48,7 +50,7 @@ from ..overview import SizeCache, disk_usage, machine_info, root_path
 from ..platforms.base import Guest, PlatformError, RestoreRequest
 from ..progress import Progress
 from ..restore import restore_guest
-from ..runlock import RunLock, describe, write_json
+from ..runlock import RunLock, describe, for_run, locks_dir, write_json
 from ..targets import BackupNotFound, ManifestUnreadable, backup_manifest, backup_uuid, mount_fstype
 
 log = logging.getLogger(__name__)
@@ -759,7 +761,8 @@ class BackupManager:
                 run = Run(self._next_id, user, platform.name, repo.cfg.name, selected, job=job, lock=lock)
                 self._next_id += 1
             runner = self._runner_class(
-                cfg.tuning, platform, repo, progress=run.progress, cancel=run.cancel, on_result=run.results.append
+                cfg.tuning, platform, repo, progress=run.progress, cancel=run.cancel, on_result=run.results.append,
+                locks=locks_dir(cfg.scheduler.directory),
             )
             thread = threading.Thread(target=self._execute, args=(run, runner), name=f"backup-{run.id}", daemon=True)
             with self._lock:
@@ -788,8 +791,9 @@ class BackupManager:
             self._busy = True
             self._busy_what = what
         try:
-            directory = self.config().scheduler.directory
-            lock = RunLock(directory)
+            cfg = self.config()
+            directory = cfg.scheduler.directory
+            lock = for_run(directory, what, cfg.tuning.max_parallel_jobs)
             try:
                 got = lock.try_acquire({"by": "web", "what": what, "user": user, "job": job})
             except OSError as exc:

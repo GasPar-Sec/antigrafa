@@ -1,18 +1,28 @@
-"""One run at a time across processes: the scheduler, the web interface, the command line.
+"""Runs across processes (the scheduler, the web interface, the command line): how many at
+once, and what waits for what.
 
-``run.lock`` in the scheduler's directory is locked (an OS lock: released by the system
-if the process dies) by whoever runs a backup, a restore, a deletion, a prune or a
-garbage collection; ``run.json`` next to it says what runs, for the other side's
-messages. A job due while another run is in progress waits for the lock, as do
-``antigrafa backup`` and the restores; the web interface, ``delete``, ``prune`` and ``gc``
-refuse to start (they say what runs). So a garbage collection never removes a chunk that
-a run is writing or reading.
+Run slots in the scheduler's directory (``run.lock``, ``run-1.lock``...: OS locks,
+released by the system if the process dies), each with a ``.json`` that says what runs,
+for the other side's messages:
+
+- a backup or a restore takes one of the first ``max_parallel_jobs`` slots: that many run
+  at once, whoever starts them; the next waits for a free slot (the scheduler, ``antigrafa
+  backup``, the restores) or is refused (the web interface);
+- a deletion, a prune or a garbage collection takes every slot at once, or none: it waits
+  until nothing else runs, and meanwhile never keeps a backup from starting. So a garbage
+  collection never removes a chunk that a run is writing or reading.
+
+``FileSlot``: the same kind of lock for a limit shared by every run of the machine, such
+as the guests read at once on one node (``max_parallel_per_host``), or one backup of a
+guest at a time.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -21,6 +31,8 @@ from pathlib import Path
 
 LOCK_FILE = "run.lock"
 INFO_FILE = "run.json"
+# Run slots: max_parallel_jobs is at most this; an exclusive run locks them all
+MAX_SLOTS = 32
 
 
 def _try_lock(fd: int) -> bool:
@@ -107,30 +119,111 @@ def describe(info: dict | None) -> str:
     return f"{what}{run} of the web interface" if info.get("by") == "web" else what
 
 
+def _open_locked(path: Path) -> int | None:
+    """``path`` opened and locked, or None when someone else holds it."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    if _try_lock(fd):
+        return fd
+    os.close(fd)
+    return None
+
+
+def _close_locked(fd: int) -> None:
+    try:
+        _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def _is_locked(path: Path) -> bool:
+    """Someone (here or in another process) holds ``path``."""
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        if _try_lock(fd):
+            _unlock(fd)
+            return False
+        return True
+    finally:
+        os.close(fd)
+
+
+# Runs that take every slot: they wait until nothing else runs
+EXCLUSIVE = frozenset({"deletion", "prune", "gc", "garbage collection"})
+
+
+def for_run(directory: Path, what: str, slots: int) -> RunLock:
+    """The lock a run of kind ``what`` takes ("backup", "restore", "prune"...), with
+    ``max_parallel_jobs`` = ``slots``."""
+    return RunLock(directory, slots, exclusive=what in EXCLUSIVE)
+
+
+def locks_dir(directory: Path) -> Path:
+    """The folder of the ``FileSlot`` locks, in the scheduler's directory."""
+    return Path(directory) / "locks"
+
+
+def slot_paths(directory: Path, count: int) -> list[tuple[Path, Path]]:
+    """(lock file, info file) of the first ``count`` run slots: ``run.lock``/``run.json``,
+    then ``run-1.lock``/``run-1.json``..."""
+    return [(directory / (LOCK_FILE if i == 0 else f"run-{i}.lock"),
+             directory / (INFO_FILE if i == 0 else f"run-{i}.json")) for i in range(count)]
+
+
 class RunLock:
-    def __init__(self, directory: Path) -> None:
+    """A backup or a restore takes one of the ``slots`` first run slots (``max_parallel_jobs``):
+    several run at once, never more than that, whichever process starts them. A deletion,
+    a prune or a garbage collection (``exclusive``) takes every slot at once, or none: it
+    runs once nothing else does, and meanwhile never keeps a backup from starting."""
+
+    def __init__(self, directory: Path, slots: int = 1, exclusive: bool = False) -> None:
         self.directory = Path(directory)
-        self._fd: int | None = None
+        self.slots = max(1, min(int(slots), MAX_SLOTS))
+        self.exclusive = exclusive
+        self._fds: list[int] = []
+        self._info_path: Path | None = None
         self._info: dict | None = None
 
     @property
     def held(self) -> bool:
-        return self._fd is not None
+        return bool(self._fds)
 
     def try_acquire(self, info: dict) -> bool:
         """Take the lock if it is free; ``info`` says what runs. Raises OSError if the
         directory cannot be created or written."""
-        if self._fd is not None:
+        if self._fds:
             raise RuntimeError("run lock already held")
         self.directory.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.directory / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
-        if not _try_lock(fd):
-            os.close(fd)
-            return False
-        self._fd = fd
-        self._info = {"pid": os.getpid(), "since": datetime.now().astimezone().isoformat(), **info}
+        paths = slot_paths(self.directory, MAX_SLOTS if self.exclusive else self.slots)
+        got: list[int] = []
+        info_path = None
         try:
-            write_json(self.directory / INFO_FILE, self._info)
+            for lock_path, json_path in paths:
+                fd = _open_locked(lock_path)
+                if fd is not None:
+                    got.append(fd)
+                    if not self.exclusive:
+                        info_path = json_path
+                        break
+                elif self.exclusive:
+                    break
+        except BaseException:
+            for fd in got:
+                _close_locked(fd)
+            raise
+        if not got or (self.exclusive and len(got) < len(paths)):
+            for fd in got:
+                _close_locked(fd)
+            return False
+        self._fds = got
+        self._info_path = info_path or paths[0][1]
+        self._info = {"pid": os.getpid(), "since": datetime.now().astimezone().isoformat(), **info}
+        if self.exclusive:
+            self._info["exclusive"] = True
+        try:
+            write_json(self._info_path, self._info)
         except BaseException:
             self.release()
             raise
@@ -150,33 +243,85 @@ class RunLock:
         return False
 
     def release(self) -> None:
-        fd, self._fd, self._info = self._fd, None, None
-        if fd is None:
+        fds, self._fds, self._info = self._fds, [], None
+        info_path, self._info_path = self._info_path, None
+        if not fds:
             return
         try:
-            (self.directory / INFO_FILE).unlink(missing_ok=True)
+            if info_path is not None:
+                info_path.unlink(missing_ok=True)
         except OSError:  # pragma: no cover - the lock is released anyway
             pass
-        try:
-            _unlock(fd)
-        finally:
-            os.close(fd)
+        for fd in fds:
+            _close_locked(fd)
+
+    def holders(self) -> list[dict]:
+        """What runs (here or in other processes), oldest slot first; [] when nothing does."""
+        if self._info is not None and self.exclusive:
+            return [dict(self._info)]
+        found = []
+        for lock_path, json_path in slot_paths(self.directory, MAX_SLOTS):
+            if self._info is not None and json_path == self._info_path:
+                found.append(dict(self._info))
+            elif (json_path.exists() or lock_path == self.directory / LOCK_FILE) and _is_locked(lock_path):
+                found.append(read_json(json_path) or {})
+        return found
 
     def holder(self) -> dict | None:
-        """What runs (here or in another process); None when nothing does."""
-        if self._info is not None:
-            return dict(self._info)
-        path = self.directory / LOCK_FILE
-        if not path.exists():
-            return None
-        try:
-            fd = os.open(path, os.O_RDWR)
-        except OSError:
-            return None
-        try:
-            if _try_lock(fd):  # free: nobody runs
-                _unlock(fd)
-                return None
-        finally:
-            os.close(fd)
-        return read_json(self.directory / INFO_FILE) or {}
+        """What runs (the first of them); None when nothing does."""
+        found = self.holders()
+        return found[0] if found else None
+
+
+def _file_name(name: str) -> str:
+    """``name`` usable as a file name on every system, never the same for two names."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+    if safe == name and not name.startswith("."):
+        return name
+    return f"{safe.lstrip('.')}-{hashlib.sha256(name.encode()).hexdigest()[:8]}"
+
+
+class FileSlot:
+    """One of ``count`` lock files ``<directory>/<name>.<i>.lock``: a semaphore shared by
+    the threads and the processes of this machine (a node's guests read at once, one
+    backup of a guest at a time). Released by the system if the process dies."""
+
+    def __init__(self, directory: Path, name: str, count: int = 1) -> None:
+        self.directory = Path(directory)
+        self.name = _file_name(name)
+        self.count = max(1, int(count))
+        self._fd: int | None = None
+
+    @property
+    def held(self) -> bool:
+        return self._fd is not None
+
+    def try_acquire(self) -> bool:
+        if self._fd is not None:
+            raise RuntimeError(f"{self.name} already held")
+        self.directory.mkdir(parents=True, exist_ok=True)
+        for i in range(self.count):
+            fd = _open_locked(self.directory / f"{self.name}.{i}.lock")
+            if fd is not None:
+                self._fd = fd
+                return True
+        return False
+
+    def acquire(self, stop: threading.Event, poll: float = 1.0) -> bool:
+        """Wait for a free slot; False if ``stop`` is set first."""
+        while not stop.is_set():
+            if self.try_acquire():
+                return True
+            stop.wait(poll)
+        return False
+
+    def release(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            _close_locked(fd)
+
+    def __enter__(self) -> FileSlot:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release()

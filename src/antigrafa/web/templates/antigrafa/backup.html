@@ -133,7 +133,7 @@ function showScheduler(s) {
   const p = $("scheduler-state");
   if (s.alive) {
     let text = `Scheduler running since ${time(s.started)}.`;
-    if (s.running) text += ` Running: ${s.running}.`;
+    if (s.running.length) text += ` Running: ${s.running.join(", ")}.`;
     if (s.queue.length) text += ` Waiting: ${s.queue.join(", ")}.`;
     p.textContent = text;
     p.className = "muted";
@@ -161,7 +161,7 @@ async function loadJobs() {
       button.addEventListener("click", () => runJob(j, button));
       const action = el("td");
       action.append(button);
-      const running = data.scheduler.running === j.name;
+      const running = data.scheduler.running.includes(j.name);
       tr.append(name, el("td", j.what), retentionCell(j), el("td", j.schedule),
         el("td", running ? "running now" : j.next ? time(j.next) : "—"), lastRun(j.last), action);
       tbody.append(tr);

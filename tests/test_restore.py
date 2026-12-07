@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from antigrafa.chunkstore import ChunkStore, digest_of
-from antigrafa.config import SchedulerConfig
+from antigrafa.config import SchedulerConfig, Tuning
 from antigrafa.index import write_index, write_manifest
 from antigrafa.platforms.base import Guest, RestoreDisk, RestoreRequest
 from antigrafa.platforms.proxmox import ProxmoxPlatform, ProxmoxSettings
@@ -804,7 +804,7 @@ def test_restore_guest_command(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(cli, "_repo", lambda cfg, target: repo)
     monkeypatch.setattr(cli, "_platform", platform)
-    cfg = SimpleNamespace(scheduler=SchedulerConfig(data_dir=str(tmp_path / "sched")))
+    cfg = SimpleNamespace(scheduler=SchedulerConfig(data_dir=str(tmp_path / "sched")), tuning=Tuning())
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
     args = cli.build_parser().parse_args(["restore-guest", "c1/vm/650/2026-11-21T10-00-00Z", "--host", "pve1",
                                           "--storage", "thick", "--jobs", "2"])

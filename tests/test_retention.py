@@ -592,14 +592,18 @@ def test_prune_with_nothing_to_delete(prune_config, capsys):
     assert "Retention on local: 0 backup(s) would be deleted, 2 kept" in capsys.readouterr().out
 
 
-def test_prune_waits_for_nobody(prune_config, tmp_path, caplog):
+def test_prune_waits_until_no_backup_runs(prune_config, tmp_path, quick_lock, caplog):
+    caplog.set_level(logging.INFO)
     lock = RunLock(tmp_path / "sched")
     assert lock.try_acquire({"by": "scheduler", "job": "nightly"})
+    timer = threading.Timer(0.3, lock.release)
+    timer.start()
     try:
-        assert cli.main(["-c", prune_config.path, "prune", "--yes"]) == 1
+        assert cli.main(["-c", prune_config.path, "prune", "--yes"]) == 0
     finally:
-        lock.release()
-    assert "job nightly (started by the scheduler) is running" in caplog.text and len(_left(prune_config.repo)) == 5
+        timer.join()
+    assert "waiting until no backup or restore runs (now: job nightly (started by the scheduler)" in caplog.text
+    assert len(_left(prune_config.repo)) < 5  # pruned once the backup ended
 
 
 def test_prune_without_a_retention(config, tmp_path, capsys, caplog):
