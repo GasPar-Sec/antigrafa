@@ -25,9 +25,9 @@ NOW = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
 DAY = timedelta(days=1)
 
 
-def _b(when, protected=False, unreadable=""):
+def _b(when, protected=False, unreadable="", locked_until=None):
     return SimpleNamespace(path=when.strftime("s/vm/1/%Y-%m-%dT%H-%M-%SZ"), time=when, protected=protected,
-                           unreadable=unreadable)
+                           unreadable=unreadable, locked_until=locked_until)
 
 
 def _kept(backups, *policies, now=NOW, tz=UTC):
@@ -113,7 +113,7 @@ def test_keep_days_keeps_everything_recent_besides_the_other_rules():
     recent = {b.time for b in backups if b.time >= NOW - 2 * DAY}
     evenings = {NOW.replace(hour=22) - d * DAY for d in range(5)}  # daily counts its 5 days on its own
     assert set(kept) == recent | evenings
-    assert kept[NOW.replace(hour=2)] == "last 2 days (job0)" and kept[NOW.replace(hour=22) - 4 * DAY] == "daily (job0)"
+    assert kept[NOW.replace(hour=2)] == "last 2 days (job0), until 2026-12-06 02:00 UTC" and kept[NOW.replace(hour=22) - 4 * DAY] == "daily (job0)"
 
 
 def test_the_newest_backup_is_always_kept():
@@ -151,7 +151,8 @@ def test_two_policies_keep_what_either_keeps():
     backups = _daily(10)
     kept = _kept(backups, Retention(last=2), Retention(days=4))
     assert set(kept) == {b.time for b in backups if b.time >= NOW - 4 * DAY}
-    assert kept[backups[1].time] == "last (job0)" and kept[backups[3].time] == "last 4 days (job1)"
+    assert kept[backups[1].time] == "last (job0)" and kept[backups[3].time] == (
+        f"last 4 days (job1), until {backups[3].time + 4 * DAY:%Y-%m-%d %H:%M} UTC")
 
 
 def test_a_policy_without_rules_keeps_everything_for_the_others():
@@ -314,6 +315,19 @@ def test_a_disabled_job_is_not_run_but_its_retention_counts(lab):
     prune.prune(lab.cfg, scope, ["nas"], by="t", now=lab.now)
     assert _days(lab.repos["nas"], "100") == [8, 9, 10]  # old's last 3 kept
     assert len(_left(lab.repos["nas"], "101")) == 10  # only old covers it: not pruned
+
+
+def test_only_the_backups_of_the_preview_are_deleted(lab):
+    lab.cfg.jobs = {"n": _job("n", target="nas", all=False, guests=["100"], keep_last=3)}
+    [preview] = prune.prune(lab.cfg, [lab.cfg.jobs["n"]], ["nas"], by="t", now=lab.now, dry_run=True)
+    previewed = {b.path for b in preview.remove[1:]}  # the newest of them was not in the preview
+    [o] = prune.prune(lab.cfg, [lab.cfg.jobs["n"]], ["nas"], by="t", now=lab.now, only=previewed)
+    assert _days(lab.repos["nas"], "100") == [7, 8, 9, 10] and len(o.result.deleted) == 6
+    [plan] = o.guests
+    assert plan.keep[-1] == (preview.remove[0], prune.NOT_PREVIEWED) and o.kept == 4
+    assert [b.time for b, _ in plan.keep] == sorted((b.time for b, _ in plan.keep), reverse=True)
+    [o] = prune.prune(lab.cfg, [lab.cfg.jobs["n"]], ["nas"], by="t", now=lab.now, only=set())
+    assert o.result.deleted == [] and _days(lab.repos["nas"], "100") == [7, 8, 9, 10]
 
 
 def test_a_dry_run_deletes_nothing(lab):

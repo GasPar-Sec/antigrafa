@@ -16,7 +16,9 @@ Whatever the rules, the newest backup of the guest is kept (the base of its next
 and never a guest left without a backup); a protected backup is kept and not counted;
 a backup whose manifest cannot be read is kept and not counted (``antigrafa delete``
 removes it). Every rule at 0: every backup is kept. Several policies (two jobs back up
-the guest to the same target): a backup is kept when one of them keeps it.
+the guest to the same target): a backup is kept when one of them keeps it. Last, a backup
+the rules would delete but the retention lock of the target still keeps is kept ("locked
+until ..."); it counts for the rules like any other.
 """
 
 from __future__ import annotations
@@ -73,6 +75,7 @@ class Dated(Protocol):
     time: datetime  # aware
     protected: bool
     unreadable: str
+    locked_until: datetime | None  # the retention lock keeps it until then
 
 
 def _calendar(newest_first: Sequence[Dated], policy: Retention, tz: tzinfo | None) -> dict[str, str]:
@@ -127,5 +130,10 @@ def keep_reasons(
             since = now - timedelta(days=policy.days)
             for b in counted:
                 if b.time >= since:
-                    reasons.setdefault(b.path, f"last {_plural(policy.days, 'day')} ({job})")
+                    until = b.time + timedelta(days=policy.days)
+                    reasons.setdefault(b.path, f"last {_plural(policy.days, 'day')} ({job}), until "
+                                               f"{until:%Y-%m-%d %H:%M} UTC")
+    for b in newest_first:
+        if b.locked_until is not None and now < b.locked_until:
+            reasons.setdefault(b.path, f"locked until {b.locked_until:%Y-%m-%d %H:%M} UTC")
     return reasons

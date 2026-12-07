@@ -1,0 +1,435 @@
+{% extends "antigrafa/base.html" %}
+{% comment %}
+The Manage page: the backups of a destination, to protect or delete them; its retention, applied after a
+preview; and its garbage collection, which frees the space of the backups deleted. A deletion, a retention or a
+garbage collection takes the run lock: it is refused while a backup, a restore or a job runs (here or in the
+scheduler), and the page says what runs.
+{% endcomment %}
+{% block title %}Manage · Antigrafa{% endblock %}
+{% block body %}
+{% include "antigrafa/header.html" %}
+<main>
+  {% if config_error %}<section><p class="error">Configuration: {{ config_error }}</p></section>{% endif %}
+  <section id="other-run" class="hidden"><p id="other-run-text" style="margin: 0;"></p></section>
+
+  <section id="catalog">
+    <h2>Stored backups</h2>
+    <div class="row">
+      <div>
+        <label for="catalog-target">Destination</label>
+        <select id="catalog-target">{% for name in choices.targets %}<option>{{ name }}</option>{% endfor %}</select>
+      </div>
+      <div>
+        <label for="catalog-filter">Filter</label>
+        <input type="text" id="catalog-filter" placeholder="ID, name, source, node or protected" autocomplete="off">
+      </div>
+      <div style="flex: 0 0 auto;"><button id="load-catalog" type="button">Reload backups</button></div>
+    </div>
+    <p class="muted" id="catalog-message">Loading backups…</p>
+    <p class="muted hidden" id="lock-message"></p>
+    <div class="table-box">
+      <table id="catalog-table" class="hidden">
+        <thead><tr><th><input type="checkbox" id="check-all" aria-label="Tick every backup shown"></th><th>Guest</th>
+          <th>Source</th><th>Node</th><th>Backed up</th><th>Size</th><th>Retention</th><th>State</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="row">
+      <div style="flex: 0 0 auto;"><button id="protect-button" type="button">Protect</button></div>
+      <div style="flex: 0 0 auto;"><button id="unprotect-button" type="button">Unprotect</button></div>
+      <div style="flex: 0 0 auto;"><button id="delete-button" class="danger" type="button">Delete</button></div>
+      <div style="flex: 0 0 auto; align-self: center;">
+        <label class="check" title="Reads every backup left: on a large destination, a while">
+          <input type="checkbox" id="free-space"> and free their space</label>
+      </div>
+      <div style="align-self: center;"><p class="muted" id="ticked" style="margin: 0;"></p></div>
+    </div>
+    <p class="error" id="catalog-error"></p>
+    <p class="state-ok" id="catalog-done"></p>
+    <ul class="muted">
+      <li>A <strong>protected</strong> backup is never deleted.</li>
+      <li>A <strong>locked</strong> backup cannot be deleted before the date shown.</li>
+      <li>Deleting a backup does not free disk space right away: other backups may share its data. Tick
+        <em>and free their space</em> to free it now, or use <em>Free the space</em> below later.</li>
+    </ul>
+  </section>
+
+  <section id="retention-box">
+    <h2>Delete old backups</h2>
+    <p class="muted">Deletes the backups on <strong id="retention-target"></strong> that your backup jobs no longer
+      keep (their <code>keep_last</code>, <code>keep_daily</code>... settings).</p>
+    <ol class="muted">
+      <li><em>Preview</em> shows what is kept and what is deleted. Nothing changes yet.</li>
+      <li><em>Delete</em> deletes exactly what the preview showed.</li>
+    </ol>
+    <p class="muted">The latest backup of each guest, protected backups and locked backups are always kept.</p>
+    <p class="muted" id="retention-next"></p>
+    <div class="row">
+      <div style="flex: 0 0 auto;"><button id="preview-button" type="button">Preview</button></div>
+      <div style="flex: 0 0 auto;">
+        <button id="prune-button" class="danger" type="button">Delete</button>
+      </div>
+      <div><p class="error" id="retention-error" style="margin: 0;"></p></div>
+    </div>
+    <p class="muted" id="retention-message"></p>
+    <div class="table-box">
+      <table id="retention-table" class="hidden">
+        <thead><tr><th>Guest</th><th>Backed up</th><th>Size</th><th>Retention</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="gc-box">
+    <h2>Free the space</h2>
+    <p class="muted">Frees the disk space of the backups deleted from <strong id="gc-target"></strong>: removes the
+      data no backup uses any more (a "garbage collection").</p>
+    <ul class="muted">
+      <li><em>Count</em> only shows how much it would free.</li>
+      <li>It reads every backup, so it can take a while. Nothing else runs meanwhile.</li>
+      <li>You can follow it, and cancel it, on the Backup page.</li>
+    </ul>
+    <p class="muted" id="gc-last"></p>
+    <div class="row">
+      <div style="flex: 0 0 auto;"><button id="gc-count-button" type="button">Count</button></div>
+      <div style="flex: 0 0 auto;"><button id="gc-button" class="primary" type="button">Free the space</button></div>
+      <div><p class="error" id="gc-error" style="margin: 0;"></p></div>
+    </div>
+  </section>
+</main>
+
+{% include "antigrafa/helpers.html" %}
+<script>
+"use strict";
+
+const MAX_ROWS = 300;  // backups listed at once: the filter narrows them
+let catalog = [];
+let lockDays = 0;        // the retention lock of the destination shown, in days
+let targetInfo = {};     // its next retention and last garbage collection
+let ticked = new Set();  // paths
+let busy = false;        // something runs: no deletion
+let statusTimer = null;
+let preview = null;      // the retention's last preview, for the destination shown
+
+function guestName(b) { return `${b.kind.toUpperCase()} ${b.id}${b.name ? " (" + b.name + ")" : ""}`; }
+
+async function loadCatalog() {
+  ticked = new Set();
+  clearPreview();
+  $("catalog-table").classList.add("hidden");
+  $("catalog-message").textContent = "Loading backups…";
+  $("catalog-message").className = "muted";
+  try {
+    const data = await call(`{% url 'catalog' %}?target=${encodeURIComponent($("catalog-target").value)}`);
+    catalog = data.backups;
+    lockDays = data.lock_days;
+    targetInfo = data;
+    showCatalog();
+  } catch (e) {
+    catalog = [];
+    lockDays = 0;
+    targetInfo = {};
+    $("retention-next").textContent = $("gc-last").textContent = "";
+    $("catalog-message").textContent = e.message;
+    $("catalog-message").className = "error";
+    updateButtons();
+  }
+}
+
+function shownBackups() {
+  const words = $("catalog-filter").value.toLowerCase().split(/\s+/).filter(Boolean);
+  return catalog.filter((b) => {
+    const text = `${b.kind} ${b.id} ${b.name} ${b.source} ${b.host} ${b.path} ${b.uuid}`
+      + `${b.protected ? " protected" : ""}${b.unreadable ? " unreadable" : ""}${b.locked_until ? " locked" : ""}`;
+    return words.every((w) => text.toLowerCase().includes(w));
+  }).slice(0, MAX_ROWS);
+}
+
+// What the retention of the backup jobs decides for this backup today
+function retentionCell(b) {
+  if (!b.retention) return el("td", "—", "muted");
+  if (b.retention.keep) return el("td", `kept: ${b.retention.why}`, "muted");
+  return el("td", "deleted by the next retention", "state-failed");
+}
+
+function showTargetInfo() {
+  const next = targetInfo.next_retention;
+  const covered = catalog.some((b) => b.retention);
+  $("retention-next").textContent = next ? `Next retention: ${time(next.time)} (job ${next.job}).`
+    : covered ? "No job applies the retention on its own: use Preview, then Delete."
+    : "No backup job with keep_... settings writes here: every backup is kept.";
+  const gc = targetInfo.last_gc;
+  let text = "No garbage collection has run on this destination yet.";
+  if (gc) {
+    text = `Last garbage collection: ${time(gc.finished)}, ${bytes(gc.removed_bytes)} freed `
+      + `(${gc.removed} chunk(s) removed)`;
+    if (gc.cancelled) text += ", cancelled before the end";
+    if (gc.error) text += `, ${gc.error}`;
+    text += ".";
+  }
+  $("gc-last").textContent = text;
+}
+
+function stateCell(b) {
+  const cell = el("td");
+  if (b.protected) cell.append(el("span", "protected", "badge state-ok"), " ");
+  if (b.locked_until) cell.append(el("span", `locked until ${time(b.locked_until)}`, "badge"), " ");
+  if (b.unreadable) cell.append(el("span", `unreadable: ${b.unreadable}`, "state-failed"), " ");
+  if (b.latest) cell.append(el("span", "latest of this guest", "muted"));
+  return cell;
+}
+
+function showCatalog() {
+  showTargetInfo();
+  const shown = shownBackups();
+  const tbody = $("catalog-table").querySelector("tbody");
+  tbody.replaceChildren();
+  for (const b of shown) {
+    const tr = el("tr");
+    const box = el("input");
+    box.type = "checkbox";
+    box.checked = ticked.has(b.path);
+    box.setAttribute("aria-label", b.path);
+    box.addEventListener("change", () => {
+      if (box.checked) ticked.add(b.path); else ticked.delete(b.path);
+      updateButtons();
+    });
+    const cell = el("td");
+    cell.append(box);
+    tr.append(cell, el("td", guestName(b)), el("td", b.source), el("td", b.host), el("td", time(b.time), "nowrap"),
+      el("td", b.unreadable ? "?" : bytes(b.size), "nowrap"), retentionCell(b), stateCell(b));
+    tbody.append(tr);
+  }
+  let message = "";
+  if (!catalog.length) message = "No backup on this destination.";
+  else if (!shown.length) message = "No backup matches the filter.";
+  $("catalog-message").textContent = message;
+  $("catalog-message").className = "muted";
+  $("lock-message").textContent = lockDays ? `Retention lock: a backup on this destination cannot be deleted `
+    + `before it is ${lockDays} day(s) old. This lock can be raised, never lowered.` : "";
+  $("lock-message").classList.toggle("hidden", !lockDays);
+  $("catalog-table").classList.toggle("hidden", !shown.length);
+  $("check-all").checked = shown.length > 0 && shown.every((b) => ticked.has(b.path));
+  updateButtons();
+}
+
+function tickedBackups() { return catalog.filter((b) => ticked.has(b.path)); }
+
+function updateButtons() {
+  const chosen = tickedBackups();
+  const protectedCount = chosen.filter((b) => b.protected).length;
+  const lockedCount = chosen.filter((b) => b.locked_until).length;
+  $("protect-button").disabled = chosen.length === protectedCount;
+  $("unprotect-button").disabled = !protectedCount;
+  $("delete-button").disabled = busy || !chosen.length || protectedCount > 0 || lockedCount > 0;
+  const target = $("catalog-target").value;
+  $("gc-target").textContent = target;
+  $("gc-count-button").disabled = $("gc-button").disabled = busy || !target;
+  $("retention-target").textContent = target;
+  $("preview-button").disabled = !target;
+  $("prune-button").disabled = busy || !preview || !preview.delete;
+  let text = chosen.length ? `${chosen.length} ticked (${bytes(chosen.reduce((n, b) => n + b.size, 0))})` : "";
+  if (protectedCount) text += ` · ${protectedCount} protected: unprotect them first`;
+  if (lockedCount) text += ` · ${lockedCount} locked: they cannot be deleted yet`;
+  else if (busy && chosen.length) text += " · wait until the current run ends";
+  $("ticked").textContent = text;
+}
+
+function tickAll() {
+  for (const b of shownBackups()) {
+    if ($("check-all").checked) ticked.add(b.path); else ticked.delete(b.path);
+  }
+  showCatalog();
+}
+
+async function setProtected(protect) {
+  const chosen = tickedBackups().filter((b) => b.protected !== protect);
+  if (!chosen.length) return;
+  $("catalog-error").textContent = "";
+  $("catalog-done").textContent = "";
+  try {
+    const data = await call("{% url 'protect' %}", {method: "POST", body: JSON.stringify({
+      target: $("catalog-target").value, backups: chosen.map((b) => b.path), protected: protect})});
+    $("catalog-done").textContent = `${data.changed.length} backup(s) ${protect ? "protected" : "no longer protected"}.`;
+  } catch (e) {
+    $("catalog-error").textContent = e.message;
+  }
+  const keep = ticked;
+  await loadCatalog();
+  ticked = new Set(catalog.filter((b) => keep.has(b.path)).map((b) => b.path));
+  showCatalog();
+}
+
+async function deleteTicked() {
+  const chosen = tickedBackups();
+  if (!chosen.length) return;
+  const target = $("catalog-target").value;
+  const body = {target: target, backups: chosen.map((b) => b.path)};
+  $("catalog-error").textContent = "";
+  $("catalog-done").textContent = "";
+  $("delete-button").disabled = true;
+  try {
+    // First what it would do: what it changes for the next backups is in the question
+    const plan = await call("{% url 'delete' %}", {method: "POST", body: JSON.stringify({...body, dry_run: true})});
+    const free = $("free-space").checked;
+    let question = `Delete these ${plan.backups.length} backup(s) from ${plan.target}? This cannot be undone.`;
+    if (free) {
+      question += "\n\nTheir disk space is then freed. This reads every other backup, so it can take a while; "
+        + "you follow it on the Backup page.";
+    }
+    if (plan.warnings.length) question += "\n\n" + plan.warnings.join("\n");
+    if (!confirm(question)) return;
+    if (free) {
+      const started = await call("{% url 'delete' %}", {method: "POST", body: JSON.stringify({...body, free: true})});
+      window.location.href = `${RUN_PAGES.delete}?run=${encodeURIComponent(started.run)}`;
+      return;
+    }
+    const data = await call("{% url 'delete' %}", {method: "POST", body: JSON.stringify(body)});
+    $("catalog-done").textContent = `${data.deleted.length} backup(s) deleted. To get the disk space back, use `
+      + "\"Free the space\" below.";
+    if (data.failed.length) {
+      $("catalog-error").textContent = data.failed.map((f) => `${f.path}: not deleted: ${f.error}`).join("\n");
+    }
+    await loadCatalog();
+  } catch (e) {
+    $("catalog-error").textContent = e.message;
+  } finally {
+    updateButtons();
+  }
+}
+
+// The retention of the destination chosen: a preview, then only what it showed is deleted
+function clearPreview() {
+  preview = null;
+  $("retention-table").classList.add("hidden");
+  $("retention-message").textContent = "";
+  $("retention-error").textContent = "";
+}
+
+async function previewRetention() {
+  clearPreview();
+  $("retention-message").textContent = "Reading the backups…";
+  try {
+    preview = await call(`{% url 'retention' %}?target=${encodeURIComponent($("catalog-target").value)}`);
+    showPreview();
+  } catch (e) {
+    $("retention-message").textContent = "";
+    $("retention-error").textContent = e.message;
+  }
+  updateButtons();
+}
+
+function showPreview() {
+  const tbody = $("retention-table").querySelector("tbody");
+  tbody.replaceChildren();
+  for (const g of preview.guests) {
+    const head = el("tr");
+    const cell = el("td", `${g.label} · ${g.remove.length} to delete, ${g.keep.length} kept`
+      + ` · jobs ${g.jobs.join(", ")}`);
+    cell.colSpan = 4;
+    cell.style.fontWeight = "bold";
+    head.append(cell);
+    tbody.append(head);
+    const rows = [...g.keep.map((b) => ({...b, keep: true})), ...g.remove.map((b) => ({...b, keep: false}))];
+    rows.sort((a, b) => b.time.localeCompare(a.time));
+    for (const b of rows) {
+      const tr = el("tr");
+      tr.append(el("td", b.path, "muted"), el("td", time(b.time)), el("td", b.keep ? "" : bytes(b.size)),
+        b.keep ? el("td", `kept: ${b.why}`, "state-ok") : el("td", "deleted", "state-failed"));
+      tbody.append(tr);
+    }
+  }
+  let text;
+  if (!preview.jobs.length) {
+    text = `No backup job with keep_... settings writes to ${preview.target}: every backup is kept.`;
+  } else if (!preview.delete) {
+    text = `Nothing to delete: all ${preview.kept} backup(s) are kept (jobs ${preview.jobs.join(", ")}).`;
+  } else {
+    text = `${preview.delete} backup(s) to delete (${bytes(preview.size)}), ${preview.kept} kept `
+      + `(jobs ${preview.jobs.join(", ")}).`;
+  }
+  $("retention-message").textContent = text;
+  $("retention-error").textContent = preview.error;
+  $("retention-table").classList.toggle("hidden", !preview.guests.length);
+}
+
+async function applyRetention() {
+  if (!preview || !preview.delete) return;
+  const paths = preview.guests.flatMap((g) => g.remove.map((b) => b.path));
+  if (!confirm(`Delete the ${paths.length} backup(s) of the preview (${bytes(preview.size)}) from `
+    + `${preview.target}? This cannot be undone.`)) return;
+  $("retention-error").textContent = "";
+  $("prune-button").disabled = true;
+  try {
+    const data = await call("{% url 'prune' %}", {method: "POST",
+      body: JSON.stringify({target: preview.target, backups: paths})});
+    window.location.href = `${RUN_PAGES.prune}?run=${encodeURIComponent(data.run)}`;
+  } catch (e) {
+    $("retention-error").textContent = e.message;
+    updateButtons();
+  }
+}
+
+// The garbage collection of the destination chosen, followed in the run panel of the Backup page
+async function startGc(dryRun) {
+  const target = $("catalog-target").value;
+  if (!dryRun && !confirm(`Free the disk space on ${target} now? The data no backup uses any more is removed.`)) {
+    return;
+  }
+  $("gc-error").textContent = "";
+  $("gc-count-button").disabled = $("gc-button").disabled = true;
+  try {
+    const data = await call("{% url 'gc' %}", {method: "POST", body: JSON.stringify({target: target, dry_run: dryRun})});
+    window.location.href = `${RUN_PAGES.gc}?run=${encodeURIComponent(data.run)}`;
+  } catch (e) {
+    $("gc-error").textContent = e.message;
+    updateButtons();
+  }
+}
+
+// What runs, here or in the scheduler: a deletion waits until it ends
+async function watchStatus() {
+  clearTimeout(statusTimer);
+  try {
+    const data = await call("{% url 'status' %}");
+    busy = data.busy;
+    const active = data.active;
+    let text = "";
+    if (active) {
+      text = `${KIND_NAMES[active.kind] || active.kind} #${active.id} is running`
+        + `${active.job ? " (job " + active.job + ")" : ""}. Deleting and freeing space wait until it ends.`;
+    } else if (data.external) {
+      text = `${data.external.label[0].toUpperCase()}${data.external.label.slice(1)} is running. Deleting and `
+        + "freeing space wait until it ends.";
+    }
+    $("other-run-text").replaceChildren(el("span", text));
+    if (active) {
+      const link = el("a", ` See #${active.id}`);
+      link.href = `${RUN_PAGES[active.kind] || RUN_PAGES.backup}?run=${encodeURIComponent(active.id)}`;
+      $("other-run-text").append(link);
+    }
+    $("other-run").classList.toggle("hidden", !text);
+  } catch (e) {
+    $("catalog-error").textContent = e.message;
+  } finally {
+    updateButtons();
+    statusTimer = setTimeout(watchStatus, busy ? 2000 : 5000);
+  }
+}
+
+$("catalog-target").addEventListener("change", loadCatalog);
+$("load-catalog").addEventListener("click", loadCatalog);
+$("catalog-filter").addEventListener("input", showCatalog);
+$("check-all").addEventListener("change", tickAll);
+$("protect-button").addEventListener("click", () => setProtected(true));
+$("unprotect-button").addEventListener("click", () => setProtected(false));
+$("delete-button").addEventListener("click", deleteTicked);
+$("gc-count-button").addEventListener("click", () => startGc(true));
+$("preview-button").addEventListener("click", previewRetention);
+$("prune-button").addEventListener("click", applyRetention);
+$("gc-button").addEventListener("click", () => startGc(false));
+if ($("catalog-target").options.length) loadCatalog();
+else $("catalog-message").textContent = "No destination configured.";
+watchStatus();
+</script>
+{% endblock %}

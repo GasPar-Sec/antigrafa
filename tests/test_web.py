@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import os
+import re
 import socket
 import ssl
 import threading
@@ -577,7 +578,7 @@ def test_a_prune_or_gc_job_holds_the_run_lock_and_can_be_cancelled(lab, tmp_path
     _scheduled(lab, tmp_path)
     started, go = threading.Event(), threading.Event()
 
-    def held(cfg, job, *, by, user="", cancel=None, live=None):
+    def held(cfg, job, *, by, user="", cancel=None, live=None, progress=None):
         started.set()
         go.wait(10)
         state = "cancelled" if cancel.is_set() else "ok"
@@ -610,6 +611,118 @@ def test_a_prune_or_gc_job_on_an_unknown_target_is_refused_at_once(lab, tmp_path
     assert not lab.manager.status()["busy"] and lab.manager.status()["runs"] == []
 
 
+def test_the_garbage_collection_of_a_target_counted_then_run_from_the_page(lab, tmp_path):
+    from test_cleanup import _backup, _chunks
+
+    from antigrafa import scheduler as sched
+
+    repo = _scheduled(lab, tmp_path)
+    old = _backup(repo, datetime(2026, 11, 1, 22, 30, tzinfo=timezone.utc), guest="2", source="lab", kind="ct")
+    kept = _backup(repo, datetime(2026, 11, 2, 22, 30, tzinfo=timezone.utc), guest="2", source="lab", kind="ct")
+    repo.delete_backup(old)
+    unfinished = repo.root / "lab" / "ct" / "2" / "2026-11-03T22-30-00Z"
+    unfinished.mkdir()
+    before = _chunks(repo)
+    count = lab.manager.start_gc("local", user="bob", dry_run=True)
+    assert count.kind == "gc" and count.job == "" and count.target == "local" and count.guests == []
+    assert count.message == "Dry run: it only counts what it would remove; nothing is removed."
+    _wait(lambda: not count.active)
+    assert count.state == "ok" and _chunks(repo) == before and unfinished.exists()  # nothing removed
+    assert count.outcome["dry_run"] and count.outcome["removed"] == 1 and count.outcome["user"] == "bob"
+    assert count.report[0].startswith("Garbage collection on local: 1 chunk(s) would be removed (")
+    assert count.report[0].endswith(
+        f"), {len(before) - 1} kept for 1 backup(s); 1 unfinished backup(s) would be removed")
+    assert count.report[1] == "unfinished backup to remove: lab/ct/2/2026-11-03T22-30-00Z"
+    assert re.fullmatch(r"Took \d+s on local: 1 backup\(s\) read in \d+s, \d+ chunk folder\(s\) swept in \d+s",
+                        count.report[2]) and len(count.report) == 3
+    run = lab.manager.start_gc("local", user="bob")
+    assert run.message == "" and run.id == count.id + 1
+    _wait(lambda: not run.active)
+    assert run.state == "ok" and run.error == "" and len(_chunks(repo)) == len(before) - 1 and not unfinished.exists()
+    assert run.outcome["removed"] == 1 and not run.outcome["dry_run"]
+    assert run.report[0].startswith("Garbage collection on local: 1 chunk(s) removed")
+    assert run.report[1] == "unfinished backup removed: lab/ct/2/2026-11-03T22-30-00Z"
+    assert run.details()["outcome"] == run.outcome
+    assert [b["path"] for b in lab.manager.backups("local")] == [kept]
+    assert sched.read_job_state(lab.cfg.scheduler.directory, "gc") in (None, {})  # no job: no job state
+    assert [r["kind"] for r in lab.manager.status()["runs"]] == ["gc", "gc"]
+    assert not lab.manager.status()["busy"]
+
+
+def test_the_garbage_collection_from_the_page_needs_a_known_target_and_a_free_lock(lab, tmp_path):
+    from antigrafa.runlock import RunLock
+
+    _scheduled(lab, tmp_path)
+    with pytest.raises(ConfigError, match="choose the destination"):
+        lab.manager.start_gc(None)
+    with pytest.raises(ConfigError, match="unknown target"):
+        lab.manager.start_gc("nope", dry_run=True)
+    lock = RunLock(lab.cfg.scheduler.directory)
+    assert lock.try_acquire({"by": "scheduler", "job": "nightly", "what": "backup"})
+    try:
+        for dry_run in (True, False):  # a count too: it reads what a collection now would
+            with pytest.raises(Busy, match=r"job nightly \(started by the scheduler\) is running"):
+                lab.manager.start_gc("local", dry_run=dry_run)
+    finally:
+        lock.release()
+    assert not lab.manager.status()["busy"] and lab.manager.status()["runs"] == []
+
+
+def test_the_garbage_collection_from_the_page_fails_when_a_backup_cannot_be_read(lab, tmp_path):
+    from test_cleanup import _backup
+
+    repo = _scheduled(lab, tmp_path)
+    path = _backup(repo, datetime(2026, 11, 1, 22, 30, tzinfo=timezone.utc), guest="2", source="lab", kind="ct")
+    (repo.root / path / "scsi0.img.fidx").write_bytes(b"not an index")
+    run = lab.manager.start_gc("local")
+    _wait(lambda: not run.active)
+    assert run.state == "failed" and "stopped, nothing removed" in run.error and run.outcome["state"] == "failed"
+
+
+def test_the_garbage_collection_from_the_page_holds_the_lock_and_can_be_cancelled(lab, tmp_path, monkeypatch):
+    from antigrafa import garbage
+    from antigrafa.runlock import RunLock
+
+    _scheduled(lab, tmp_path)
+    started, go = threading.Event(), threading.Event()
+
+    def held(cfg, targets, *, dry_run=False, cancel=None, progress=None):
+        started.set()
+        go.wait(10)
+        return [garbage.GcResult(targets[0], cancelled=cancel.is_set())]
+
+    monkeypatch.setattr(garbage, "collect_targets", held)
+    run = lab.manager.start_gc("local", user="bob")
+    assert started.wait(10)
+    holder = RunLock(lab.cfg.scheduler.directory).holder()
+    assert holder["what"] == "gc" and holder["job"] == "" and holder["user"] == "bob"
+    with pytest.raises(Busy, match="a garbage collection is already running: wait for it to end, or cancel it"):
+        lab.manager.start_gc("local", dry_run=True)
+    assert lab.manager.cancel(run.id, "carol")
+    go.set()
+    _wait(lambda: not run.active)
+    assert run.state == "cancelled" and run.cancelled_by == "carol"
+    assert run.report == ["Garbage collection on local: 0 chunk(s) removed (0 B), 0 kept for 0 backup(s) "
+                          "(cancelled before the end)"]
+    assert not lab.manager.status()["busy"]
+
+
+def test_the_garbage_collection_from_the_page_that_breaks_fails_its_run(lab, tmp_path, monkeypatch, caplog):
+    from antigrafa import garbage
+
+    _scheduled(lab, tmp_path)
+
+    def broken(cfg, targets, *, dry_run=False, cancel=None, progress=None):
+        raise RuntimeError("out of memory")
+
+    monkeypatch.setattr(garbage, "collect_targets", broken)
+    run = lab.manager.start_gc("local")
+    _wait(lambda: not run.active)
+    assert run.state == "failed" and run.error == "out of memory" and run.outcome is None
+    assert f"gc {run.id} failed: out of memory" in caplog.text
+    assert not lab.manager.status()["busy"]
+
+
 def _three(lab, tmp_path):
     """Three backups of the container in the lab target, oldest first."""
     from test_cleanup import _backup
@@ -619,7 +732,7 @@ def _three(lab, tmp_path):
                           kind="ct", name="dns") for d in (1, 2, 3)]
 
 
-def test_the_backups_page_lists_every_backup_protected_or_unreadable(lab, tmp_path):
+def test_the_manage_page_lists_every_backup_protected_or_unreadable(lab, tmp_path):
     repo, paths = _three(lab, tmp_path)
     repo.protect(paths[0])
     (repo.root / paths[1] / "manifest.json").write_bytes(b"{")
@@ -634,6 +747,59 @@ def test_the_backups_page_lists_every_backup_protected_or_unreadable(lab, tmp_pa
     assert [b["path"] for b in lab.manager.backups("local")] == [paths[2], paths[0]]  # restore: readable only
     with pytest.raises(ConfigError, match="unknown target"):
         lab.manager.catalog("nope")
+
+
+def test_the_manage_page_says_what_the_retention_decides_for_each_backup(lab, tmp_path):
+    from antigrafa.config import JobConfig
+
+    repo, paths = _three(lab, tmp_path)
+    assert all(b["retention"] is None for b in lab.manager.catalog("local"))  # no job: every backup kept
+    lab.cfg.jobs = {"nightly": JobConfig(name="nightly", all=True, keep_last=2, schedule="0 2 * * *")}
+    repo.protect(paths[0])
+    rows = {b["path"]: b["retention"] for b in lab.manager.catalog("local")}
+    assert rows == {paths[2]: {"keep": True, "why": "latest"}, paths[1]: {"keep": True, "why": "last (nightly)"},
+                    paths[0]: {"keep": True, "why": "protected"}}
+    repo.protect(paths[0], False)
+    assert lab.manager.catalog("local")[-1]["retention"] == {"keep": False, "why": ""}  # the oldest: deleted
+    lab.cfg.jobs["nightly"].keep_last = 0  # a job without a retention: nothing to plan
+    lab.cfg.jobs["nightly"].keep_daily = 0
+    assert all(b["retention"] is None for b in lab.manager.catalog("local"))
+
+
+def test_the_manage_page_says_when_the_retention_runs_next(lab, tmp_path):
+    from antigrafa.config import JobConfig
+
+    _scheduled(lab, tmp_path)
+    info = lab.manager.target_info("local")
+    assert info == {"lock_days": 0, "next_retention": None, "last_gc": None}
+    lab.cfg.jobs = {
+        "nightly": JobConfig(name="nightly", all=True, keep_last=2, prune_after=True, every="12h"),
+        "weekly": JobConfig(name="weekly", type="prune", every="7d"),
+        "off": JobConfig(name="off", type="prune", every="1h", enabled=False),  # never runs
+        "gc": JobConfig(name="gc", type="gc", every="1h"),  # not a retention
+    }
+    nxt = lab.manager.target_info("local")["next_retention"]
+    due = datetime.fromisoformat(nxt["time"]) - datetime.now(timezone.utc)
+    assert nxt["job"] == "nightly" and abs(due.total_seconds()) < 60  # never run: due now
+    del lab.cfg.jobs["nightly"]
+    assert lab.manager.target_info("local")["next_retention"]["job"] == "weekly"
+    lab.cfg.jobs["weekly"].target = "elsewhere"  # a prune job of another target
+    assert lab.manager.target_info("local")["next_retention"] is None
+
+
+def test_the_manage_page_shows_the_last_garbage_collection_of_the_target(lab, tmp_path):
+    from test_cleanup import _backup
+
+    from antigrafa import garbage
+
+    repo = _scheduled(lab, tmp_path)
+    repo.delete_backup(_backup(repo, datetime(2026, 11, 1, tzinfo=timezone.utc), source="lab"))
+    garbage.collect_targets(lab.cfg, ["local"], dry_run=True)  # a count is not a collection
+    assert lab.manager.target_info("local")["last_gc"] is None
+    garbage.collect_targets(lab.cfg, ["local"])
+    last = lab.manager.target_info("local")["last_gc"]
+    assert last["removed"] == 2 and last["removed_bytes"] > 0 and last["backups"] == 0
+    assert not last["cancelled"] and last["error"] == "" and datetime.fromisoformat(last["finished"])
 
 
 def test_backups_protected_and_unprotected_from_the_page(lab, tmp_path, caplog):
@@ -657,8 +823,7 @@ def test_backups_deleted_from_the_page_after_a_dry_run(lab, tmp_path, caplog):
     repo, paths = _three(lab, tmp_path)
     plan = lab.manager.delete("local", [paths[2], paths[0]], user="alice", dry_run=True)
     assert plan["target"] == "local" and plan["backups"] == [paths[2], paths[0]] and plan["size"] > 0
-    assert plan["warnings"] == [f"CT 2 (dns) from lab: its latest backup deleted; the next one starts from {paths[1]}"
-                                " (a container or an incremental disk is read whole once)"]
+    assert plan["warnings"] == [f"CT 2 (dns) from lab: its latest backup deleted; the next one starts from {paths[1]}"]
     assert len(lab.manager.catalog("local")) == 3  # nothing done
     done = lab.manager.delete("local", [paths[2], paths[0]], user="alice")
     assert done["deleted"] == [paths[2], paths[0]] and done["failed"] == [] and done["warnings"] == plan["warnings"]
@@ -666,6 +831,97 @@ def test_backups_deleted_from_the_page_after_a_dry_run(lab, tmp_path, caplog):
     assert f"backup {paths[0]} deleted (CT 2 (dns), by the web page, alice)" in caplog.text
     assert (repo.root / ".instance.json").exists()  # the folder made this machine's first
     assert not lab.manager.status()["busy"]  # the run lock given back
+
+
+def test_backups_deleted_from_the_page_with_their_space_freed(lab, tmp_path, caplog):
+    from test_cleanup import _chunks
+
+    caplog.set_level(logging.INFO)
+    repo, paths = _three(lab, tmp_path)
+    before = _chunks(repo)
+    started = lab.manager.delete("local", [paths[0], paths[1]], user="alice", free=True)
+    run = lab.manager.run(started["run"])
+    assert run.kind == "delete" and run.target == "local" and run.user == "alice"
+    _wait(lambda: not run.active)
+    assert run.state == "ok" and run.error == ""
+    assert [b["path"] for b in lab.manager.catalog("local")] == [paths[2]]
+    assert len(_chunks(repo)) == len(before) - 2  # their own chunks; the shared one stays
+    assert run.outcome["deleted"] == 2 and run.outcome["removed"] == 2 and run.outcome["failed"] == 0
+    assert run.report[0] == "2 backup(s) deleted" and run.report[1].startswith(
+        "Space freed on local: 2 chunk(s) removed (") and run.report[1].endswith("1 still used by other backups")
+    progress = run.details()["progress"] or run.progress.snapshot()
+    assert progress["unit"] == "items" and progress["done"] == progress["total"] == 1 + 3  # 1 backup left, 3 chunks
+    assert f"backup {paths[0]} deleted (CT 2 (dns), by the web page, alice)" in caplog.text
+    assert (repo.root / ".instance.json").exists() and not lab.manager.status()["busy"]
+
+
+def test_a_deletion_that_cannot_free_the_space_fails_but_deletes(lab, tmp_path):
+    repo, paths = _three(lab, tmp_path)
+    (repo.root / paths[2] / "manifest.json").write_bytes(b"{")
+    run = lab.manager.run(lab.manager.delete("local", [paths[0]], free=True)["run"])
+    _wait(lambda: not run.active)
+    assert run.state == "failed" and run.error.startswith("no chunk removed, a backup left cannot be read")
+    assert len(lab.manager.catalog("local")) == 2 and run.report[0] == "1 backup(s) deleted"
+
+
+def test_a_deletion_with_free_refused_at_once(lab, tmp_path):
+    from antigrafa.runlock import RunLock
+
+    repo, paths = _three(lab, tmp_path)
+    repo.protect(paths[0])
+    with pytest.raises(ConfigError, match=f"{paths[0]} is protected"):
+        lab.manager.delete("local", [paths[0]], free=True)
+    with pytest.raises(ConfigError, match="unknown target"):
+        lab.manager.delete("nope", [paths[1]], free=True)
+    lock = RunLock(lab.cfg.scheduler.directory)
+    assert lock.try_acquire({"by": "scheduler", "job": "nightly", "what": "backup"})
+    try:
+        with pytest.raises(Busy, match=r"job nightly \(started by the scheduler\) is running"):
+            lab.manager.delete("local", [paths[1]], free=True)
+    finally:
+        lock.release()
+    assert len(lab.manager.catalog("local")) == 3 and lab.manager.status()["runs"] == []
+
+
+def test_a_deletion_with_free_holds_the_lock_and_can_be_cancelled(lab, tmp_path, monkeypatch):
+    from antigrafa import garbage
+
+    _, paths = _three(lab, tmp_path)
+    started, go = threading.Event(), threading.Event()
+    real = garbage.delete_and_free
+
+    def held(repo, chosen, **kwargs):
+        started.set()
+        go.wait(10)
+        return real(repo, chosen, **kwargs)
+
+    monkeypatch.setattr(garbage, "delete_and_free", held)
+    run = lab.manager.run(lab.manager.delete("local", [paths[0]], user="bob", free=True)["run"])
+    assert started.wait(10)
+    with pytest.raises(Busy, match="a deletion is already running: wait for it to end, or cancel it"):
+        lab.manager.start_gc("local")
+    assert lab.manager.cancel(run.id, "carol")
+    go.set()
+    _wait(lambda: not run.active)
+    assert run.state == "cancelled" and run.cancelled_by == "carol" and len(lab.manager.catalog("local")) == 3
+    assert run.report == ["0 backup(s) deleted",
+                          "Space on local not freed: cancelled: the space is freed by the next garbage collection"]
+
+
+def test_a_backup_not_deleted_with_free_is_reported(lab, tmp_path, monkeypatch):
+    _, paths = _three(lab, tmp_path)
+    real = Repository.delete_backup
+
+    def flaky(self, name):
+        if name == paths[0]:
+            raise OSError("device busy")
+        real(self, name)
+
+    monkeypatch.setattr(Repository, "delete_backup", flaky)
+    run = lab.manager.run(lab.manager.delete("local", [paths[0], paths[1]], free=True)["run"])
+    _wait(lambda: not run.active)
+    assert run.state == "failed" and run.error == "1 backup(s) not deleted"
+    assert run.report[:2] == ["1 backup(s) deleted, 1 failed", f"{paths[0]}: not deleted: device busy"]
 
 
 def test_the_page_never_deletes_a_protected_backup_and_says_why(lab, tmp_path):
@@ -729,6 +985,102 @@ def test_the_page_deletes_nothing_while_the_scheduler_runs(lab, tmp_path):
     finally:
         lock.release()
     assert len(lab.manager.catalog("local")) == 3
+
+
+def _retention(lab, tmp_path, **keys):
+    """_three, and a backup job of the container on lab's target with a retention."""
+    from antigrafa.config import JobConfig
+
+    repo, paths = _three(lab, tmp_path)
+    keys.setdefault("keep_last", 1)
+    lab.cfg.jobs["dns"] = JobConfig(name="dns", guests=["2"], target="local", schedule="0 2 * * *", **keys)
+    return repo, paths
+
+
+def test_the_retention_previewed_then_applied_from_the_page(lab, tmp_path, caplog):
+    from antigrafa import scheduler as sched
+
+    caplog.set_level(logging.INFO)
+    repo, paths = _retention(lab, tmp_path)
+    repo.protect(paths[0])
+    plan = lab.manager.retention_preview("local")
+    assert plan["target"] == "local" and plan["jobs"] == ["dns"] and plan["error"] == ""
+    assert plan["delete"] == 1 and plan["kept"] == 2 and plan["size"] > 0
+    [guest] = plan["guests"]
+    assert guest["label"] == "CT 2 (dns) from lab" and guest["jobs"] == ["dns"]
+    assert [(b["path"], b["why"]) for b in guest["keep"]] == [(paths[2], "latest"), (paths[0], "protected")]
+    assert [b["path"] for b in guest["remove"]] == [paths[1]]
+    assert guest["remove"][0]["time"] == "2026-11-02T22:30:00+00:00"
+    assert len(lab.manager.catalog("local")) == 3  # nothing done
+    run = lab.manager.start_prune("local", [paths[1]], user="alice")
+    assert run.kind == "prune" and run.job == "" and run.target == "local"
+    _wait(lambda: not run.active)
+    assert run.state == "ok" and run.error == ""
+    assert [b["path"] for b in lab.manager.catalog("local")] == [paths[2], paths[0]]
+    assert run.outcome["deleted"] == 1 and run.outcome["kept"] == 2 and run.outcome["user"] == "alice"
+    assert run.report == ["Retention on local: 1 backup(s) deleted, 2 kept, 1 guest(s)"]
+    assert f"backup {paths[1]} deleted (CT 2 (dns), by the web page, alice)" in caplog.text
+    assert sched.read_job_state(lab.cfg.scheduler.directory, "dns") in (None, {})  # no job run
+    assert not lab.manager.status()["busy"]
+
+
+def test_the_retention_deletes_only_what_the_preview_showed(lab, tmp_path):
+    _, paths = _retention(lab, tmp_path)
+    [guest] = lab.manager.retention_preview("local")["guests"]
+    assert [b["path"] for b in guest["remove"]] == [paths[1], paths[0]]
+    run = lab.manager.start_prune("local", [paths[0]])  # the preview was before paths[1] was due
+    _wait(lambda: not run.active)
+    assert run.state == "ok" and [b["path"] for b in lab.manager.catalog("local")] == [paths[2], paths[1]]
+    assert run.report[-1] == "1 backup(s) due since the preview kept: deleted next time"
+
+
+def test_the_retention_preview_without_a_job_or_a_target(lab, tmp_path):
+    _, paths = _three(lab, tmp_path)
+    assert lab.manager.retention_preview("local") == {"target": "local", "jobs": [], "guests": [], "delete": 0,
+                                                       "size": 0, "kept": 0, "error": ""}
+    with pytest.raises(ConfigError, match="choose the destination"):
+        lab.manager.retention_preview(None)
+    with pytest.raises(ConfigError, match="unknown target"):
+        lab.manager.retention_preview("nope")
+    with pytest.raises(ConfigError, match="choose the destination"):
+        lab.manager.start_prune("", [paths[0]])
+    with pytest.raises(ConfigError, match="the preview deletes nothing: nothing to apply"):
+        lab.manager.start_prune("local", [])
+    with pytest.raises(ConfigError, match="unknown target"):
+        lab.manager.start_prune("nope", [paths[0]])
+    assert not lab.manager.status()["busy"] and lab.manager.status()["runs"] == []
+
+
+def test_the_retention_is_not_applied_while_the_scheduler_runs_but_previewed(lab, tmp_path):
+    from antigrafa.runlock import RunLock
+
+    _, paths = _retention(lab, tmp_path)
+    lock = RunLock(lab.cfg.scheduler.directory)
+    assert lock.try_acquire({"by": "scheduler", "job": "nightly", "what": "backup"})
+    try:
+        assert lab.manager.retention_preview("local")["delete"] == 2  # no lock needed
+        with pytest.raises(Busy, match=r"job nightly \(started by the scheduler\) is running"):
+            lab.manager.start_prune("local", paths[:2])
+    finally:
+        lock.release()
+    assert len(lab.manager.catalog("local")) == 3
+
+
+def test_the_retention_from_the_page_reports_a_failed_deletion(lab, tmp_path, monkeypatch):
+    _, paths = _retention(lab, tmp_path)
+    real = Repository.delete_backup
+
+    def flaky(self, name):
+        if name == paths[0]:
+            raise OSError("device busy")
+        real(self, name)
+
+    monkeypatch.setattr(Repository, "delete_backup", flaky)
+    run = lab.manager.start_prune("local", paths[:2])
+    _wait(lambda: not run.active)
+    assert run.state == "failed" and run.error == "1 backup(s) not deleted"
+    assert run.outcome["deleted"] == 1 and run.outcome["failed"] == 1
+    assert run.report == ["Retention on local: 1 backup(s) deleted, 1 failed, 1 kept, 1 guest(s)"]
 
 
 def _backed_up(lab):
@@ -1042,19 +1394,41 @@ class FakeManager:
             raise self.error
         return [{"path": "lab/ct/2/2026-11-21T20-40-09Z", "target": target, "protected": True}]
 
+    def target_info(self, target):
+        return {"lock_days": 180 if target == "locked" else 0, "next_retention": None, "last_gc": None}
+
     def protect(self, target, names, protected=True):
         if self.error:
             raise self.error
         self.protected = getattr(self, "protected", []) + [(target, names, protected)]
         return names
 
-    def delete(self, target, names, user="", dry_run=False):
+    def delete(self, target, names, user="", dry_run=False, free=False):
         if self.error:
             raise self.error
         self.deleted = getattr(self, "deleted", []) + [(target, names, user, dry_run)]
+        if free and not dry_run:
+            return {"run": 7}
         if dry_run:
             return {"target": target or "local", "backups": names, "size": 1, "warnings": []}
         return {"target": target or "local", "deleted": names, "failed": [], "warnings": []}
+
+    def retention_preview(self, target):
+        if self.error:
+            raise self.error
+        return {"target": target, "jobs": ["dns"], "guests": [], "delete": 0, "size": 0, "kept": 0, "error": ""}
+
+    def start_prune(self, target, backups, user=""):
+        if self.error:
+            raise self.error
+        self.pruned = getattr(self, "pruned", []) + [(target, backups, user)]
+        return self.run_obj
+
+    def start_gc(self, target, user="", dry_run=False):
+        if self.error:
+            raise self.error
+        self.collected = getattr(self, "collected", []) + [(target, user, dry_run)]
+        return self.run_obj
 
 
 @pytest.fixture
@@ -1284,19 +1658,23 @@ def test_jobs_listed_and_run_now(client):
     assert client.get("/api/jobs").status_code == 400
 
 
-def test_backups_page_lists_protects_and_deletes(client):
-    for url in ("/backups/", "/api/catalog"):
+def test_manage_page_lists_protects_and_deletes(client):
+    for url in ("/manage/", "/api/catalog"):
         assert client.get(url).status_code in (302, 401)
     for url in ("/api/catalog/protect", "/api/catalog/delete"):
         assert client.post(url, "{}", content_type="application/json").status_code == 401
     _login(client)
-    page = client.get("/backups/").content.decode()
-    assert '<a href="/backups/" aria-current="page">Backups</a>' in page
+    page = client.get("/manage/").content.decode()
+    assert '<a href="/manage/" aria-current="page">Manage</a>' in page
     assert 'id="catalog-target"' in page and "<option>nas</option>" in page and "/api/catalog/delete" in page
-    assert 'href="/backups/"' in client.get("/restore/").content.decode()  # the tab on every page
-    assert client.post("/backups/").status_code == 405
+    assert 'href="/manage/"' in client.get("/restore/").content.decode()  # the tab on every page
+    assert client.post("/manage/").status_code == 405
+    old = client.get("/backups/")  # its former address, in a bookmark
+    assert old.status_code == 301 and old["Location"] == "/manage/"
     assert client.get("/api/catalog?target=nas").json() == {
-        "backups": [{"path": "lab/ct/2/2026-11-21T20-40-09Z", "target": "nas", "protected": True}]}
+        "backups": [{"path": "lab/ct/2/2026-11-21T20-40-09Z", "target": "nas", "protected": True}],
+        "lock_days": 0, "next_retention": None, "last_gc": None}
+    assert client.get("/api/catalog?target=locked").json()["lock_days"] == 180
     names = ["lab/ct/2/2026-11-21T20-40-09Z"]
 
     def post(url, body):
@@ -1311,6 +1689,52 @@ def test_backups_page_lists_protects_and_deletes(client):
     assert response.status_code == 200 and response.json()["deleted"] == names
     assert client.fake.deleted == [("nas", names, "alice", True), (None, names, "alice", False)]
     assert client.get("/api/catalog/delete").status_code == 405  # never by a simple link
+    response = post("/api/catalog/delete", {"target": "nas", "backups": names, "free": True})
+    assert response.status_code == 202 and response.json() == {"run": 7}  # followed like a backup
+    assert 'id="free-space"' in page
+
+
+def test_manage_page_previews_and_applies_the_retention(client):
+    assert client.get("/api/catalog/retention?target=nas").status_code == 401
+    assert client.post("/api/catalog/prune", "{}", content_type="application/json").status_code == 401
+    _login(client)
+    page = client.get("/manage/").content.decode()
+    assert 'id="preview-button"' in page and 'id="prune-button"' in page
+    assert "/api/catalog/retention" in page and "/api/catalog/prune" in page
+    assert client.get("/api/catalog/retention?target=nas").json()["target"] == "nas"
+    names = ["lab/ct/2/2026-11-21T20-40-09Z"]
+    response = client.post("/api/catalog/prune", json.dumps({"target": "nas", "backups": names}),
+                           content_type="application/json")
+    assert response.status_code == 202 and response.json() == {"run": 7}
+    assert client.fake.pruned == [("nas", names, "alice")]
+    assert client.get("/api/catalog/prune").status_code == 405
+    assert client.post("/api/catalog/retention").status_code == 405
+    for body in ({"target": "nas"}, {"target": "nas", "backups": []}, {"target": 3, "backups": names}):
+        response = client.post("/api/catalog/prune", json.dumps(body), content_type="application/json")
+        assert response.status_code == 400 and response.json()["error"]
+    assert len(client.fake.pruned) == 1
+    client.fake.error = ConfigError("unknown target: nope")
+    assert client.get("/api/catalog/retention?target=nope").status_code == 400
+
+
+def test_manage_page_runs_the_garbage_collection(client):
+    assert client.post("/api/catalog/gc", "{}", content_type="application/json").status_code == 401
+    _login(client)
+    page = client.get("/manage/").content.decode()
+    assert 'id="gc-button"' in page and 'id="gc-count-button"' in page and "/api/catalog/gc" in page
+    for body in ({"target": "nas", "dry_run": True}, {"target": "local"}):
+        response = client.post("/api/catalog/gc", json.dumps(body), content_type="application/json")
+        assert response.status_code == 202 and response.json() == {"run": 7}
+    assert client.fake.collected == [("nas", "alice", True), ("local", "alice", False)]
+    assert client.get("/api/catalog/gc").status_code == 405
+    for body in ({"target": "nas", "dry_run": "yes"}, {"target": 3}):
+        response = client.post("/api/catalog/gc", json.dumps(body), content_type="application/json")
+        assert response.status_code == 400 and response.json()["error"]
+    client.fake.error = Busy("a backup is already running: wait for it to end")
+    response = client.post("/api/catalog/gc", json.dumps({"target": "nas"}), content_type="application/json")
+    assert response.status_code == 409
+    assert response.json() == {"error": "a backup is already running: wait for it to end"}
+    assert len(client.fake.collected) == 2
 
 
 @pytest.mark.parametrize("url, body", [
@@ -1321,9 +1745,10 @@ def test_backups_page_lists_protects_and_deletes(client):
     ("/api/catalog/delete", {"backups": [1]}),
     ("/api/catalog/delete", {"backups": [""]}),
     ("/api/catalog/delete", {"backups": ["x"], "dry_run": "no"}),
+    ("/api/catalog/delete", {"backups": ["x"], "free": 1}),
     ("/api/catalog/delete", {"backups": ["x"], "target": 3}),
 ])
-def test_backups_page_rejects_bad_requests(client, url, body):
+def test_manage_page_rejects_bad_requests(client, url, body):
     _login(client)
     response = client.post(url, json.dumps(body), content_type="application/json")
     assert response.status_code == 400 and response.json()["error"]
@@ -1335,7 +1760,7 @@ def test_backups_page_rejects_bad_requests(client, url, body):
     (ConfigError("x.y is protected"), 400),
     (OSError("NFS gone"), 502),
 ])
-def test_backups_page_errors_become_json(client, error, status):
+def test_manage_page_errors_become_json(client, error, status):
     _login(client)
     client.fake.error = error
     response = client.post("/api/catalog/delete", json.dumps({"backups": ["x"]}), content_type="application/json")
@@ -1581,8 +2006,8 @@ def test_home_page_shows_what_runs_and_the_machine(client):
     assert 'href="/" class="home-tab" aria-label="Home" title="Home" aria-current="page"' in page
     assert "<svg" in page and 'href="/backup/"' in page
     # Each run leads to the page of its kind, opened on that run
-    assert ('const RUN_PAGES = {backup: "/backup/", restore: "/restore/",\n  prune: "/backup/", gc: "/backup/"}'
-            in page and "?run=" in page)  # the prune and gc jobs: on the Backup page, with the jobs
+    assert ('const RUN_PAGES = {backup: "/backup/", restore: "/restore/",\n  prune: "/backup/", gc: "/backup/", '
+            'delete: "/backup/"}' in page and "?run=" in page)  # prune, gc, delete: on the Backup page
     assert "Start a backup" not in page and 'id="run"' not in page
 
 

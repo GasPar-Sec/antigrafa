@@ -1,5 +1,6 @@
 from django.contrib.auth import views as auth_views
 from django.urls import path
+from django.views.generic import RedirectView
 
 from . import account, views
 
@@ -7,7 +8,8 @@ urlpatterns = [
     path("", views.home, name="home"),
     path("backup/", views.backup_page, name="backup_page"),
     path("restore/", views.restore_page, name="restore_page"),
-    path("backups/", views.backups_page, name="backups_page"),  # the backups of a target: protect, delete
+    path("manage/", views.manage_page, name="manage_page"),  # the backups of a target: protect, delete
+    path("backups/", RedirectView.as_view(pattern_name="manage_page", permanent=True)),  # its former address
     path("account/", account.account, name="account"),  # the signed-in user's details and password
     path("login/", auth_views.LoginView.as_view(template_name="antigrafa/login.html"), name="login"),
     path("logout/", auth_views.LogoutView.as_view(), name="logout"),
@@ -19,9 +21,12 @@ urlpatterns = [
     path("api/backups/<int:run_id>/cancel", views.cancel, name="cancel"),  # any run: backup or restore
     path("api/restores", views.restore, name="restore"),
     path("api/restore-locations", views.restore_locations, name="restore_locations"),
-    path("api/catalog", views.catalog, name="catalog"),  # every backup of a target, for the Backups page
+    path("api/catalog", views.catalog, name="catalog"),  # every backup of a target, for the Manage page
     path("api/catalog/protect", views.protect, name="protect"),
     path("api/catalog/delete", views.delete, name="delete"),
+    path("api/catalog/gc", views.gc, name="gc"),  # the garbage collection of a target now
+    path("api/catalog/retention", views.retention, name="retention"),  # GET: what the retention would delete
+    path("api/catalog/prune", views.prune, name="prune"),  # POST: apply it, the backups of the preview only
     path("api/jobs", views.jobs, name="jobs"),
     path("api/jobs/<str:name>/run", views.run_job, name="run_job"),
 ]

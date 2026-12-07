@@ -165,12 +165,28 @@ collection, which reads every backup left, may tell that one is no longer used.
       what changes for the next backups; refused while anything runs); the retention of
       each backup job in the jobs table; the `prune` and `gc` jobs run now from the page,
       followed in the run panel of the Backup page with their report and last result
-- [ ] Step 5: run the garbage collection now (command line and web)
-- [ ] Step 6: apply the retention now, after a preview (command line and web)
-- [ ] Step 7: free the space when deleting (`delete --gc`, a box on the web page, off by
-      default): only the chunks of the deleted backups are candidates, kept when any
-      other backup still uses them
-- [ ] Retention lock (compliance), per target: `retention_lock_days` (e.g. 180 for a
+- [x] Step 5: run the garbage collection now (command line and web): `antigrafa gc
+      [--target] [--dry-run]` (since step 3); on the Backups page, for the destination
+      shown, "Count what it would free" (a dry run) and "Run the garbage collection",
+      without a gc job, under the run lock, followed and cancellable in the run panel of
+      the Backup page
+- [x] Step 6: apply the retention now, after a preview (command line and web):
+      `antigrafa prune [--job] [--target] [--dry-run]` (since step 2: the plan, then a
+      confirmation); on the Backups page, for the destination shown, a preview per guest
+      (each backup kept with why, each deleted), then "Apply the retention": under the
+      run lock, planned again, it deletes only the backups of the preview (one due since
+      then waits until the next time), followed in the run panel of the Backup page
+- [x] Step 7: free the space when deleting (`delete --gc`, a box on the web page, off by
+      default): only the chunks of the deleted backups are candidates (read before they
+      go), kept when any other backup still uses them (every backup left is read, as
+      the garbage collection does; one that cannot be read: no chunk removed). On the
+      web page it runs in the background, followed and cancellable like a backup
+- [x] A progress bar for the garbage collection (and for the space freed by a
+      deletion): the backups read, then the chunk folders swept (or the chunks of the
+      deleted backups checked), announced from the start so the percentage spans both
+      phases; on the terminal, in the run panel and on the home page, also for the gc
+      jobs of the scheduler
+- [x] Retention lock (compliance), per target: `retention_lock_days` (e.g. 180 for a
       rule "no backup deleted before 180 days"). A backup younger than that is never
       deleted, whatever asks: `delete`, `prune`, the web page, `unprotect` changes
       nothing. The lock is written in the target itself, not only in the configuration:
@@ -179,7 +195,18 @@ collection, which reads every backup left, may tell that one is no longer used.
       Shown by `list` (locked until …) and the web page; `delete --dry-run` and the
       retention preview say which backups the lock keeps. Limit to document: it binds
       Antigrafa, not someone with root on the storage; true immutability needs the
-      storage (ZFS snapshot holds, an immutable NAS share, S3 Object Lock)
+      storage (ZFS snapshot holds, an immutable NAS share, S3 Object Lock). Done: written
+      in this machine's folder (`.retention-lock.json`, with its history) by the next run
+      that writes; one that cannot be read deletes nothing and is never rewritten; a
+      backup the rules would delete is kept "locked until ..." and still counts for them
+- [x] The garbage collection report says how long each phase took ("Took 1m 05s on nas:
+      N backup(s) read in 50s, M chunk folder(s) swept in 15s"), on the terminal, in the
+      gc jobs' log and on the web page; the last one of each target is kept
+      (`gc-last.json` in the scheduler's folder) and shown on the Manage page
+- [x] Manage page: a Retention column says, for each backup, why the retention keeps it
+      (with the date its `keep_days` rule ends) or that the next retention deletes it,
+      and when the next retention runs (the prune job, or the backup job with
+      `prune_after`)
 
 ## Source load: measure what the guests feel
 

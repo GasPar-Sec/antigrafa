@@ -60,7 +60,7 @@ def api(view):
     return wrapper
 
 
-RUN_KINDS = ("backup", "restore", "prune", "gc")
+RUN_KINDS = ("backup", "restore", "prune", "gc", "delete")
 
 
 def _page(request: HttpRequest, page: str):
@@ -92,9 +92,10 @@ def restore_page(request: HttpRequest):
 
 @login_required
 @require_GET
-def backups_page(request: HttpRequest):
-    """The backups of a target: protect them, delete them."""
-    return _page(request, "backups")
+def manage_page(request: HttpRequest):
+    """The Manage page: the backups of a target, to protect or delete them; its retention and
+    garbage collection."""
+    return _page(request, "manage")
 
 
 @require_GET
@@ -205,8 +206,12 @@ def _start_backup(request: HttpRequest):
 @require_GET
 @api
 def catalog(request: HttpRequest):
-    """Every backup of a target (``?target=``), protected or not, readable or not."""
-    return JsonResponse({"backups": get_manager().catalog(request.GET.get("target") or None)})
+    """Every backup of a target (``?target=``), protected or not, readable or not, with what
+    the retention decides for each; the target's retention lock, next retention, last
+    garbage collection."""
+    target = request.GET.get("target") or None
+    manager = get_manager()
+    return JsonResponse({"backups": manager.catalog(target), **manager.target_info(target)})
 
 
 def _names(value) -> list[str]:
@@ -229,13 +234,45 @@ def protect(request: HttpRequest):
 @require_POST
 @api
 def delete(request: HttpRequest):
-    """Delete backups; ``dry_run``: what it would delete and change, nothing done."""
+    """Delete backups; ``dry_run``: what it would delete and change, nothing done; ``free``:
+    then free their space, in the background (the run's id is returned)."""
+    body = _json(request)
+    for key in ("dry_run", "free"):
+        if not isinstance(body.get(key, False), bool):
+            raise ConfigError(f"{key} must be true or false")
+    result = get_manager().delete(_text(body.get("target")), _names(body.get("backups")),
+                                  user=request.user.get_username(), dry_run=body.get("dry_run", False),
+                                  free=body.get("free", False))
+    return JsonResponse(result, status=202 if "run" in result else 200)
+
+
+@require_POST
+@api
+def gc(request: HttpRequest):
+    """The garbage collection of a target now (``dry_run``: only count), followed like a backup."""
     body = _json(request)
     if not isinstance(body.get("dry_run", False), bool):
         raise ConfigError("dry_run must be true or false")
-    result = get_manager().delete(_text(body.get("target")), _names(body.get("backups")),
-                                  user=request.user.get_username(), dry_run=body.get("dry_run", False))
-    return JsonResponse(result)
+    run = get_manager().start_gc(_text(body.get("target")), user=request.user.get_username(),
+                                 dry_run=body.get("dry_run", False))
+    return JsonResponse({"run": run.id}, status=202)
+
+
+@require_GET
+@api
+def retention(request: HttpRequest):
+    """What the retention of the backup jobs would delete and keep now on ``?target=``."""
+    return JsonResponse(get_manager().retention_preview(request.GET.get("target") or None))
+
+
+@require_POST
+@api
+def prune(request: HttpRequest):
+    """Apply the retention on a target now: only ``backups``, those of the preview."""
+    body = _json(request)
+    run = get_manager().start_prune(_text(body.get("target")), _names(body.get("backups")),
+                                    user=request.user.get_username())
+    return JsonResponse({"run": run.id}, status=202)
 
 
 @require_POST
