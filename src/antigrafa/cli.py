@@ -263,9 +263,12 @@ def cmd_gc(cfg: Config, args) -> int:
             results = garbage.collect_targets(cfg, targets, progress=progress)
     progress.finish()
     for result in results:
-        print(garbage.report_line(result, dry_run=args.dry_run))
+        lines = garbage.report_lines(result, dry_run=args.dry_run)
+        print(lines[0])
         for name in result.unfinished:
             print(f"  unfinished backup {'to remove' if args.dry_run else 'removed'}: {name}")
+        for line in lines[1:]:
+            print(line)
     if args.dry_run:
         print("dry run: nothing changed")
     return 1 if garbage.summary(results)["error"] else 0

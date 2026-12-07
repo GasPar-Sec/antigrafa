@@ -113,7 +113,7 @@ def test_keep_days_keeps_everything_recent_besides_the_other_rules():
     recent = {b.time for b in backups if b.time >= NOW - 2 * DAY}
     evenings = {NOW.replace(hour=22) - d * DAY for d in range(5)}  # daily counts its 5 days on its own
     assert set(kept) == recent | evenings
-    assert kept[NOW.replace(hour=2)] == "last 2 days (job0)" and kept[NOW.replace(hour=22) - 4 * DAY] == "daily (job0)"
+    assert kept[NOW.replace(hour=2)] == "last 2 days (job0), until 2026-12-06 02:00 UTC" and kept[NOW.replace(hour=22) - 4 * DAY] == "daily (job0)"
 
 
 def test_the_newest_backup_is_always_kept():
@@ -151,7 +151,8 @@ def test_two_policies_keep_what_either_keeps():
     backups = _daily(10)
     kept = _kept(backups, Retention(last=2), Retention(days=4))
     assert set(kept) == {b.time for b in backups if b.time >= NOW - 4 * DAY}
-    assert kept[backups[1].time] == "last (job0)" and kept[backups[3].time] == "last 4 days (job1)"
+    assert kept[backups[1].time] == "last (job0)" and kept[backups[3].time] == (
+        f"last 4 days (job1), until {backups[3].time + 4 * DAY:%Y-%m-%d %H:%M} UTC")
 
 
 def test_a_policy_without_rules_keeps_everything_for_the_others():

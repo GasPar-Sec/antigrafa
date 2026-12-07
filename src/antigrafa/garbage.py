@@ -23,22 +23,26 @@ none of them uses it. It needs no full sweep of the chunk store.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
 import threading
+import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .index import MANIFEST_NAME
 from .platforms.base import KINDS
-from .progress import Progress, human_bytes
+from .progress import Progress, human_bytes, human_duration
 from .restore import disk_digests
-from .targets import Repository
+from .targets import Repository, write_json_file
 
 log = logging.getLogger(__name__)
 
 _HEX = set("0123456789abcdef")
+LAST_FILE = "gc-last.json"  # in the scheduler's directory: the last garbage collection of each target
 
 
 class GcStopped(Exception):
@@ -58,6 +62,11 @@ class GcResult:
     failed: int = 0  # chunks that could not be removed
     cancelled: bool = False
     error: str = ""  # stopped before the sweep, or the target failed
+    folders: int = 0  # chunk folders to sweep
+    read_seconds: float = 0.0  # phase 1: every backup read (mark)
+    sweep_seconds: float = 0.0  # phase 2: the chunk folders swept
+    started: bool = False  # the backups were read (False: the target failed first)
+    swept: bool = False  # the sweep started
 
     @property
     def kept(self) -> int:
@@ -146,18 +155,34 @@ def collect(repo: Repository, dry_run: bool = False, cancel: threading.Event | N
     unfinished = unfinished_backups(repo)
     result.unfinished = ["/".join(p.relative_to(repo.root).parts) for p in unfinished]
     folders = sorted(p for p in repo.store.chunk_dir.iterdir() if p.is_dir())
+    result.folders = len(folders)
     sweep = f"{repo.cfg.name}: chunk folders swept"
     if progress is not None:  # announced: the overall percentage spans both phases
         progress.expect(sweep, len(folders))
+    start, result.started = time.monotonic(), True
     try:
         marked, result.backups = mark(repo, progress=progress)
     except GcStopped as exc:
+        result.read_seconds = time.monotonic() - start
         if progress is not None:
             progress.drop_expected(sweep)
         result.error = f"stopped, nothing removed: {exc} (antigrafa delete removes a backup that cannot be read)"
         log.error("%s: garbage collection %s", repo.cfg.name, result.error)
         return result
+    result.read_seconds = time.monotonic() - start
     result.marked = len(marked)
+    start, result.swept = time.monotonic(), True
+    try:
+        _clean_and_sweep(repo, folders, marked, result, unfinished, dry_run, cancel, progress, sweep)
+    finally:
+        result.sweep_seconds = time.monotonic() - start
+    return result
+
+
+def _clean_and_sweep(repo: Repository, folders: list[Path], marked: set[bytes], result: GcResult,
+                     unfinished: list[Path], dry_run: bool, cancel: threading.Event | None,
+                     progress: Progress | None, sweep: str) -> None:
+    """Phase 2: the trash, the unfinished backups, then every chunk folder."""
     if not dry_run:
         left = repo.empty_trash()
         if left:
@@ -172,7 +197,7 @@ def collect(repo: Repository, dry_run: bool = False, cancel: threading.Event | N
     try:
         for folder in folders:
             if not _sweep(repo, folder, marked, result, dry_run, cancel):
-                return result
+                return
             if task is not None:
                 task.advance(1)
     finally:
@@ -180,7 +205,6 @@ def collect(repo: Repository, dry_run: bool = False, cancel: threading.Event | N
             task.close()
     if not dry_run:
         _remove_empty_chunk_folders(repo)
-    return result
 
 
 def _sweep(repo: Repository, folder: Path, marked: set[bytes], result: GcResult, dry_run: bool,
@@ -243,12 +267,29 @@ def report_line(result: GcResult, dry_run: bool = False) -> str:
     return line
 
 
+def report_lines(result: GcResult, dry_run: bool = False) -> list[str]:
+    """What it did, then how long each phase took (when it started)."""
+    return [report_line(result, dry_run)] + ([duration_line(result)] if result.started else [])
+
+
+def duration_line(result: GcResult) -> str:
+    """How long each phase took: 'Took 1m 05s on nas: 120 backup(s) read in 50s, 4096 chunk
+    folder(s) swept in 15s'."""
+    read = f"{result.backups} backup(s) read in {human_duration(result.read_seconds)}"
+    if not result.swept:
+        return f"Took {human_duration(result.read_seconds)} on {result.target}: {read}, stopped before the sweep"
+    total = human_duration(result.read_seconds + result.sweep_seconds)
+    return (f"Took {total} on {result.target}: {read}, {result.folders} chunk folder(s) swept in "
+            f"{human_duration(result.sweep_seconds)}" + (" (cancelled)" if result.cancelled else ""))
+
+
 def summary(results: list[GcResult]) -> dict:
     """For the job's state."""
     errors = [f"{r.target}: {r.error}" for r in results if r.error]
     errors += [f"{r.target}: {r.failed} chunk(s) not removed" for r in results if r.failed]
     return {"removed": sum(r.removed for r in results), "removed_bytes": sum(r.removed_bytes for r in results),
-            "kept": sum(r.kept for r in results), "error": "; ".join(errors)}
+            "kept": sum(r.kept for r in results), "read_seconds": round(sum(r.read_seconds for r in results), 1),
+            "sweep_seconds": round(sum(r.sweep_seconds for r in results), 1), "error": "; ".join(errors)}
 
 
 def collect_targets(cfg, targets: list[str], *, dry_run: bool = False, cancel: threading.Event | None = None,
@@ -271,8 +312,39 @@ def collect_targets(cfg, targets: list[str], *, dry_run: bool = False, cancel: t
             result = GcResult(name, error=str(exc) or type(exc).__name__)
             log.error("garbage collection on %s: %s", name, result.error)
         results.append(result)
-        log.info("%s", report_line(result, dry_run))
+        for line in report_lines(result, dry_run):
+            log.info("%s", line)
+        if not dry_run and result.started:
+            record_last(cfg.scheduler.directory, result)
     return results
+
+
+def last_collections(directory: Path) -> dict[str, dict]:
+    """The last garbage collection of each target, by target name ({} when none ran)."""
+    try:
+        data = json.loads((Path(directory) / LAST_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        log.warning("%s cannot be read: %s", Path(directory) / LAST_FILE, exc)
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+
+
+def record_last(directory: Path, result: GcResult) -> None:
+    """Keep what the garbage collection of ``result.target`` did, for the web page (the
+    caller holds the run lock); a file that cannot be written is only logged."""
+    every = last_collections(directory)
+    every[result.target] = {
+        "finished": datetime.now(timezone.utc).isoformat(), "removed": result.removed,
+        "removed_bytes": result.removed_bytes, "backups": result.backups, "cancelled": result.cancelled,
+        "error": result.error, "read_seconds": round(result.read_seconds, 1),
+        "sweep_seconds": round(result.sweep_seconds, 1)}
+    try:
+        Path(directory).mkdir(parents=True, exist_ok=True)
+        write_json_file(Path(directory) / LAST_FILE, every)
+    except OSError as exc:
+        log.warning("the result of the garbage collection of %s not kept: %s", result.target, exc)
 
 
 @dataclass

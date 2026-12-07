@@ -34,7 +34,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable
 
 from ..config import Config, ConfigError, load_config
@@ -200,8 +200,9 @@ def _request_dict(r: RestoreRequest) -> dict:
             "start": r.start}
 
 
-def catalog_dict(b: cleanup.Backup, latest: bool) -> dict:
-    """One backup of a target, as the Manage page lists it."""
+def catalog_dict(b: cleanup.Backup, latest: bool, retention: str | None = None) -> dict:
+    """One backup of a target, as the Manage page lists it. ``retention``: why the retention
+    keeps it, "" when it deletes it, None when no backup job with a retention covers it."""
     guest = b.manifest.get("guest") or {}
     return {
         "path": b.path,
@@ -218,6 +219,7 @@ def catalog_dict(b: cleanup.Backup, latest: bool) -> dict:
         "latest": latest,
         # "": not locked (any more); else the end of the retention lock
         "locked_until": b.locked_until.isoformat() if b.locked() else "",
+        "retention": None if retention is None else {"keep": bool(retention), "why": retention},
     }
 
 
@@ -313,13 +315,45 @@ class BackupManager:
         for b in found:
             if b.guest not in latest or b.time > latest[b.guest].time:
                 latest[b.guest] = b
-        out = [catalog_dict(b, latest[b.guest] is b) for b in found]
+        plan = self._retention_now(repo.cfg.name, found)
+        out = [catalog_dict(b, latest[b.guest] is b, plan.get(b.path)) for b in found]
         return sorted(out, key=lambda b: (b["time"], b["path"]), reverse=True)
+
+    def _retention_now(self, target: str, found: list[cleanup.Backup]) -> dict[str, str]:
+        """What the retention of the backup jobs decides now for each backup of ``target``:
+        path -> why it is kept, or "" when it would be deleted (absent: no job covers it)."""
+        cfg = self.config()
+        scope = prune.jobs_in_scope(cfg)
+        if target not in prune.targets_of(cfg, scope):
+            return {}
+        plan: dict[str, str] = {}
+        for g in prune.plan_target(cfg, target, scope, found, datetime.now(timezone.utc)):
+            plan.update({b.path: why for b, why in g.keep})
+            plan.update({b.path: "" for b in g.remove})
+        return plan
 
     def lock_days(self, target: str | None) -> int:
         """The retention lock of a target, in days (0: none): the configuration's, or the
         higher one written in the target."""
         return open_repository(self.config(), target or None).lock_days()
+
+    def target_info(self, target: str | None) -> dict:
+        """For the Manage page: the retention lock of a target, when its retention runs next
+        (a prune job, or a backup job with ``prune_after``), and its last garbage collection."""
+        cfg = self.config()
+        name = cfg.target(target or None).name
+        summaries = {j["name"]: j for j in jobs_state.job_summaries(cfg)}
+        upcoming = []
+        for job_name, job in cfg.jobs.items():
+            applies = (job.type == "prune" and job.target in ("", name)) or (
+                job.type == "backup" and job.prune_after and prune.job_target(cfg, job) == name)
+            when = summaries[job_name]["next"] if applies else None
+            if when:
+                upcoming.append((datetime.fromisoformat(when), job_name, when))
+        first = min(upcoming, default=None)
+        return {"lock_days": self.lock_days(name),
+                "next_retention": {"time": first[2], "job": first[1]} if first else None,
+                "last_gc": garbage.last_collections(cfg.scheduler.directory).get(name)}
 
     def protect(self, target: str | None, names: list[str], protected: bool = True) -> list[str]:
         """Protect backups from deletion, or allow it again; the names changed. Like
@@ -598,9 +632,11 @@ class BackupManager:
                            "dry_run": dry_run}
             run.report = []
             for result in results:
-                run.report.append(garbage.report_line(result, dry_run=dry_run))
+                lines = garbage.report_lines(result, dry_run=dry_run)
+                run.report.append(lines[0])
                 run.report += [f"unfinished backup {'to remove' if dry_run else 'removed'}: {name}"
                                for name in result.unfinished]
+                run.report += lines[1:]
 
         return self._start_on_target("gc", user, target, work,
                                      message="Dry run: it only counts what it would remove; nothing is removed."

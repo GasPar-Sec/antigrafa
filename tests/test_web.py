@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import os
+import re
 import socket
 import ssl
 import threading
@@ -631,7 +632,9 @@ def test_the_garbage_collection_of_a_target_counted_then_run_from_the_page(lab, 
     assert count.report[0].startswith("Garbage collection on local: 1 chunk(s) would be removed (")
     assert count.report[0].endswith(
         f"), {len(before) - 1} kept for 1 backup(s); 1 unfinished backup(s) would be removed")
-    assert count.report[1:] == ["unfinished backup to remove: lab/ct/2/2026-11-03T22-30-00Z"]
+    assert count.report[1] == "unfinished backup to remove: lab/ct/2/2026-11-03T22-30-00Z"
+    assert re.fullmatch(r"Took \d+s on local: 1 backup\(s\) read in \d+s, \d+ chunk folder\(s\) swept in \d+s",
+                        count.report[2]) and len(count.report) == 3
     run = lab.manager.start_gc("local", user="bob")
     assert run.message == "" and run.id == count.id + 1
     _wait(lambda: not run.active)
@@ -746,6 +749,59 @@ def test_the_manage_page_lists_every_backup_protected_or_unreadable(lab, tmp_pat
         lab.manager.catalog("nope")
 
 
+def test_the_manage_page_says_what_the_retention_decides_for_each_backup(lab, tmp_path):
+    from antigrafa.config import JobConfig
+
+    repo, paths = _three(lab, tmp_path)
+    assert all(b["retention"] is None for b in lab.manager.catalog("local"))  # no job: every backup kept
+    lab.cfg.jobs = {"nightly": JobConfig(name="nightly", all=True, keep_last=2, schedule="0 2 * * *")}
+    repo.protect(paths[0])
+    rows = {b["path"]: b["retention"] for b in lab.manager.catalog("local")}
+    assert rows == {paths[2]: {"keep": True, "why": "latest"}, paths[1]: {"keep": True, "why": "last (nightly)"},
+                    paths[0]: {"keep": True, "why": "protected"}}
+    repo.protect(paths[0], False)
+    assert lab.manager.catalog("local")[-1]["retention"] == {"keep": False, "why": ""}  # the oldest: deleted
+    lab.cfg.jobs["nightly"].keep_last = 0  # a job without a retention: nothing to plan
+    lab.cfg.jobs["nightly"].keep_daily = 0
+    assert all(b["retention"] is None for b in lab.manager.catalog("local"))
+
+
+def test_the_manage_page_says_when_the_retention_runs_next(lab, tmp_path):
+    from antigrafa.config import JobConfig
+
+    _scheduled(lab, tmp_path)
+    info = lab.manager.target_info("local")
+    assert info == {"lock_days": 0, "next_retention": None, "last_gc": None}
+    lab.cfg.jobs = {
+        "nightly": JobConfig(name="nightly", all=True, keep_last=2, prune_after=True, every="12h"),
+        "weekly": JobConfig(name="weekly", type="prune", every="7d"),
+        "off": JobConfig(name="off", type="prune", every="1h", enabled=False),  # never runs
+        "gc": JobConfig(name="gc", type="gc", every="1h"),  # not a retention
+    }
+    nxt = lab.manager.target_info("local")["next_retention"]
+    due = datetime.fromisoformat(nxt["time"]) - datetime.now(timezone.utc)
+    assert nxt["job"] == "nightly" and abs(due.total_seconds()) < 60  # never run: due now
+    del lab.cfg.jobs["nightly"]
+    assert lab.manager.target_info("local")["next_retention"]["job"] == "weekly"
+    lab.cfg.jobs["weekly"].target = "elsewhere"  # a prune job of another target
+    assert lab.manager.target_info("local")["next_retention"] is None
+
+
+def test_the_manage_page_shows_the_last_garbage_collection_of_the_target(lab, tmp_path):
+    from test_cleanup import _backup
+
+    from antigrafa import garbage
+
+    repo = _scheduled(lab, tmp_path)
+    repo.delete_backup(_backup(repo, datetime(2026, 11, 1, tzinfo=timezone.utc), source="lab"))
+    garbage.collect_targets(lab.cfg, ["local"], dry_run=True)  # a count is not a collection
+    assert lab.manager.target_info("local")["last_gc"] is None
+    garbage.collect_targets(lab.cfg, ["local"])
+    last = lab.manager.target_info("local")["last_gc"]
+    assert last["removed"] == 2 and last["removed_bytes"] > 0 and last["backups"] == 0
+    assert not last["cancelled"] and last["error"] == "" and datetime.fromisoformat(last["finished"])
+
+
 def test_backups_protected_and_unprotected_from_the_page(lab, tmp_path, caplog):
     caplog.set_level(logging.INFO)
     repo, paths = _three(lab, tmp_path)
@@ -767,8 +823,7 @@ def test_backups_deleted_from_the_page_after_a_dry_run(lab, tmp_path, caplog):
     repo, paths = _three(lab, tmp_path)
     plan = lab.manager.delete("local", [paths[2], paths[0]], user="alice", dry_run=True)
     assert plan["target"] == "local" and plan["backups"] == [paths[2], paths[0]] and plan["size"] > 0
-    assert plan["warnings"] == [f"CT 2 (dns) from lab: its latest backup deleted; the next one starts from {paths[1]}"
-                                " (a container or an incremental disk is read whole once)"]
+    assert plan["warnings"] == [f"CT 2 (dns) from lab: its latest backup deleted; the next one starts from {paths[1]}"]
     assert len(lab.manager.catalog("local")) == 3  # nothing done
     done = lab.manager.delete("local", [paths[2], paths[0]], user="alice")
     assert done["deleted"] == [paths[2], paths[0]] and done["failed"] == [] and done["warnings"] == plan["warnings"]
@@ -1339,8 +1394,8 @@ class FakeManager:
             raise self.error
         return [{"path": "lab/ct/2/2026-11-21T20-40-09Z", "target": target, "protected": True}]
 
-    def lock_days(self, target):
-        return 180 if target == "locked" else 0
+    def target_info(self, target):
+        return {"lock_days": 180 if target == "locked" else 0, "next_retention": None, "last_gc": None}
 
     def protect(self, target, names, protected=True):
         if self.error:
@@ -1618,7 +1673,7 @@ def test_manage_page_lists_protects_and_deletes(client):
     assert old.status_code == 301 and old["Location"] == "/manage/"
     assert client.get("/api/catalog?target=nas").json() == {
         "backups": [{"path": "lab/ct/2/2026-11-21T20-40-09Z", "target": "nas", "protected": True}],
-        "lock_days": 0}
+        "lock_days": 0, "next_retention": None, "last_gc": None}
     assert client.get("/api/catalog?target=locked").json()["lock_days"] == 180
     names = ["lab/ct/2/2026-11-21T20-40-09Z"]
 

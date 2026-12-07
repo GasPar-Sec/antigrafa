@@ -334,7 +334,7 @@ def execute_gc(
     result = {"kind": "gc", "started": _iso(started), "finished": _iso(_now()), "state": state, "by": by,
               "user": user, **done, "error": error}
     record_end(directory, job.name, result)
-    lines = [garbage.report_line(r) for r in results]
+    lines = [line for r in results for line in garbage.report_lines(r)]
     log.info("job %s ended: %s", job.name, state)
     if live is not None:
         live.finish(state, error, lines)

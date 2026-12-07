@@ -211,8 +211,34 @@ def test_deleting_the_latest_backup_says_where_the_next_one_starts(history):
     backups = list_backups(history)
     sel = select_backups(backups, ["cluster1/vm/100/2026-11-03T22-30-00Z"])
     assert sel.warnings == ["VM 100 (web) from cluster1: its latest backup deleted; the next one starts from "
-                            "cluster1/vm/100/2026-11-02T22-30-00Z (a container or an incremental disk is read "
-                            "whole once)"]
+                            "cluster1/vm/100/2026-11-02T22-30-00Z"]  # raw disks: read whole every time anyway
+
+
+def _with_disks(backup, *disks):
+    return cleanup.Backup(backup.path, backup.source, backup.kind, backup.guest_id, backup.time,
+                          {**backup.manifest, "disks": list(disks)})
+
+
+def test_deleting_the_latest_backup_of_an_incremental_disk_says_it_is_read_whole_once(history):
+    older, latest = [b for b in list_backups(history) if b.source == "cluster1" and b.guest_id == "100"][-2:]
+    base = {"key": "scsi0", "format": "raw", "source_snapshot": {"name": "antigrafa-1", "guid": "42"}}
+    plain = {"key": "scsi1", "format": "raw"}
+    backups = [_with_disks(older, base, plain), _with_disks(latest, base, plain)]
+    assert cleanup.latest_warnings(backups, backups[1:]) == [
+        f"VM 100 (web) from cluster1: its latest backup deleted; the next one starts from {older.path} "
+        "(its incremental disks are read whole once)"]
+    # the base recorded in the deleted backup only (the older one made before incremental was on)
+    assert cleanup.next_read(backups[1], _with_disks(older, plain)) == "its incremental disks are read whole once"
+
+
+def test_deleting_the_latest_backup_of_a_container_backed_up_file_by_file(history):
+    older, latest = [b for b in list_backups(history) if b.source == "cluster1" and b.guest_id == "100"][-2:]
+    files = {"key": "rootfs", "format": "files"}
+    assert cleanup.next_read(_with_disks(latest, files), _with_disks(older, files)) == (
+        "only the files changed since then are read")
+    tar = {"key": "rootfs", "format": "tar"}  # the older one in tar format: read whole every time anyway
+    assert cleanup.next_read(_with_disks(latest, files), _with_disks(older, tar)) == ""
+    assert cleanup.next_read(_with_disks(latest), _with_disks(older)) == ""  # unreadable: no disk known
 
 
 def test_protected_backups_are_kept_or_refused(history):

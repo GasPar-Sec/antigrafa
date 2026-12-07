@@ -4,6 +4,7 @@ the first removal when a backup cannot be read; the gc job and ``antigrafa gc``.
 import json
 import logging
 import os
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -667,3 +668,214 @@ def test_job_list_shows_the_last_gc(gc_config, capsys):
     out = capsys.readouterr().out
     assert "  what:  chunks no backup uses removed from every target" in out
     assert ", 1 chunk(s) removed (" in out
+
+
+# --------------------------------------------------------------------------- real backups of every format
+
+MiB = 1024 * 1024
+SHARED = os.urandom(MiB)  # one chunk of data that every guest below holds
+
+
+def _tar_disk(data):
+    """A container root file system read as one tar archive (``container_format = "tar"``)."""
+    from test_jobs import MemoryDisk
+
+    disk = MemoryDisk("rootfs", data)
+    disk.format = "tar"
+    return disk
+
+
+def _raw(disk):
+    """The bytes a restore of a raw or tar disk gives back (zero chunks are not stored)."""
+    out = b"".join(chunk if chunk is not None else bytes(disk.chunk_size) for chunk in disk.chunks())
+    return out[: disk.size]
+
+
+def _run_backups(repo, platform, guests):
+    from antigrafa.jobs import BackupRunner
+
+    runner = BackupRunner(Tuning(chunk_size_mib=1, container_format="files"), platform, repo)
+    try:
+        results = runner.run(guests)
+    finally:
+        runner.close()
+    assert all(r.ok for r in results), [r.error for r in results]
+
+
+@pytest.fixture
+def every_format(tmp_path, tree, clock):
+    """Two backups of a VM (raw), a container read as tar and a container read file by file
+    ("files"), every one holding the same 1 MiB chunk; then the first backup of each deleted."""
+    from test_jobs import MemoryDisk, MemoryPlatform
+    from test_treestore import _write
+
+    from antigrafa.platforms.base import Guest
+
+    repo = Repository(TargetConfig(name="nas", path=str(tmp_path / "nas")))
+    repo.open()
+    guests = [Guest("100", "vm", "web", "pve1"), Guest("200", "ct", "dns", "pve1"), Guest("300", "ct", "files", "pve1")]
+    _write(tree / "shared.bin", SHARED)
+    vm, ct = MemoryDisk("scsi0", SHARED + os.urandom(MiB)), _tar_disk(SHARED + os.urandom(MiB))
+    platform = MemoryPlatform(guests, {"100": [vm], "200": [ct], "300": [TreeDisk(tree)]})
+    _run_backups(repo, platform, guests)
+    first = {p.replace(os.sep, "/") for p, _ in repo.list_snapshots()}
+    vm.data, ct.data = SHARED + os.urandom(MiB), SHARED + os.urandom(MiB)  # each guest changes
+    (tree / "var" / "lib" / "db.bin").write_bytes(os.urandom(MiB + 777))
+    _run_backups(repo, platform, guests)
+    kept = {p.replace(os.sep, "/") for p, _ in repo.list_snapshots()} - first
+    for path in sorted(first):
+        repo.delete_backup(path)
+    return SimpleNamespace(repo=repo, tree=tree, vm=vm, ct=ct, kept=kept, before=set(_chunks(repo)))
+
+
+def _check_every_backup_restores(repo, every_format, tmp_path):
+    """Each backup left restores to what its guest held when it was backed up."""
+    from antigrafa import restore
+    from test_files_backup import _check_restore
+
+    for path, manifest in repo.list_snapshots():
+        [disk] = restore.backup_disks(repo, repo.resolve(path), manifest)
+        guest = manifest["guest"]["id"]
+        if guest == "100":
+            assert _raw(disk) == every_format.vm.data
+        elif guest == "200":
+            assert disk.format == "tar" and _raw(disk) == every_format.ct.data
+        else:
+            _check_restore(b"".join(disk.chunks()), every_format.tree, tmp_path)
+
+
+@pytest.mark.parametrize("how", ["garbage collection", "deletion that frees its space"])
+def test_a_chunk_shared_by_every_format_survives_and_every_backup_left_restores(every_format, tmp_path, how):
+    from antigrafa.chunkstore import digest_of
+
+    repo = every_format.repo
+    shared = digest_of(SHARED).hex()
+    formats = {}
+    for path, manifest in repo.list_snapshots():
+        [entry] = manifest["disks"]
+        formats[entry["format"]] = {d.hex() for d in disk_digests(repo.store, repo.root / path, entry)[0]}
+    assert set(formats) == {"raw", "tar", "files"} and all(shared in used for used in formats.values())
+
+    if how == "garbage collection":
+        removed = garbage.collect(repo).removed
+    else:  # the backups left deleted again with their space freed: the same chunks must stay
+        from antigrafa.cleanup import list_backups
+
+        _backup(repo, T0, guest="999")  # one more backup, deleted with its space freed
+        [extra] = [b for b in list_backups(repo) if b.guest_id == "999"]
+        _, freed = garbage.delete_and_free(repo, [extra], by="t")
+        assert freed.removed == 2 and freed.still_used == 0  # its own two (a 64 KiB zero chunk is not shared)
+        removed = garbage.collect(repo).removed  # then the first backups' chunks
+    assert removed > 0 and shared in _chunks(repo) and set(_chunks(repo)) == _used(repo)
+    assert {p.replace(os.sep, "/") for p, _ in repo.list_snapshots()} == every_format.kept
+    _check_every_backup_restores(repo, every_format, tmp_path)
+
+
+def test_after_a_garbage_collection_verify_passes(every_format, tmp_path, capsys):
+    repo = every_format.repo
+    path = tmp_path / "antigrafa.toml"
+    path.write_text(f'[target.nas]\npath = "{repo.base.as_posix()}"\n'
+                    f'[scheduler]\ndata_dir = "{(tmp_path / "sched").as_posix()}"\n'
+                    f'[instance]\nname = "{repo.instance}"\n', encoding="utf-8")
+    assert garbage.collect(repo).removed > 0
+    assert cli.main(["-c", str(path), "verify"]) == 0
+    lines = capsys.readouterr().out.replace(os.sep, "/").splitlines()
+    assert sorted(line.split()[1] for line in lines if line.startswith("OK")) == sorted(every_format.kept)
+    assert not any(line.startswith("ERROR") for line in lines)
+
+
+def test_two_sources_in_one_target_never_lose_each_others_chunks(tmp_path, clock):
+    """Guest 100 of two clusters in the same target: deleting one cluster's backups never
+    takes a chunk the other one uses, even one they share."""
+    from antigrafa.platforms.base import Guest
+    from test_jobs import MemoryDisk, MemoryPlatform
+
+    repo = Repository(TargetConfig(name="nas", path=str(tmp_path / "nas")))
+    repo.open()
+    guest = Guest("100", "vm", "web", "pve1")
+    own = os.urandom(MiB)  # only the east cluster's guest holds it
+    west = MemoryPlatform([guest], {"100": [MemoryDisk("scsi0", SHARED + os.urandom(MiB))]})
+    east = MemoryPlatform([guest], {"100": [MemoryDisk("scsi0", SHARED + own)]})
+    west.name, east.name = "west", "east"
+    _run_backups(repo, west, [guest])
+    _run_backups(repo, east, [guest])
+    paths = sorted(p.replace(os.sep, "/") for p, _ in repo.list_snapshots())
+    assert [p.split("/")[0] for p in paths] == ["east", "west"]
+    repo.delete_backup(paths[1])  # the west cluster's only backup
+
+    from antigrafa import restore
+    from antigrafa.chunkstore import digest_of
+
+    result = garbage.collect(repo)
+    assert result.removed == 1  # the west guest's own chunk; the shared one stays for east
+    assert {digest_of(SHARED).hex(), digest_of(own).hex()} <= set(_chunks(repo)) and _whole(repo)
+    [(path, manifest)] = repo.list_snapshots()
+    [disk] = restore.backup_disks(repo, repo.resolve(path), manifest)
+    assert _raw(disk) == SHARED + own
+
+
+# --------------------------------------------------------------------------- how long each phase took
+
+
+def _clock(monkeypatch, *ticks):
+    """The garbage collection's clock gives these times, one per reading."""
+    times = iter(ticks)
+    monkeypatch.setattr(garbage, "time", SimpleNamespace(monotonic=lambda: next(times)))
+
+
+def test_the_report_says_how_long_each_phase_took(repo, monkeypatch):
+    old = _backup(repo, T0)
+    _backup(repo, T0 + DAY)
+    repo.delete_backup(old)
+    folders = len([p for p in repo.store.chunk_dir.iterdir() if p.is_dir()])
+    _clock(monkeypatch, 100.0, 150.0, 150.0, 165.0)  # read from 100 to 150, swept from 150 to 165
+    result = garbage.collect(repo)
+    assert (result.read_seconds, result.sweep_seconds) == (50.0, 15.0)
+    assert garbage.report_lines(result) == [
+        garbage.report_line(result),
+        f"Took 1m 05s on nas: 1 backup(s) read in 50s, {folders} chunk folder(s) swept in 15s"]
+    assert garbage.summary([result, result])["read_seconds"] == 100.0
+    assert garbage.summary([result, result])["sweep_seconds"] == 30.0
+
+
+def test_a_collection_stopped_while_reading_says_how_long_it_read(repo, monkeypatch):
+    path = _backup(repo, T0)
+    (repo.root / path / "manifest.json").write_bytes(b"{")
+    _clock(monkeypatch, 0.0, 7.0)
+    result = garbage.collect(repo)
+    assert result.error and result.read_seconds == 7.0 and result.sweep_seconds == 0.0
+    assert garbage.report_lines(result)[1] == "Took 7s on nas: 0 backup(s) read in 7s, stopped before the sweep"
+
+
+def test_a_cancelled_sweep_says_so_in_its_duration(repo, monkeypatch):
+    repo.delete_backup(_backup(repo, T0))
+    cancel = threading.Event()
+    cancel.set()
+    _clock(monkeypatch, 0.0, 1.0, 1.0, 3.0)
+    result = garbage.collect(repo, cancel=cancel)
+    assert result.cancelled and garbage.duration_line(result).endswith("swept in 2s (cancelled)")
+
+
+def test_a_target_that_fails_before_reading_has_no_duration(tmp_path):
+    cfg = Config(sources={}, targets={"gone": TargetConfig(name="gone", path=str(tmp_path / "no" / "such"))},
+                 tuning=Tuning(), jobs={}, scheduler=SchedulerConfig(data_dir=str(tmp_path / "sched")))
+    [result] = garbage.collect_targets(cfg, ["gone"], dry_run=True)
+    assert result.error and not result.started and garbage.report_lines(result) == [garbage.report_line(result)]
+
+
+def test_gc_prints_how_long_it_took(gc_config, capsys):
+    assert cli.main(["-c", gc_config.path, "gc"]) == 0
+    out = capsys.readouterr().out
+    assert re.search(r"^Took \d+s on local: 1 backup\(s\) read in \d+s, \d+ chunk folder\(s\) swept in \d+s$",
+                     out, re.MULTILINE)
+
+
+def test_a_gc_job_logs_how_long_it_took(gc_config, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    with open(gc_config.path, "a") as f:
+        f.write('[job.gc]\ntype = "gc"\nschedule = "0 3 * * 0"\n')
+    cfg = load_config(gc_config.path)
+    sched.execute_job(cfg, cfg.jobs["gc"], by="cli")
+    assert re.search(r"Took \d+s on local: 1 backup\(s\) read in", caplog.text)
+    state = json.loads((cfg.scheduler.directory / "jobs" / "gc.json").read_text(encoding="utf-8"))
+    assert "read_seconds" in json.dumps(state) and "sweep_seconds" in json.dumps(state)
