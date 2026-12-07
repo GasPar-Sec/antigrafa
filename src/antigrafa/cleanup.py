@@ -168,9 +168,26 @@ def latest_warnings(backups: list[Backup], chosen: list[Backup]) -> list[str]:
         if not left:
             out.append(f"{label}: no backup left; its next backup reads and sends everything")
         elif mine[-1].path in gone:
+            what = next_read(mine[-1], left[-1])
             out.append(f"{label}: its latest backup deleted; the next one starts from {left[-1].path}"
-                       " (a container or an incremental disk is read whole once)")
+                       + (f" ({what})" if what else ""))
     return out
+
+
+def next_read(deleted: Backup, older: Backup) -> str:
+    """What the next backup of a guest reads when it starts from ``older`` instead of
+    ``deleted``: an incremental ZFS disk is read whole once (the base snapshot of ``older``
+    is gone from the node); a container backed up file by file reads only the files
+    changed since ``older``; any other disk is read whole every time anyway."""
+    def disks(backup: Backup) -> list[dict]:
+        return [d for d in backup.manifest.get("disks") or [] if isinstance(d, dict)]
+
+    parts = []
+    if any(d.get("source_snapshot") for d in disks(deleted) + disks(older)):
+        parts.append("its incremental disks are read whole once")
+    if any(d.get("format") == "files" for d in disks(older)):
+        parts.append("only the files changed since then are read")
+    return "; ".join(parts)
 
 
 @contextmanager

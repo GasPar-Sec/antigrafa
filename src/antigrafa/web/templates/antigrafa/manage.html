@@ -30,7 +30,7 @@ scheduler), and the page says what runs.
     <div class="table-box">
       <table id="catalog-table" class="hidden">
         <thead><tr><th><input type="checkbox" id="check-all" aria-label="Tick every backup shown"></th><th>Guest</th>
-          <th>Source</th><th>Node</th><th>Backed up</th><th>Size</th><th>State</th></tr></thead>
+          <th>Source</th><th>Node</th><th>Backed up</th><th>Size</th><th>Retention</th><th>State</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -38,12 +38,11 @@ scheduler), and the page says what runs.
       <div style="flex: 0 0 auto;"><button id="protect-button" type="button">Protect</button></div>
       <div style="flex: 0 0 auto;"><button id="unprotect-button" type="button">Unprotect</button></div>
       <div style="flex: 0 0 auto;"><button id="delete-button" class="danger" type="button">Delete</button></div>
-      <div style="flex: 0 0 auto;">
-        <label style="display: inline; color: inherit;"
-               title="Reads every backup left: on a large destination, a while">
+      <div style="flex: 0 0 auto; align-self: center;">
+        <label class="check" title="Reads every backup left: on a large destination, a while">
           <input type="checkbox" id="free-space"> and free their space</label>
       </div>
-      <div><p class="muted" id="ticked" style="margin: 0;"></p></div>
+      <div style="align-self: center;"><p class="muted" id="ticked" style="margin: 0;"></p></div>
     </div>
     <p class="error" id="catalog-error"></p>
     <p class="state-ok" id="catalog-done"></p>
@@ -64,6 +63,7 @@ scheduler), and the page says what runs.
       <li><em>Delete</em> deletes exactly what the preview showed.</li>
     </ol>
     <p class="muted">The latest backup of each guest, protected backups and locked backups are always kept.</p>
+    <p class="muted" id="retention-next"></p>
     <div class="row">
       <div style="flex: 0 0 auto;"><button id="preview-button" type="button">Preview</button></div>
       <div style="flex: 0 0 auto;">
@@ -89,6 +89,7 @@ scheduler), and the page says what runs.
       <li>It reads every backup, so it can take a while. Nothing else runs meanwhile.</li>
       <li>You can follow it, and cancel it, on the Backup page.</li>
     </ul>
+    <p class="muted" id="gc-last"></p>
     <div class="row">
       <div style="flex: 0 0 auto;"><button id="gc-count-button" type="button">Count</button></div>
       <div style="flex: 0 0 auto;"><button id="gc-button" class="primary" type="button">Free the space</button></div>
@@ -104,6 +105,7 @@ scheduler), and the page says what runs.
 const MAX_ROWS = 300;  // backups listed at once: the filter narrows them
 let catalog = [];
 let lockDays = 0;        // the retention lock of the destination shown, in days
+let targetInfo = {};     // its next retention and last garbage collection
 let ticked = new Set();  // paths
 let busy = false;        // something runs: no deletion
 let statusTimer = null;
@@ -121,10 +123,13 @@ async function loadCatalog() {
     const data = await call(`{% url 'catalog' %}?target=${encodeURIComponent($("catalog-target").value)}`);
     catalog = data.backups;
     lockDays = data.lock_days;
+    targetInfo = data;
     showCatalog();
   } catch (e) {
     catalog = [];
     lockDays = 0;
+    targetInfo = {};
+    $("retention-next").textContent = $("gc-last").textContent = "";
     $("catalog-message").textContent = e.message;
     $("catalog-message").className = "error";
     updateButtons();
@@ -140,6 +145,31 @@ function shownBackups() {
   }).slice(0, MAX_ROWS);
 }
 
+// What the retention of the backup jobs decides for this backup today
+function retentionCell(b) {
+  if (!b.retention) return el("td", "—", "muted");
+  if (b.retention.keep) return el("td", `kept: ${b.retention.why}`, "muted");
+  return el("td", "deleted by the next retention", "state-failed");
+}
+
+function showTargetInfo() {
+  const next = targetInfo.next_retention;
+  const covered = catalog.some((b) => b.retention);
+  $("retention-next").textContent = next ? `Next retention: ${time(next.time)} (job ${next.job}).`
+    : covered ? "No job applies the retention on its own: use Preview, then Delete."
+    : "No backup job with keep_... settings writes here: every backup is kept.";
+  const gc = targetInfo.last_gc;
+  let text = "No garbage collection has run on this destination yet.";
+  if (gc) {
+    text = `Last garbage collection: ${time(gc.finished)}, ${bytes(gc.removed_bytes)} freed `
+      + `(${gc.removed} chunk(s) removed)`;
+    if (gc.cancelled) text += ", cancelled before the end";
+    if (gc.error) text += `, ${gc.error}`;
+    text += ".";
+  }
+  $("gc-last").textContent = text;
+}
+
 function stateCell(b) {
   const cell = el("td");
   if (b.protected) cell.append(el("span", "protected", "badge state-ok"), " ");
@@ -150,6 +180,7 @@ function stateCell(b) {
 }
 
 function showCatalog() {
+  showTargetInfo();
   const shown = shownBackups();
   const tbody = $("catalog-table").querySelector("tbody");
   tbody.replaceChildren();
@@ -165,8 +196,8 @@ function showCatalog() {
     });
     const cell = el("td");
     cell.append(box);
-    tr.append(cell, el("td", guestName(b)), el("td", b.source), el("td", b.host), el("td", time(b.time)),
-      el("td", b.unreadable ? "?" : bytes(b.size)), stateCell(b));
+    tr.append(cell, el("td", guestName(b)), el("td", b.source), el("td", b.host), el("td", time(b.time), "nowrap"),
+      el("td", b.unreadable ? "?" : bytes(b.size), "nowrap"), retentionCell(b), stateCell(b));
     tbody.append(tr);
   }
   let message = "";

@@ -206,11 +206,12 @@ def _start_backup(request: HttpRequest):
 @require_GET
 @api
 def catalog(request: HttpRequest):
-    """Every backup of a target (``?target=``), protected or not, readable or not, and its
-    retention lock in days."""
+    """Every backup of a target (``?target=``), protected or not, readable or not, with what
+    the retention decides for each; the target's retention lock, next retention, last
+    garbage collection."""
     target = request.GET.get("target") or None
     manager = get_manager()
-    return JsonResponse({"backups": manager.catalog(target), "lock_days": manager.lock_days(target)})
+    return JsonResponse({"backups": manager.catalog(target), **manager.target_info(target)})
 
 
 def _names(value) -> list[str]:

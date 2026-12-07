@@ -199,6 +199,14 @@ collection, which reads every backup left, may tell that one is no longer used.
       in this machine's folder (`.retention-lock.json`, with its history) by the next run
       that writes; one that cannot be read deletes nothing and is never rewritten; a
       backup the rules would delete is kept "locked until ..." and still counts for them
+- [x] The garbage collection report says how long each phase took ("Took 1m 05s on nas:
+      N backup(s) read in 50s, M chunk folder(s) swept in 15s"), on the terminal, in the
+      gc jobs' log and on the web page; the last one of each target is kept
+      (`gc-last.json` in the scheduler's folder) and shown on the Manage page
+- [x] Manage page: a Retention column says, for each backup, why the retention keeps it
+      (with the date its `keep_days` rule ends) or that the next retention deletes it,
+      and when the next retention runs (the prune job, or the backup job with
+      `prune_after`)
 
 ## Source load: measure what the guests feel
 

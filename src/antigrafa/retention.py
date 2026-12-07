@@ -130,7 +130,9 @@ def keep_reasons(
             since = now - timedelta(days=policy.days)
             for b in counted:
                 if b.time >= since:
-                    reasons.setdefault(b.path, f"last {_plural(policy.days, 'day')} ({job})")
+                    until = b.time + timedelta(days=policy.days)
+                    reasons.setdefault(b.path, f"last {_plural(policy.days, 'day')} ({job}), until "
+                                               f"{until:%Y-%m-%d %H:%M} UTC")
     for b in newest_first:
         if b.locked_until is not None and now < b.locked_until:
             reasons.setdefault(b.path, f"locked until {b.locked_until:%Y-%m-%d %H:%M} UTC")

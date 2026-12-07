@@ -186,10 +186,15 @@ function retentionCell(j) {
 }
 
 const RUN_QUESTIONS = {
-  prune: (name) => `Apply the retention now (job ${name})? The backups the retention of the backup jobs `
-    + "does not keep are deleted (never a protected one, nor the latest of a guest).",
-  gc: (name) => `Run the garbage collection now (job ${name})? The chunks no backup uses any more are `
-    + "removed, which frees their space.",
+  prune: (name) => `Run job ${name} now? It deletes the old backups your backup jobs no longer keep.
+
+`
+    + "The latest backup of each guest, protected backups and locked backups are always kept. "
+    + "To see what goes first, use Preview on the Manage page.",
+  gc: (name) => `Run job ${name} now? It frees the disk space of the backups deleted.
+
+`
+    + "It reads every backup, so it can take a while. Nothing else runs meanwhile.",
 };
 
 async function runJob(job, button) {
