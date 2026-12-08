@@ -11,13 +11,14 @@ from __future__ import annotations
 import time
 from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
-from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from concurrent.futures import Executor, Future
 from dataclasses import dataclass, field
 from typing import BinaryIO, Callable, TypeVar
 
 from .adaptive import SourceThrottle, WriteController
 from .chunkstore import ChunkStore, digest_of, encode_chunk
 from .delta import NOT_READ, read_records
+from .logscope import Pool
 
 DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024
 
@@ -241,7 +242,7 @@ def restore_stream(
     def load(digest: bytes) -> bytes | None:
         return None if digest == zero else store.read(digest)
 
-    with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="restore") as pool:
+    with Pool(max_workers=max(1, workers), thread_name_prefix="restore") as pool:
         for data in in_order(pool, load, digests, max(1, workers) * READ_AHEAD):
             if data is None:  # an all-zero chunk, by its digest
                 length = chunk_size or 0

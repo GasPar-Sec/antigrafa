@@ -44,7 +44,7 @@ def test_example_configuration_is_valid():
     assert pve.node_host("pve9") == "pve9"  # unknown node: name used as is
     nightly = cfg.jobs["nightly"]
     assert (nightly.keep_last, nightly.keep_daily, nightly.keep_weekly, nightly.keep_monthly) == (3, 7, 4, 6)
-    assert nightly.prune_after and not cfg.jobs["databases"].retention.active
+    assert nightly.retention.active and not cfg.jobs["databases"].retention.active
     assert cfg.jobs["prune"].type == "prune" and cfg.jobs["prune"].target == ""
     assert cfg.jobs["gc"].type == "gc" and cfg.instance.folder == "testhost"  # the host name by default
 

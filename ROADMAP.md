@@ -146,8 +146,10 @@ collection, which reads every backup left, may tell that one is no longer used.
 - [x] Step 2: retention per backup job (`keep_last`, `keep_days`, `keep_daily`,
       `keep_weekly`, `keep_monthly`, `keep_yearly`, the rules of Proxmox Backup Server),
       never the last backup of a guest nor a protected one; a `prune` job type in the
-      scheduler, `prune_after` on a backup job, `antigrafa prune [--job] [--target]
-      [--dry-run]` (shows what each rule keeps, asks before deleting)
+      scheduler, `antigrafa prune [--job] [--target] [--dry-run]` (shows what each rule
+      keeps, asks before deleting). `prune_after` on a backup job was removed later: a
+      backup job only backs up, a prune job deletes (a configuration that still has it is
+      refused, with what replaced it)
 - [x] One folder per Antigrafa machine in a target (its own chunks and backups), so that
       two machines never share or collect each other's chunks: `[instance] name` (default:
       the short host name), the folder marked with the machine's id (kept in the
@@ -205,8 +207,7 @@ collection, which reads every backup left, may tell that one is no longer used.
       (`gc-last.json` in the scheduler's folder) and shown on the Manage page
 - [x] Manage page: a Retention column says, for each backup, why the retention keeps it
       (with the date its `keep_days` rule ends) or that the next retention deletes it,
-      and when the next retention runs (the prune job, or the backup job with
-      `prune_after`)
+      and when the next retention runs (the next prune job)
 
 ## Parallel backups
 
@@ -222,9 +223,20 @@ line), within limits shared by every run of the machine.
       another backup is busy with goes to the end of the line: the job backs up its other
       guests first. The scheduler starts its jobs in parallel (a prune or gc job does not
       count in the limit)
-- [ ] Step 2: web interface: several runs at once (backups, restores), each followed and
+- [x] Step 2: web interface: several runs at once (backups, restores), each followed and
       cancelled on its own; a deletion, a prune or a gc started from the page waits
-      until nothing runs (shown as waiting, cancellable) instead of being refused
+      until nothing runs (shown as waiting, with what it waits for, cancellable) instead
+      of being refused; so does a backup or a restore when no run slot is free. Each run's
+      log has its own lines only, on the page and in the scheduler (they were mixed when
+      two jobs ran at once). A deletion from the page that frees the space now waits for
+      every backup too (it took only one slot). Two backups of a guest in the same second
+      get two names (the second one second later) instead of failing
+- [ ] Step 3: queue management. A deletion, a prune or a gc that waits keeps new backups
+      from starting: it runs as soon as the backups in progress end, then the backups go
+      on (today backups keep starting meanwhile, so with jobs that overlap it may wait
+      forever). The runs not started yet (the scheduler's queue, the runs waiting on the
+      web page) are listed in their order, and that order can be changed from the page:
+      move a run up or down, or cancel it before it starts
 - [ ] One write controller per target shared by the backups of a process (today each
       backup adapts its writes and compression on its own: two backups to the same NFS
       target each think they have it to themselves)

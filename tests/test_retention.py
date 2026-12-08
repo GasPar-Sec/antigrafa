@@ -1,4 +1,4 @@
-"""Retention: what each rule keeps, which guests a job covers, the prune job, prune_after,
+"""Retention: what each rule keeps, which guests a job covers, the prune job,
 ``antigrafa prune``."""
 
 import json
@@ -190,10 +190,9 @@ def _load(tmp_path, jobs, targets=("nas",)):
 
 
 def test_a_backup_job_takes_a_retention(tmp_path):
-    cfg = _load(tmp_path, '[job.n]\nall = true\nschedule = "@daily"\nkeep_last = 3\nkeep_daily = 7\n'
-                          'prune_after = true\n')
+    cfg = _load(tmp_path, '[job.n]\nall = true\nschedule = "@daily"\nkeep_last = 3\nkeep_daily = 7\n')
     job = cfg.jobs["n"]
-    assert job.type == "backup" and job.retention == Retention(last=3, daily=7) and job.prune_after
+    assert job.type == "backup" and job.retention == Retention(last=3, daily=7)
 
 
 def test_a_prune_job_needs_no_target(tmp_path):
@@ -205,11 +204,13 @@ def test_a_prune_job_needs_no_target(tmp_path):
     ('all = true\nkeep_last = -1', "keep_last must be a whole number, 0 or more, not -1"),
     ('all = true\nkeep_daily = true', "keep_daily must be a whole number"),
     ('all = true\nkeep_weekly = "4"', "keep_weekly must be a whole number"),
-    ('all = true\nprune_after = true', "prune_after needs a retention"),
-    ('all = true\nprune_after = "yes"', "prune_after must be true or false"),
+    # prune_after was removed: a configuration that still has it says what replaced it
+    ('all = true\nkeep_last = 2\nprune_after = true', "prune_after was removed: the retention is applied by a "
+                                                    "prune job"),
+    ('all = true\nprune_after = false', "prune_after was removed"),
     ('type = "copy"\nall = true', "type must be 'backup', 'prune', 'gc'"),
     ('type = "prune"\nguests = [1]', "guests: only for a backup job"),
-    ('type = "prune"\nkeep_last = 2\nprune_after = true', "prune_after, keep_last: only for a backup job"),
+    ('type = "prune"\nkeep_last = 2\nall = true', "all, keep_last: only for a backup job"),
     ('type = "prune"\nsource = "lab"', "source: only for a backup job"),
     ('type = "prune"\ntarget = "nope"', "unknown target 'nope'"),
 ])
@@ -292,7 +293,7 @@ def test_another_source_or_target_is_not_touched(lab):
 
 def test_a_guest_of_two_jobs_keeps_what_either_keeps(lab):
     lab.cfg.jobs = {"a": _job("a", target="nas", keep_last=2),
-                    "b": _job("b", target="nas", all=False, guests=["100"], keep_days=4, prune_after=True)}
+                    "b": _job("b", target="nas", all=False, guests=["100"], keep_days=4)}
     prune.prune(lab.cfg, [lab.cfg.jobs["a"]], ["nas"], by="job a", now=lab.now)
     assert _days(lab.repos["nas"], "100") == [7, 8, 9, 10]  # b's last 4 days too
     assert _days(lab.repos["nas"], "101") == [9, 10]
@@ -487,32 +488,38 @@ def _guests_job(lab, monkeypatch):
         SimpleNamespace(name="lab"), operations.open_repository(cfg, target), [g for g in guests if g.id in ids]))
 
 
-def test_prune_after_applies_the_retention_of_the_job(lab, monkeypatch):
+def test_a_backup_job_never_applies_its_retention_itself(lab, monkeypatch):
+    # The retention is a prune job's: a backup job only backs up (prune_after was removed)
     _guests_job(lab, monkeypatch)
-    lab.cfg.jobs = {"n": _job("n", target="nas", all=False, guests=["100"], keep_last=2, prune_after=True)}
+    lab.cfg.jobs = {"n": _job("n", target="nas", all=False, guests=["100"], keep_last=2)}
     result, lines = sched.execute_job(lab.cfg, lab.cfg.jobs["n"], by="scheduler", runner_class=_NoBackup)
-    assert result["pruned"] == {"deleted": 8, "kept": 2, "failed": 0, "error": ""}
-    assert "Retention on nas: 8 backup(s) deleted, 2 kept, 1 guest(s)" in lines
+    assert result["state"] == "ok" and "pruned" not in result
+    assert not any(line.startswith("Retention") for line in lines)
+    assert len(_left(lab.repos["nas"])) == 30
+    lab.cfg.jobs["p"] = _job("p", type="prune")
+    sched.execute_job(lab.cfg, lab.cfg.jobs["p"], by="scheduler")  # the prune job applies it
     assert _days(lab.repos["nas"], "100") == [9, 10] and len(_left(lab.repos["nas"], "101")) == 10
-    assert sched.read_job_state(lab.cfg.scheduler.directory, "n")["last"]["pruned"]["deleted"] == 8
 
 
-def test_no_prune_after_a_cancelled_backup(lab, monkeypatch):
+def test_a_cancelled_backup_job_with_a_retention_deletes_nothing(lab, monkeypatch):
     _guests_job(lab, monkeypatch)
-    lab.cfg.jobs = {"n": _job("n", target="nas", all=False, guests=["100"], keep_last=2, prune_after=True)}
+    lab.cfg.jobs = {"n": _job("n", target="nas", all=False, guests=["100"], keep_last=2)}
     cancel = threading.Event()
     cancel.set()
     result, _ = sched.execute_job(lab.cfg, lab.cfg.jobs["n"], by="scheduler", runner_class=_NoBackup, cancel=cancel)
     assert "pruned" not in result and len(_left(lab.repos["nas"])) == 30
 
 
-def test_a_failed_prune_after_fails_the_job(lab, monkeypatch):
+def test_a_failing_deletion_never_fails_a_backup_job(lab, monkeypatch):
+    # A backup job deletes nothing: only the prune job fails when a deletion does
     _guests_job(lab, monkeypatch)
-    lab.cfg.jobs = {"n": _job("n", target="nas", all=False, guests=["100"], keep_last=2, prune_after=True)}
+    lab.cfg.jobs = {"n": _job("n", target="nas", all=False, guests=["100"], keep_last=2),
+                    "p": _job("p", type="prune")}
     monkeypatch.setattr(Repository, "delete_backup", lambda self, name: (_ for _ in ()).throw(OSError("busy")))
     result, _ = sched.execute_job(lab.cfg, lab.cfg.jobs["n"], by="scheduler", runner_class=_NoBackup)
-    assert result["guests_ok"] == 1  # the backup went well: the retention failed it
-    assert result["state"] == "failed" and result["error"] == "retention: 8 backup(s) not deleted"
+    assert result["guests_ok"] == 1 and result["state"] == "ok" and result["error"] == ""
+    pruned, _ = sched.execute_job(lab.cfg, lab.cfg.jobs["p"], by="scheduler")
+    assert pruned["state"] == "failed" and "8 backup(s) not deleted" in pruned["error"]
 
 
 def test_the_scheduler_takes_the_lock_as_a_prune(lab, monkeypatch):
@@ -529,12 +536,19 @@ def test_the_scheduler_takes_the_lock_as_a_prune(lab, monkeypatch):
 
 
 def test_job_summaries_show_the_retention(lab):
-    lab.cfg.jobs = {"n": _job("n", target="nas", keep_last=2, prune_after=True), "plain": _job("plain", target="nas"),
-                    "p": _job("p", type="prune"), "pn": _job("pn", type="prune", target="nas")}
+    lab.cfg.jobs = {"n": _job("n", target="nas", keep_last=2), "plain": _job("plain", target="nas"),
+                    "l": _job("l", target="local", keep_last=1),
+                    "p": _job("p", type="prune"), "pn": _job("pn", type="prune", target="nas"),
+                    "off": _job("off", type="prune", enabled=False)}
     by_name = {j["name"]: j for j in sched.job_summaries(lab.cfg)}
-    assert (by_name["n"]["type"], by_name["n"]["retention"], by_name["n"]["prune_after"]) == ("backup", "the last 2",
-                                                                                             True)
-    assert by_name["plain"]["retention"] == ""
+    # The prune jobs that apply each backup job's retention: those of its target or of every target, enabled
+    assert (by_name["n"]["type"], by_name["n"]["retention"], by_name["n"]["pruned_by"]) == ("backup", "the last 2",
+                                                                                           ["p", "pn"])
+    assert by_name["l"]["pruned_by"] == ["p"]
+    assert by_name["plain"]["retention"] == "" and by_name["plain"]["pruned_by"] == []  # nothing to apply
+    assert by_name["p"]["pruned_by"] == []
+    del lab.cfg.jobs["p"]
+    assert {j["name"]: j for j in sched.job_summaries(lab.cfg)}["l"]["pruned_by"] == []
     assert by_name["p"]["what"] == "retention of the backup jobs on every target" and by_name["p"]["type"] == "prune"
     assert by_name["pn"]["what"] == "retention of the backup jobs on nas"
 
@@ -547,7 +561,7 @@ def prune_config(config, repo_dir, tmp_path):
     """The command line's configuration with a backup job keeping 2 backups, and 5 backups of VM 100."""
     with open(config, "a") as f:
         f.write(f'\n[scheduler]\ndata_dir = "{(tmp_path / "sched").as_posix()}"\n'
-                '[job.nightly]\nall = true\nschedule = "@daily"\nkeep_last = 2\nprune_after = true\n'
+                '[job.nightly]\nall = true\nschedule = "@daily"\nkeep_last = 2\n'
                 '[job.cleanup]\ntype = "prune"\nevery = "1d"\n')
     repo = Repository(TargetConfig(name="local", path=str(repo_dir)))
     repo.open()
@@ -636,12 +650,21 @@ def test_prune_reports_a_target_that_fails(prune_config, monkeypatch, capsys):
 def test_job_list_shows_the_retention_and_the_last_prune(prune_config, capsys):
     cfg = load_config(prune_config.path)
     sched.execute_job(cfg, cfg.jobs["cleanup"], by="cli")
-    sched.record_end(cfg.scheduler.directory, "nightly", {
+    sched.record_end(cfg.scheduler.directory, "nightly", {  # as written by a version with prune_after
         "started": T0.isoformat(), "state": "ok", "guests_ok": 1, "guests_total": 1,
         "pruned": {"deleted": 4, "kept": 2, "failed": 0, "error": ""}})
     assert cli.main(["-c", prune_config.path, "job", "list"]) == 0
     out = capsys.readouterr().out
-    assert "  keep:  the last 2; applied after each run" in out
+    assert "  keep:  the last 2; applied by cleanup" in out
     assert "  what:  retention of the backup jobs on every target" in out
-    assert "1/1 OK, 4 old backup(s) deleted" in out
+    assert "1/1 OK" in out and "old backup(s) deleted" not in out
     assert ", 3 deleted, 2 kept" in out
+
+
+def test_job_list_says_when_no_prune_job_applies_a_retention(prune_config, capsys):
+    path = Path(prune_config.path)
+    path.write_text(path.read_text(encoding="utf-8").replace('[job.cleanup]\ntype = "prune"\n',
+                                                             '[job.cleanup]\ntype = "prune"\nenabled = false\n'),
+                    encoding="utf-8")
+    assert cli.main(["-c", prune_config.path, "job", "list"]) == 0
+    assert "  keep:  the last 2; no prune job applies it (antigrafa prune does)" in capsys.readouterr().out

@@ -238,7 +238,10 @@ JOB_TYPES = ("backup", "prune", "gc")
 KEEP_KEYS = tuple(f"keep_{rule}" for rule in RETENTION_RULES)
 # What only a backup job has: a prune job applies the retention of the backup jobs, a gc
 # job collects the chunks no backup uses
-_BACKUP_ONLY = ("source", "guests", "all", "exclude", "prune_after", *KEEP_KEYS)
+_BACKUP_ONLY = ("source", "guests", "all", "exclude", *KEEP_KEYS)
+# Options of older versions, and what replaced them
+_REMOVED = {"prune_after": "the retention is applied by a prune job ([job.<name>] with type = \"prune\"), "
+                           "or by 'antigrafa prune'; remove prune_after"}
 
 
 @dataclass
@@ -267,7 +270,6 @@ class JobConfig:
     keep_weekly: int = 0
     keep_monthly: int = 0
     keep_yearly: int = 0
-    prune_after: bool = False  # apply it after each run of the job
     timing: Schedule = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -276,7 +278,7 @@ class JobConfig:
         for name in ("source", "target", "schedule", "every"):
             if not isinstance(getattr(self, name), str):
                 raise ValueError(f"{name} must be a string")
-        for name in ("all", "enabled", "prune_after"):
+        for name in ("all", "enabled"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be true or false")
         for name in KEEP_KEYS:
@@ -294,8 +296,6 @@ class JobConfig:
         else:
             if self.all == bool(self.guests):
                 raise ValueError("set all = true, or the guests to back up (guests = [...])")
-            if self.prune_after and not self.retention.active:
-                raise ValueError(f"prune_after needs a retention: set at least one of {', '.join(KEEP_KEYS)}")
         self.timing = parse_schedule(self.schedule, self.every, self.at, self.days)
 
     @property
@@ -303,7 +303,7 @@ class JobConfig:
         return Retention(**{rule: getattr(self, f"keep_{rule}") for rule in RETENTION_RULES})
 
 
-_DEFAULTS = {name: [] if name in ("guests", "exclude") else False if name in ("all", "prune_after")
+_DEFAULTS = {name: [] if name in ("guests", "exclude") else False if name == "all"
              else "" if name == "source" else 0 for name in _BACKUP_ONLY}
 
 
@@ -427,6 +427,9 @@ def _job(name: str, data: dict, sources: dict, targets: dict) -> JobConfig:
         check_name(name, "job name")
     except ValueError as exc:
         raise ConfigError(f"[{section}]: {exc}") from None
+    removed = [key for key in _REMOVED if isinstance(data, dict) and key in data]
+    if removed:
+        raise ConfigError(f"[{section}]: {removed[0]} was removed: {_REMOVED[removed[0]]}")
     job = build_section(JobConfig, data, section, name=name)
     # The source and the target exist: a job never fails at 2 a.m. on a typo
     for what, items in (("source", sources), ("target", targets)):

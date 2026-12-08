@@ -104,7 +104,7 @@ async function startBackup() {
   } catch (e) {
     $("start-error").textContent = e.message;
   } finally {
-    $("start-button").disabled = busy;
+    $("start-button").disabled = false;
   }
 }
 
@@ -123,7 +123,6 @@ function lastRun(last) {
     : last.kind === "gc"
     ? ` ${time(last.started)} · ${last.removed} chunk(s) removed · ${by}`
     : ` ${time(last.started)} · ${last.guests_ok}/${last.guests_total} OK · ${by}`;
-  if (last.pruned) text += ` · ${last.pruned.deleted} old backup(s) deleted`;
   if (last.error) text += ` · ${last.error}`;
   cell.append(el("span", text));
   return cell;
@@ -157,7 +156,6 @@ async function loadJobs() {
       if (!j.enabled) name.append(el("span", " (disabled)", "muted"));
       const button = el("button", "Run now");
       button.type = "button";
-      button.disabled = busy;
       button.addEventListener("click", () => runJob(j, button));
       const action = el("td");
       action.append(button);
@@ -181,7 +179,8 @@ function retentionCell(j) {
   if (j.type !== "backup") return el("td", "—", "muted");
   if (!j.retention) return el("td", "every backup kept", "muted");
   const cell = el("td", j.retention);
-  cell.append(el("div", j.prune_after ? "applied after each run" : "applied by a prune job", "muted"));
+  cell.append(el("div", j.pruned_by.length ? `applied by job ${j.pruned_by.join(", ")}`
+    : "no prune job applies it", j.pruned_by.length ? "muted" : "error"));
   return cell;
 }
 
@@ -194,7 +193,8 @@ const RUN_QUESTIONS = {
   gc: (name) => `Run job ${name} now? It frees the disk space of the backups deleted.
 
 `
-    + "It reads every backup, so it can take a while. Nothing else runs meanwhile.",
+    + "It reads every backup, so it can take a while. It waits until nothing else runs, "
+    + "and nothing else runs meanwhile.",
 };
 
 async function runJob(job, button) {
@@ -209,13 +209,12 @@ async function runJob(job, button) {
     $("run").scrollIntoView({behavior: "smooth", block: "start"});
   } catch (e) {
     $("jobs-error").textContent = e.message;
-    button.disabled = busy;
+  } finally {
+    button.disabled = false;
   }
 }
 
 setStatusHandler(() => {
-  $("start-button").disabled = busy;
-  for (const b of document.querySelectorAll("#jobs tbody button")) b.disabled = busy;
   if (jobsBusy !== null && jobsBusy !== busy) loadJobs();  // a run started or ended: last results
 });
 $("load-jobs").addEventListener("click", loadJobs);

@@ -17,9 +17,8 @@ import shutil
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Protocol, TypeVar
 
@@ -30,6 +29,7 @@ from .chunkstore import ChunkCorrupted
 from .config import Tuning
 from .filescan import ScanStats, TreeMerge, encode_reference
 from .filescan import read_records as read_scan
+from .logscope import Pool
 from .index import (
     IndexCorrupted,
     read_dynamic_index,
@@ -46,7 +46,7 @@ from .platforms.base import DiskSource, Guest, Platform
 from .progress import Progress, human_bytes
 from .runlock import FileSlot
 from .reconnect import Meter, ReconnectingReader, ReconnectingScan, StreamWatch
-from .targets import Repository
+from .targets import Repository, backup_time
 
 log = logging.getLogger(__name__)
 
@@ -209,7 +209,7 @@ class BackupRunner:
             window=tuning.stream_window_s,
             max_reconnects=tuning.stream_max_reconnects,
         )
-        self._writers = ThreadPoolExecutor(max_workers=tuning.writer_max_concurrency, thread_name_prefix="writer")
+        self._writers = Pool(max_workers=tuning.writer_max_concurrency, thread_name_prefix="writer")
         self._lock = threading.Lock()
         self._throttles: dict[str, SourceThrottle] = {}
         self._host_slots: dict[str, threading.Semaphore] = {}
@@ -287,7 +287,7 @@ class BackupRunner:
                 self.cancel.wait(GUEST_POLL)
 
         workers = max(1, min(self.tuning.max_parallel_guests, len(guests)))
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="guest") as pool:
+        with Pool(max_workers=workers, thread_name_prefix="guest") as pool:
             for future in [pool.submit(worker) for _ in range(workers)]:
                 future.result()
         return [r for r in results if r is not None]
@@ -342,7 +342,7 @@ class BackupRunner:
         try:
             self._check_cancel()
             with _timed(timings, "prepare"):
-                now = datetime.now(timezone.utc)
+                now = self._after_last(g, datetime.now(timezone.utc))
                 snapname = SNAP_PREFIX + now.strftime("%Y%m%dT%H%M%S")
                 previous_dir, previous = self._previous(g)
                 plan = self.platform.plan_backup(g, snapname, self.tuning.low_priority, previous=previous)
@@ -593,6 +593,20 @@ class BackupRunner:
             log.warning("%s: %s: previous backup unreadable (%s): every file read", g.label, src.key, exc)
             return None, "", f"previous backup unreadable ({exc})"
         return chunks, str(entry.get("full_read") or ""), ""
+
+    def _after_last(self, g: Guest, now: datetime) -> datetime:
+        """``now``, or one second after the guest's last backup in this target when that one
+        was taken in the same second (or later): a backup's name and its snapshot's are the
+        time to the second, so two backups of a guest one right after the other (the second
+        one waited for the first) would get the same names."""
+        last = self.repo.latest_backup(self.platform.name, g.kind, g.id)
+        try:
+            taken = backup_time(last.name) if last is not None else None
+        except ValueError:
+            taken = None
+        if taken is not None and now.replace(microsecond=0) <= taken:
+            return taken + timedelta(seconds=1)
+        return now
 
     def _previous(self, g: Guest) -> tuple[Path | None, dict | None]:
         """Directory and manifest of the guest's last complete backup (None: none readable)."""

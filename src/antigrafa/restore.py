@@ -11,12 +11,12 @@ import dataclasses
 import logging
 import threading
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .catalog import HARDLINK, Entry
 from .chunkstore import ChunkStore, digest_of
 from .index import read_dynamic_index, read_index
+from .logscope import Pool
 from .pipeline import READ_AHEAD, in_order
 from .platforms.base import Platform, PlatformError, RestoreDisk, RestoreRequest
 from .progress import Progress
@@ -46,7 +46,7 @@ class BackupDisk(RestoreDisk):
         def load(digest: bytes) -> bytes | None:
             return None if digest == zero else self.store.read(digest)
 
-        with ThreadPoolExecutor(self.jobs, thread_name_prefix="restore") as pool:
+        with Pool(self.jobs, thread_name_prefix="restore") as pool:
             yield from in_order(pool, load, self.digests, self.jobs * READ_AHEAD)
 
 

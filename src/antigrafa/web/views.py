@@ -104,12 +104,12 @@ def status(request: HttpRequest):
     """The list of runs, and the details of one: ``?run=<id>`` or the most recent one.
 
     ``?kind=`` keeps the runs of those kinds only, comma-separated (each page shows its own:
-    the Backup page its backups and the prune and gc jobs); "active" is the running run,
-    whatever its kind: only one runs at a time.
+    the Backup page its backups and the prune and gc jobs); "active" is the newest run
+    going on or waiting, whatever its kind (several may: the list has them all).
     """
     manager = get_manager()
     data = manager.status()
-    data["active"] = next((r for r in data["runs"] if r["state"] in ("running", "cancelling")), None)
+    data["active"] = next((r for r in data["runs"] if r["state"] in ("waiting", "running", "cancelling")), None)
     kinds = [k for k in (request.GET.get("kind") or "").split(",") if k]
     if kinds:
         unknown = [k for k in kinds if k not in RUN_KINDS]

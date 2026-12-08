@@ -115,6 +115,7 @@ def describe(info: dict | None) -> str:
             if info.get("by") == "web" else "the command line"
         return f"job {info['job']} (started by {where})"
     what = info.get("what") or "run"
+    what = {"gc": "garbage collection", "delete": "deletion", "prune": "retention"}.get(what, what)
     run = f" #{info['run']}" if info.get("run") else ""
     return f"{what}{run} of the web interface" if info.get("by") == "web" else what
 
@@ -151,7 +152,7 @@ def _is_locked(path: Path) -> bool:
 
 
 # Runs that take every slot: they wait until nothing else runs
-EXCLUSIVE = frozenset({"deletion", "prune", "gc", "garbage collection"})
+EXCLUSIVE = frozenset({"deletion", "delete", "prune", "gc", "garbage collection"})
 
 
 def for_run(directory: Path, what: str, slots: int) -> RunLock:

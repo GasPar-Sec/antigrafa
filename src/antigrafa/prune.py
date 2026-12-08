@@ -1,5 +1,5 @@
 """Applying the retention of the backup jobs to their targets: ``antigrafa prune``, a job
-of type "prune", ``prune_after`` on a backup job.
+of type "prune", or the Manage page of the web interface.
 
 Each backup job covers its guests in its target: the ids of ``guests``, or with
 ``all = true`` every guest of its source in the target (one no longer on the source
