@@ -53,7 +53,7 @@ function runningLine(r) {
   const where = r.kind === "restore" ? `${r.guest} from ${r.target}`
     : MAINTENANCE.includes(r.kind) ? `on ${r.target}` : `${r.source} → ${r.target}`;
   const what = `${kind} #${r.id} · ${r.job ? "job " + r.job + " · " : ""}${where}`
-    + `${r.state === "cancelling" ? " · cancelling" : ""}`;
+    + `${r.state === "cancelling" ? " · cancelling" : r.state === "waiting" ? " · waiting for its turn" : ""}`;
   link.append(el("div", what, "running-what"));
   const guests = r.kind === "restore" || MAINTENANCE.includes(r.kind) ? kind : `${r.guests_done}/${r.guests_total} guests`;
   if (r.progress) {

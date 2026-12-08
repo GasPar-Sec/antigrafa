@@ -2,8 +2,8 @@
 {% comment %}
 The Manage page: the backups of a destination, to protect or delete them; its retention, applied after a
 preview; and its garbage collection, which frees the space of the backups deleted. A deletion, a retention or a
-garbage collection takes the run lock: it is refused while a backup, a restore or a job runs (here or in the
-scheduler), and the page says what runs.
+garbage collection runs once nothing else does: started while a backup, a restore or a job runs (here or in the
+scheduler), it waits for its turn, followed on the Backup page, and the page says what runs.
 {% endcomment %}
 {% block title %}Manage · Antigrafa{% endblock %}
 {% block body %}
@@ -86,7 +86,8 @@ scheduler), and the page says what runs.
       data no backup uses any more (a "garbage collection").</p>
     <ul class="muted">
       <li><em>Count</em> only shows how much it would free.</li>
-      <li>It reads every backup, so it can take a while. Nothing else runs meanwhile.</li>
+      <li>It reads every backup, so it can take a while. It waits until nothing else runs, and nothing else runs
+        meanwhile.</li>
       <li>You can follow it, and cancel it, on the Backup page.</li>
     </ul>
     <p class="muted" id="gc-last"></p>
@@ -107,7 +108,7 @@ let catalog = [];
 let lockDays = 0;        // the retention lock of the destination shown, in days
 let targetInfo = {};     // its next retention and last garbage collection
 let ticked = new Set();  // paths
-let busy = false;        // something runs: no deletion
+let busy = false;        // something runs: a deletion waits for its turn
 let statusTimer = null;
 let preview = null;      // the retention's last preview, for the destination shown
 
@@ -221,17 +222,17 @@ function updateButtons() {
   const lockedCount = chosen.filter((b) => b.locked_until).length;
   $("protect-button").disabled = chosen.length === protectedCount;
   $("unprotect-button").disabled = !protectedCount;
-  $("delete-button").disabled = busy || !chosen.length || protectedCount > 0 || lockedCount > 0;
+  $("delete-button").disabled = !chosen.length || protectedCount > 0 || lockedCount > 0;
   const target = $("catalog-target").value;
   $("gc-target").textContent = target;
-  $("gc-count-button").disabled = $("gc-button").disabled = busy || !target;
+  $("gc-count-button").disabled = $("gc-button").disabled = !target;
   $("retention-target").textContent = target;
   $("preview-button").disabled = !target;
-  $("prune-button").disabled = busy || !preview || !preview.delete;
+  $("prune-button").disabled = !preview || !preview.delete;
   let text = chosen.length ? `${chosen.length} ticked (${bytes(chosen.reduce((n, b) => n + b.size, 0))})` : "";
   if (protectedCount) text += ` · ${protectedCount} protected: unprotect them first`;
   if (lockedCount) text += ` · ${lockedCount} locked: they cannot be deleted yet`;
-  else if (busy && chosen.length) text += " · wait until the current run ends";
+  else if (busy && chosen.length) text += " · something runs: a deletion waits until it ends";
   $("ticked").textContent = text;
 }
 
@@ -285,6 +286,10 @@ async function deleteTicked() {
       return;
     }
     const data = await call("{% url 'delete' %}", {method: "POST", body: JSON.stringify(body)});
+    if (data.run) {  // something runs: the deletion waits for its turn, followed on the Backup page
+      window.location.href = `${RUN_PAGES.delete}?run=${encodeURIComponent(data.run)}`;
+      return;
+    }
     $("catalog-done").textContent = `${data.deleted.length} backup(s) deleted. To get the disk space back, use `
       + "\"Free the space\" below.";
     if (data.failed.length) {

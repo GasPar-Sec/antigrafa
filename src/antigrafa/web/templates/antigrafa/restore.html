@@ -309,7 +309,7 @@ function updateRestoreForm() {
       + "before being replaced. If it cannot be stopped, the copied disks stay attached to it as unused disks.";
   }
   $("restore-note").textContent = note;
-  $("restore-button").disabled = busy || !mode || !storageOk;
+  $("restore-button").disabled = !mode || !storageOk;
 }
 
 async function startRestore() {

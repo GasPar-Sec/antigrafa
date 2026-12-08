@@ -548,8 +548,6 @@ def _print_jobs(cfg: Config) -> None:
                            f"({_human(last.get('removed_bytes', 0))})")
             else:
                 outcome = f"{last['state']} {_when(last['started'])}, {last['guests_ok']}/{last['guests_total']} OK"
-                if last.get("pruned"):
-                    outcome += f", {last['pruned'].get('deleted', 0)} old backup(s) deleted"
             if last.get("error"):
                 outcome += f": {last['error']}"
         else:
@@ -558,7 +556,9 @@ def _print_jobs(cfg: Config) -> None:
         print(f"{job['name']}{'' if job['enabled'] else ' (disabled)'}")
         print(f"  what:  {job['what']}")
         if job["retention"]:
-            print(f"  keep:  {job['retention']}" + ("; applied after each run" if job["prune_after"] else ""))
+            pruned_by = (f"; applied by {', '.join(job['pruned_by'])}" if job["pruned_by"]
+                         else "; no prune job applies it (antigrafa prune does)")
+            print(f"  keep:  {job['retention']}{pruned_by}")
         print(f"  when:  {job['schedule']}")
         print(f"  next:  {_when(job['next']) if job['enabled'] else '-'}")
         print(f"  last:  {outcome}")

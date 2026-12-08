@@ -2,7 +2,8 @@
 {% comment %}
 The pages of the interface (backup, restore): the header with the tabs, the page's own form, then the
 run panel and the list of the page's runs (the Backup page: the backups, and the prune and gc jobs).
-One run at a time for the whole server: the other page's running run is pointed to, not shown.
+Several runs at once: a run that cannot start yet shows as "waiting", with what it waits for, and can
+be cancelled. A run of the other page, or of the scheduler, is pointed to in a banner.
 {% endcomment %}
 {% block body %}
 {% include "antigrafa/header.html" %}
@@ -56,7 +57,7 @@ let scrollToRun = false;  // opened from a link to one run: scroll to it once it
 let shownRun = null;      // run whose log is on screen
 let logTotal = 0;         // log lines of that run already shown
 let timer = null;
-let busy = false;         // a backup or a restore is running (one at a time)
+let busy = false;         // something runs or waits, here or in the scheduler
 let onStatus = () => {};  // the page's own reaction to busy changing
 
 {
@@ -129,9 +130,12 @@ function showRun(run) {
   if (run.cancelled_by) info += ` · cancelled by ${run.cancelled_by}`;
   $("run-info").textContent = info;
   $("run-error").textContent = run.error;
-  $("run-message").textContent = run.message || "";
-  $("cancel-button").classList.toggle("hidden", run.state !== "running");
+  $("run-message").textContent = run.state === "waiting" ? `Waiting ${run.waiting}. It starts on its own once `
+    + "its turn comes; cancel it to drop it." : (run.message || "");
+  $("run-message").className = run.state === "waiting" ? "muted" : "state-ok";
+  $("cancel-button").classList.toggle("hidden", run.state !== "running" && run.state !== "waiting");
   $("cancel-button").dataset.kind = run.kind;
+  $("cancel-button").dataset.state = run.state;
   $("cancel-button").dataset.run = run.id;
   showProgress(run);
   showResults(run);
@@ -167,7 +171,8 @@ function showRuns(runs) {
   $("runs-empty").classList.toggle("hidden", runs.length > 0);
 }
 
-// The run of the other page, or of the scheduler, that keeps this one from starting
+// What runs on the other page, or in the scheduler: what is started here runs alongside it, or
+// waits for its turn
 function showOtherRun(active, external) {
   const other = active && !PAGE_KINDS.includes(active.kind) ? active : null;
   // A job of the scheduler is in the runs list, followed like the others: no banner for it
@@ -177,15 +182,16 @@ function showOtherRun(active, external) {
     if (elsewhere) {
       const since = elsewhere.since ? ` since ${time(elsewhere.since)}` : "";
       $("other-run-text").textContent = `${elsewhere.label[0].toUpperCase()}${elsewhere.label.slice(1)} is running`
-        + `${since}: a ${PAGE} can start once it has ended.`;
+        + `${since}. A ${PAGE} started now runs alongside it, or waits for its turn.`;
     }
     return;
   }
   const what = KIND_NAMES[other.kind] || other.kind;
   const text = $("other-run-text");
   text.replaceChildren(
-    el("span", `${what} #${other.id} is running (${other.job ? "job " + other.job + ", " : ""}started by ${other.user}): `
-      + `a ${PAGE} can start once it has ended. `),
+    el("span", `${what} #${other.id} is ${other.state === "waiting" ? "waiting" : "running"} `
+      + `(${other.job ? "job " + other.job + ", " : ""}started by ${other.user}). `
+      + `A ${PAGE} started now runs alongside it, or waits for its turn. `),
   );
   const link = el("a", `See ${what.toLowerCase()} #${other.id}`);
   link.href = `${PAGES[other.kind]}?run=${encodeURIComponent(other.id)}`;
@@ -226,7 +232,9 @@ async function refresh() {
 async function cancelRun() {
   const id = $("cancel-button").dataset.run;
   const kind = $("cancel-button").dataset.kind;
-  const question = kind === "restore"
+  const question = $("cancel-button").dataset.state === "waiting"
+    ? `Cancel ${(KIND_NAMES[kind] || kind).toLowerCase()} #${id}? It has not started yet: it never will.`
+    : kind === "restore"
     ? `Cancel restore #${id}? What it created is removed and the guest unlocked (a guest it already stopped stays stopped).`
     : MAINTENANCE.includes(kind)
     ? `Cancel ${KIND_NAMES[kind].toLowerCase()} #${id}? What it already removed stays removed; it stops there.`

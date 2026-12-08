@@ -16,6 +16,7 @@ process (killed, machine stopped): the page shows it as failed.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import threading
@@ -23,6 +24,7 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 
+from . import logscope
 from .jobs import GuestResult
 from .platforms.base import Guest
 from .progress import Progress
@@ -39,7 +41,7 @@ LOG_FORMAT = "%(asctime)s %(levelname)-7s %(message)s"
 # What the runs list shows of a run (the details add the rest)
 SUMMARY_KEYS = ("kind", "user", "source", "target", "state", "started", "finished", "guests_total", "guests_done",
                 "guests_ok", "guests_failed", "guest", "job")
-ACTIVE = ("running", "cancelling")
+ACTIVE = ("waiting", "running", "cancelling")  # not ended: a web run may wait for its turn
 # Who ran it, as the page says "started by ..."
 BY = {"scheduler": "scheduler", "cli": "command line"}
 
@@ -76,7 +78,8 @@ def result_dict(r: GuestResult) -> dict:
 
 
 class _Capture(logging.Handler):
-    """The log of the process while the job runs: shown with the run, as on the page."""
+    """The log of the job while it runs: shown with the run, as on the page. Only its own
+    lines (see ``antigrafa.logscope``): the scheduler runs several jobs at once."""
 
     def __init__(self, live: LiveRun) -> None:
         super().__init__(logging.INFO)
@@ -84,6 +87,8 @@ class _Capture(logging.Handler):
         self.setFormatter(logging.Formatter(LOG_FORMAT, datefmt="%H:%M:%S"))
 
     def emit(self, record: logging.LogRecord) -> None:
+        if logscope.current.get() != self.live.uid:
+            return
         try:
             self.live.add_log(self.format(record))
         except Exception:  # pragma: no cover - never breaks the backup
@@ -136,6 +141,7 @@ class LiveRun:
         self._thread: threading.Thread | None = None
         self._capture = _Capture(self)
         self._failed = False  # the file could not be written (said once)
+        self._scope: contextvars.Token | None = None
 
     # ------------------------------------------------------------- the job
 
@@ -227,9 +233,10 @@ class LiveRun:
         except OSError as exc:
             log.warning("job %s: cannot use %s (the web page cannot show it): %s", self.job, self.directory, exc)
             self._failed = True
+        self._scope = logscope.current.set(self.uid)  # this thread, and those it starts, work for this run
         logging.getLogger("antigrafa").addHandler(self._capture)
         self.publish()
-        self._thread = threading.Thread(target=self._loop, name=f"live-{self.job}", daemon=True)
+        self._thread = logscope.thread(self._loop, name=f"live-{self.job}", daemon=True)  # its lines: this run's
         self._thread.start()
         return self
 
@@ -238,6 +245,9 @@ class LiveRun:
         if self._thread is not None:
             self._thread.join()
         logging.getLogger("antigrafa").removeHandler(self._capture)
+        if self._scope is not None:
+            logscope.current.reset(self._scope)
+            self._scope = None
         if self.state in ACTIVE:  # ended without finish(): it failed
             stopped = isinstance(exc, KeyboardInterrupt) or self.cancel.is_set()
             self.finish("cancelled" if stopped else "failed", str(exc or "") or (kind.__name__ if kind else ""))

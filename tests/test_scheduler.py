@@ -144,7 +144,8 @@ def test_for_run_picks_the_kind_of_lock():
 
     for what in ("backup", "restore"):
         assert not for_run("d", what, 3).exclusive and for_run("d", what, 3).slots == 3
-    for what in ("deletion", "prune", "gc", "garbage collection"):
+    # "delete": the web page's deletions (that may also free the space): never beside a backup
+    for what in ("deletion", "delete", "prune", "gc", "garbage collection"):
         assert for_run("d", what, 3).exclusive
 
 

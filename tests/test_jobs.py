@@ -1046,3 +1046,46 @@ def test_a_guest_is_held_while_it_is_backed_up(repo, tmp_path):
     probe = FileSlot(tmp_path / "locks" / "guests", "lab.vm.1")
     assert probe.try_acquire()  # released once done
     probe.release()
+
+
+def test_two_backups_of_a_guest_in_the_same_second_get_two_names(repo, monkeypatch):
+    # A backup that waited for another one of the same guest may start in the same second:
+    # its folder and its snapshot are named one second later, not refused
+    from datetime import datetime, timezone
+
+    from antigrafa import jobs
+
+    frozen = datetime(2026, 12, 7, 22, 30, 0, 500_000, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen
+
+    monkeypatch.setattr(jobs, "datetime", Clock)
+    guest = Guest("1", "vm", "a", "h1")
+    snapshots, folders = [], []
+    for _ in range(3):
+        platform = MemoryPlatform([guest], {"1": [MemoryDisk("disk0", b"x" * 100)]})
+        platform.plan_backup = lambda g, snapshot, *args, real=platform.plan_backup, **kwargs: (
+            snapshots.append(snapshot) or real(g, snapshot, *args, **kwargs))
+        [result] = _run(platform, repo, [guest])
+        assert result.ok, result.error
+        folders.append(os.path.basename(result.snapshot))
+    assert snapshots == ["antigrafa_20261207T223000", "antigrafa_20261207T223001", "antigrafa_20261207T223002"]
+    assert folders == ["2026-12-07T22-30-00Z", "2026-12-07T22-30-01Z", "2026-12-07T22-30-02Z"]
+
+
+def test_a_last_backup_with_an_odd_name_never_changes_the_time(repo, monkeypatch):
+    from datetime import datetime, timezone
+    from pathlib import Path
+
+    runner = BackupRunner(Tuning(), MemoryPlatform([], {}), repo)
+    try:
+        now = datetime(2026, 12, 7, 22, 30, tzinfo=timezone.utc)
+        monkeypatch.setattr(repo, "latest_backup", lambda *args: Path("not-a-time"))
+        assert runner._after_last(Guest("1", "vm", "a", "h1"), now) == now
+        monkeypatch.setattr(repo, "latest_backup", lambda *args: None)
+        assert runner._after_last(Guest("1", "vm", "a", "h1"), now) == now
+    finally:
+        runner.close()

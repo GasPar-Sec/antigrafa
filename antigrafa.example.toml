@@ -161,6 +161,7 @@ all = true
 exclude = [9000]
 schedule = "0 2 * * *"
 # Retention: which backups to keep. With no keep_... line, every backup is kept forever.
+# The backup job only says what to keep: a prune job (below) deletes the rest.
 # Same rules as Proxmox Backup Server, counted from the newest backup:
 #   keep_last     the N newest backups
 #   keep_daily    one backup per day (the newest of the day), for the last N days that
@@ -185,7 +186,6 @@ keep_weekly = 4
 keep_monthly = 6
 # keep_yearly = 2
 # keep_days = 2
-prune_after = true            # apply the retention after each run (otherwise: a prune job, or antigrafa prune)
 
 # A second backup job: guests 101 and 102, every 6 hours, to the local folder.
 [job.databases]
@@ -195,8 +195,9 @@ guests = [101, 102]
 every = "6h"
 # enabled = false             # keep the job in the file, but do not run it
 
-# A prune job: applies the retention (keep_...) of every enabled backup job.
-# Here once a day at noon.
+# A prune job: applies the retention (keep_...) of every enabled backup job. Without a
+# prune job, nothing is deleted on its own (antigrafa prune, or the Manage page, does it
+# by hand). Here once a day at noon.
 # Note: deleting a backup does not free disk space by itself. Backups share pieces of
 # data ("chunks"); a gc job removes the ones no backup uses any more.
 [job.prune]

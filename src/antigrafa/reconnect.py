@@ -35,6 +35,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any, BinaryIO, TypeVar
 
+from . import logscope
 from .delta import NOT_READ
 from .progress import human_bytes
 
@@ -141,7 +142,7 @@ class _Watchdog:
         self._meter, self._watch, self._decide, self._kill, self._clock = meter, watch, decide, kill, clock
         self._interval = min(5.0, watch.window / 4)
         self._stopped = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="stream-watch", daemon=True)
+        self._thread = logscope.thread(self._run, name="stream-watch", daemon=True)
         self._thread.start()
 
     def _run(self) -> None:

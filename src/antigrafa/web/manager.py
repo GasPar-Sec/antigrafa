@@ -1,4 +1,4 @@
-"""Backups and restores started from the web interface: one at a time, in the background.
+"""Backups and restores started from the web interface, in the background.
 
 Nothing here depends on Django: the views only call ``BackupManager``.
 
@@ -10,18 +10,20 @@ run is also written to the scheduler's ``runs/`` directory when it starts and wh
 ends, as the scheduler's jobs are (see ``antigrafa.liverun``): the last runs (state,
 results, log, report) stay listed after the server or the machine restarts.
 
-One run at a time here; with the scheduler and the command line, up to
-``max_parallel_jobs`` backups and restores at once: a run holds a run slot of the
-scheduler's directory (see ``antigrafa.runlock``), and is refused when none is free. A
-deletion, a prune or a garbage collection is refused while anything runs.
+Several runs at once, here and with the scheduler and the command line: a run holds a
+run slot of the scheduler's directory (see ``antigrafa.runlock``). Up to
+``max_parallel_jobs`` backups and restores run at once; a deletion, a prune or a garbage
+collection runs once nothing else does. A run that cannot start at once is accepted all
+the same: it shows as "waiting" (and says what it waits for) until its turn, and can be
+cancelled meanwhile. Each run's log has its own lines only (see ``antigrafa.logscope``).
 A job started from the page ("run now") records its start and result in the job's
 state, as the scheduler does: a backup job, a prune job (the retention) or a gc job (the
 garbage collection), each followed in the run panel.
 
-The backups of a target can be protected, and deleted (under the run lock, refused while
-anything runs), from the Manage page; its garbage collection can be run there too, or
-only counted (``start_gc``), and its retention applied after a preview
-(``retention_preview``, ``start_prune``), without a gc or prune job.
+The backups of a target can be protected, and deleted, from the Manage page; its
+garbage collection can be run there too, or only counted (``start_gc``), and its
+retention applied after a preview (``retention_preview``, ``start_prune``), without a gc
+or prune job.
 
 The jobs run by the scheduler (or ``antigrafa job run``) show among the runs of this
 server, with their progress, results and log, and can be cancelled from here: their
@@ -41,7 +43,7 @@ from typing import Callable
 
 from ..config import Config, ConfigError, load_config
 from ..jobs import BackupRunner, GuestResult
-from .. import cleanup, garbage, liverun, prune
+from .. import cleanup, garbage, liverun, logscope, prune
 from .. import scheduler as jobs_state
 from ..liverun import guest_dict, result_dict
 from ..operations import (backup_state, machine_id, new_data_line, open_platform, open_repository, report_lines,
@@ -64,10 +66,12 @@ RESTORE_MODES = ("new", "overwrite", "disk-only")
 MAINTENANCE = ("prune", "gc", "delete")  # the runs on a target only, no guest (prune and gc: also jobs)
 KIND_LABELS = {"prune": "retention", "gc": "garbage collection", "delete": "deletion"}  # in messages
 STOP_MODES = ("", "stop", "force-stop")
+ACTIVE = ("waiting", "running", "cancelling")  # a run not ended yet
+LOCK_POLL = 2.0  # seconds between two tries of a waiting run
 
 
 class Busy(Exception):
-    """A backup or a restore is already starting or running."""
+    """A run cannot be started now."""
 
 
 def _now() -> datetime:
@@ -84,8 +88,9 @@ class Run:
     started: datetime = field(default_factory=_now)
     progress: Progress = field(default_factory=lambda: Progress(label="backup", enabled=False))
     cancel: threading.Event = field(default_factory=threading.Event)
-    # running -> (cancelling ->) ok | failed | cancelled
+    # (waiting ->) running -> (cancelling ->) ok | failed | cancelled
     state: str = "running"
+    waiting: str = ""  # while it waits for its turn: what it waits for
     cancelled_by: str = ""
     results: list[GuestResult] = field(default_factory=list)
     finished: datetime | None = None
@@ -99,10 +104,7 @@ class Run:
     request: RestoreRequest | None = None
     message: str = ""
     job: str = ""  # a [job.<name>] started from the page
-    # Its prune_after, once the backup ended: what it did (for the job's state), its report lines
-    pruned: dict | None = None
     outcome: dict | None = None  # a prune or gc job: its result, as written to the job's state
-    prune_lines: list[str] = field(default_factory=list)
     lock: RunLock | None = field(default=None, repr=False)
     uid: str = ""  # its file in runs/ (see liverun)
 
@@ -116,13 +118,13 @@ class Run:
 
     @property
     def active(self) -> bool:
-        return self.state in ("running", "cancelling")
+        return self.state in ACTIVE
 
     def summary(self, state: str = "") -> dict:
         """``state``: the final state, before ``self.state`` says it (written to runs/)."""
         state = state or self.state
         if self.kind == "restore":
-            done = 0 if state in ("running", "cancelling") else 1
+            done = 0 if state in ACTIVE else 1
             ok = 1 if state == "ok" else 0
         else:
             done = len(self.results)
@@ -154,7 +156,8 @@ class Run:
             "cancelled_by": self.cancelled_by,
             "error": self.error,
             "guests": [guest_dict(g) for g in self.guests],
-            "progress": self.progress.snapshot() if self.active and not state else None,
+            "progress": self.progress.snapshot() if self.state in ("running", "cancelling") and not state else None,
+            "waiting": self.waiting if self.state == "waiting" and not state else "",
             "results": [result_dict(r) for r in self.results],
             "report": self.report,
             "backup": self.backup,
@@ -245,7 +248,8 @@ def backup_dict(path: str, manifest: dict) -> dict:
 
 
 class _RunLog(logging.Handler):
-    """Copies the engine's log records into the log of the running backup."""
+    """Copies the engine's log records into the log of the run they belong to (see
+    ``antigrafa.logscope``): with several runs at once, each shows its own lines."""
 
     def __init__(self, manager: BackupManager) -> None:
         super().__init__()
@@ -253,8 +257,11 @@ class _RunLog(logging.Handler):
         self.setFormatter(logging.Formatter(LOG_FORMAT, datefmt="%H:%M:%S"))
 
     def emit(self, record: logging.LogRecord) -> None:
-        run = self.manager.current
-        if run is not None and not record.name.startswith(__package__):
+        uid = logscope.current.get()
+        if not uid or record.name.startswith(__package__):
+            return
+        run = self.manager.own_run(uid)
+        if run is not None:
             run.add_log(self.format(record))
 
 
@@ -269,12 +276,9 @@ class BackupManager:
         self._load = load
         self._runner_class = runner_class
         self._lock = threading.Lock()
-        self._busy = False  # starting or running
-        self._busy_what = ""  # what: backup, restore, prune, gc, deletion
         self._runs: deque[Run] = deque(maxlen=HISTORY)  # newest first
         self._threads: dict[int, threading.Thread] = {}
         self._next_id = 1
-        self.current: Run | None = None
         self._external_ids: dict[str, int] = {}  # file of a job run elsewhere -> its id here
         self._external_cache: dict = {}  # the files already read (see liverun.read_runs)
         self._log = _RunLog(self)
@@ -341,14 +345,13 @@ class BackupManager:
 
     def target_info(self, target: str | None) -> dict:
         """For the Manage page: the retention lock of a target, when its retention runs next
-        (a prune job, or a backup job with ``prune_after``), and its last garbage collection."""
+        (a prune job), and its last garbage collection."""
         cfg = self.config()
         name = cfg.target(target or None).name
         summaries = {j["name"]: j for j in jobs_state.job_summaries(cfg)}
         upcoming = []
         for job_name, job in cfg.jobs.items():
-            applies = (job.type == "prune" and job.target in ("", name)) or (
-                job.type == "backup" and job.prune_after and prune.job_target(cfg, job) == name)
+            applies = job.type == "prune" and job.target in ("", name)
             when = summaries[job_name]["next"] if applies else None
             if when:
                 upcoming.append((datetime.fromisoformat(when), job_name, when))
@@ -377,35 +380,37 @@ class BackupManager:
     def delete(self, target: str | None, names: list[str], user: str = "", dry_run: bool = False,
                free: bool = False) -> dict:
         """Delete backups named (their name or UUID). ``dry_run``: what would be deleted and
-        what it changes for the next backups, nothing done and no lock. Otherwise under the
-        run lock (Busy while anything runs), chosen again under it. ``free``: then remove the
-        chunks no other backup uses; it reads every backup left, so it runs in the
-        background, followed like a backup: ``{"run": id}``."""
+        what it changes for the next backups, nothing done and no lock. Otherwise once
+        nothing else runs, chosen again then: at once when nothing runs (the result
+        returned), else in the background, waiting for its turn (``{"run": id}``). ``free``:
+        then remove the chunks no other backup uses; it reads every backup left, so it always
+        runs in the background, followed like a backup: ``{"run": id}``."""
         if not names:
             raise ConfigError("choose the backups to delete")
         cfg = self.config()
-        if free and not dry_run:
-            return {"run": self._start_delete(cfg, target, names, user).id}
         if dry_run:
             repo = open_repository(cfg, target or None)
             selection = cleanup.select_backups(cleanup.list_backups(repo), names)
             return {"target": repo.cfg.name, "backups": [b.path for b in selection.chosen],
                     "size": sum(b.size for b in selection.chosen), "warnings": selection.warnings}
-        lock = self._claim("deletion", user)
-        try:
-            repo = open_repository(cfg, target or None)
-            repo.claim(machine_id(cfg))  # the paths stay the same if the folder moves
-            selection = cleanup.select_backups(cleanup.list_backups(repo), names)
-            result = cleanup.delete_backups(repo, selection.chosen, by="the web page", user=user)
-        finally:
-            self._unclaim(lock)
-        return {"target": repo.cfg.name, "deleted": [b.path for b in result.deleted],
-                "failed": [{"path": b.path, "error": error} for b, error in result.failed],
-                "warnings": selection.warnings}
+        if not free:
+            lock = self._lock_for(cfg, "deletion")
+            if self._try_lock(lock, cfg, {"by": "web", "what": "deletion", "user": user, "job": ""}):
+                try:
+                    repo = open_repository(cfg, target or None)
+                    repo.claim(machine_id(cfg))  # the paths stay the same if the folder moves
+                    selection = cleanup.select_backups(cleanup.list_backups(repo), names)
+                    result = cleanup.delete_backups(repo, selection.chosen, by="the web page", user=user)
+                finally:
+                    lock.release()
+                return {"target": repo.cfg.name, "deleted": [b.path for b in result.deleted],
+                        "failed": [{"path": b.path, "error": error} for b, error in result.failed],
+                        "warnings": selection.warnings}
+        return {"run": self._start_delete(cfg, target, names, user, free).id}
 
-    def _start_delete(self, cfg: Config, target: str | None, names: list[str], user: str) -> Run:
+    def _start_delete(self, cfg: Config, target: str | None, names: list[str], user: str, free: bool) -> Run:
         target = cfg.target(target or None).name
-        # Said at once (a backup unknown or protected); chosen again under the lock
+        # Said at once (a backup unknown or protected); chosen again when its turn comes
         cleanup.select_backups(cleanup.list_backups(open_repository(cfg, target)), names)
 
         def work(run: Run, cfg: Config) -> None:
@@ -414,21 +419,26 @@ class BackupManager:
             selection = cleanup.select_backups(cleanup.list_backups(repo), names)
             for warning in selection.warnings:
                 log.warning("%s", warning)
-            deleted, freed = garbage.delete_and_free(repo, selection.chosen, by="the web page", user=run.user,
-                                                     cancel=run.cancel, progress=run.progress)
+            if free:
+                deleted, freed = garbage.delete_and_free(repo, selection.chosen, by="the web page", user=run.user,
+                                                         cancel=run.cancel, progress=run.progress)
+            else:
+                deleted, freed = cleanup.delete_backups(repo, selection.chosen, by="the web page",
+                                                        user=run.user), None
             errors = [f"{len(deleted.failed)} backup(s) not deleted"] if deleted.failed else []
-            if freed.error or freed.failed:
+            if freed is not None and (freed.error or freed.failed):
                 errors.append(freed.error or f"{freed.failed} chunk(s) not removed")
             error = "; ".join(errors)
             state = "cancelled" if run.cancel.is_set() else "failed" if error else "ok"
             run.outcome = {"kind": "delete", "started": run.started.isoformat(), "finished": _now().isoformat(),
                            "state": state, "by": "web", "user": run.user, "deleted": len(deleted.deleted),
-                           "failed": len(deleted.failed), "removed": freed.removed,
-                           "removed_bytes": freed.removed_bytes, "error": error}
+                           "failed": len(deleted.failed), "removed": freed.removed if freed else 0,
+                           "removed_bytes": freed.removed_bytes if freed else 0, "error": error}
             run.report = [f"{len(deleted.deleted)} backup(s) deleted"
                           + (f", {len(deleted.failed)} failed" if deleted.failed else "")]
             run.report += [f"{b.path}: not deleted: {why}" for b, why in deleted.failed]
-            run.report.append(garbage.free_line(freed))
+            if freed is not None:
+                run.report.append(garbage.free_line(freed))
 
         return self._start_on_target("delete", user, target, work)
 
@@ -437,6 +447,11 @@ class BackupManager:
         if kind not in ("vm", "ct"):
             raise ConfigError(f"unknown guest kind {kind!r}")
         return open_platform(self.config(), source or None).restore_locations(kind)
+
+    def own_run(self, uid: str) -> Run | None:
+        """A run of this server, by its id in runs/."""
+        with self._lock:
+            return next((r for r in self._runs if r.uid == uid), None)
 
     def run(self, run_id: int) -> Run | ExternalRun | None:
         with self._lock:
@@ -468,21 +483,23 @@ class BackupManager:
         return found
 
     def status(self) -> dict:
-        """The runs of this server and of the scheduler, newest first; "external": what runs
-        elsewhere (the scheduler), if anything, with "run": its id in the list when it is a job."""
+        """The runs of this server and of the scheduler, newest first. "busy": something
+        runs or waits, here or elsewhere; "external": the first run of another process (the
+        scheduler, the command line), if any, with "run": its id in the list when it is a job."""
         with self._lock:
             own = list(self._runs)
-            busy = self._busy
+        busy = any(r.active for r in own)
         directory = self._directory()
         mine = {r.uid for r in own}  # their file: this server shows them from memory
         others = [r for r in self._external_runs(directory) if r.uid not in mine] if directory is not None else []
         runs = sorted(own + others, key=_started, reverse=True)[:HISTORY]
         external = None
-        if not busy and directory is not None:
+        if directory is not None:
             try:
-                holder = RunLock(directory).holder()
+                holders = RunLock(directory).holders()
             except OSError:
-                holder = None
+                holders = []
+            holder = next((h for h in holders if h.get("uid") not in mine), None)
             if holder is not None:
                 external = {**holder, "label": describe(holder)}
                 running = next((r for r in others if r.active and r.data.get("job") == holder.get("job")), None)
@@ -493,12 +510,12 @@ class BackupManager:
     # ----------------------------------------------------------------- overview
 
     def running(self) -> list[dict]:
-        """Every run going on now, whatever its kind (backup, restore...) and wherever it
-        runs (here or the scheduler), newest first, each with its overall progress. Made
-        for several at once, although one runs at a time today."""
+        """Every run going on now or waiting for its turn, whatever its kind (backup,
+        restore...) and wherever it runs (here or the scheduler), newest first, each with its
+        overall progress."""
         found = []
         for summary in self.status()["runs"]:
-            if summary["state"] not in ("running", "cancelling"):
+            if summary["state"] not in ACTIVE:
                 continue
             run = self.run(summary["id"])
             progress = run.details().get("progress") if run is not None else None
@@ -518,7 +535,7 @@ class BackupManager:
 
     def _backup_counts(self) -> dict:
         """Over the backups listed on the page (the last runs, kept across restarts)."""
-        runs = [r for r in self.status()["runs"] if r["kind"] == "backup" and r["state"] not in ("running", "cancelling")]
+        runs = [r for r in self.status()["runs"] if r["kind"] == "backup" and r["state"] not in ACTIVE]
 
         def last(state: str) -> str | None:
             return max((r["finished"] or r["started"] for r in runs if r["state"] == state), default=None)
@@ -697,31 +714,17 @@ class BackupManager:
 
     def _start_on_target(self, kind: str, user: str, target: str, work: Callable[[Run, Config], None], *,
                          job: str = "", message: str = "") -> Run:
-        """A prune or a garbage collection, on ``target`` or on every target: in the
-        background, under the run lock, followed like a backup. ``work(run, cfg)`` sets
-        ``run.outcome`` (its ``state`` is the run's) and ``run.report``."""
-        lock = self._claim(kind, user, job)
-        try:
-            cfg = self.config()
-            if target:
-                target = cfg.target(target).name  # an unknown target: said at once
-            with self._lock:
-                run = Run(self._next_id, user, "", target or "every target", [], kind=kind, job=job, lock=lock,
-                          message=message)
-                run.progress = Progress(label=kind, unit="items", enabled=False)  # backups read, chunks...
-                self._next_id += 1
-            thread = threading.Thread(target=self._execute_maintenance, args=(run, cfg, work),
-                                      name=f"{kind}-{run.id}", daemon=True)
-            with self._lock:
-                self._runs.appendleft(run)
-                self._threads[run.id] = thread
-                self._external_ids[run.uid] = run.id
-                self.current = run
-            self._save(run, new=True)
-            thread.start()
-        except BaseException:
-            self._unclaim(lock)
-            raise
+        """A deletion, a prune or a garbage collection, on ``target`` or on every target: in
+        the background once nothing else runs, followed like a backup. ``work(run, cfg)``
+        sets ``run.outcome`` (its ``state`` is the run's) and ``run.report``."""
+        cfg = self.config()
+        if target:
+            target = cfg.target(target).name  # an unknown target: said at once
+        with self._lock:
+            run = Run(self._next_id, user, "", target or "every target", [], kind=kind, job=job, message=message)
+            run.progress = Progress(label=kind, unit="items", enabled=False)  # backups read, chunks...
+            self._next_id += 1
+        self._launch(run, cfg, kind, lambda run: self._execute_maintenance(run, cfg, work))
         log.info("%s %d started by %s: %son %s%s", kind, run.id, user, f"job {job} " if job else "", run.target,
                  f" ({message})" if message else "")
         return run
@@ -747,64 +750,120 @@ class BackupManager:
         user: str = "",
         job: str = "",
     ) -> Run:
-        """Check everything, then start the backup in the background (raises on error)."""
-        lock = self._claim("backup", user, job)
-        try:
-            cfg = self.config()
-            platform = open_platform(cfg, source or None)
-            repo = open_repository(cfg, target or None, claim=True)
-            selected = select_guests(platform.guests(), guests, every, exclude)
-            if not selected:
-                raise ConfigError("no guest to back up")
-            platform.check_access(selected)  # every right, before the first snapshot
-            with self._lock:
-                run = Run(self._next_id, user, platform.name, repo.cfg.name, selected, job=job, lock=lock)
-                self._next_id += 1
-            runner = self._runner_class(
-                cfg.tuning, platform, repo, progress=run.progress, cancel=run.cancel, on_result=run.results.append,
-                locks=locks_dir(cfg.scheduler.directory),
-            )
-            thread = threading.Thread(target=self._execute, args=(run, runner), name=f"backup-{run.id}", daemon=True)
-            with self._lock:
-                self._runs.appendleft(run)
-                self._threads[run.id] = thread
-                self._external_ids[run.uid] = run.id
-                self.current = run
-            self._save(run, new=True)
+        """Check everything, then start the backup in the background (raises on error): at
+        once if a run slot is free, else when one is."""
+        cfg = self.config()
+        platform = open_platform(cfg, source or None)
+        repo = open_repository(cfg, target or None)  # this machine's folder: claimed when its turn comes
+        selected = select_guests(platform.guests(), guests, every, exclude)
+        if not selected:
+            raise ConfigError("no guest to back up")
+        platform.check_access(selected)  # every right, before the first snapshot
+        with self._lock:
+            run = Run(self._next_id, user, platform.name, repo.cfg.name, selected, job=job)
+            self._next_id += 1
+        runner = self._runner_class(
+            cfg.tuning, platform, repo, progress=run.progress, cancel=run.cancel, on_result=run.results.append,
+            locks=locks_dir(cfg.scheduler.directory),
+        )
+
+        def prepare() -> None:  # its turn has come
+            repo.claim(machine_id(cfg))
             if job:
-                jobs_state.record_start(cfg.scheduler.directory, job, run.started)
-            thread.start()
-        except BaseException:
-            self._unclaim(lock)
-            raise
+                jobs_state.record_start(cfg.scheduler.directory, job, _now())
+
+        self._launch(run, cfg, "backup", lambda run: self._execute(run, runner, prepare))
         log.info("backup %d started by %s: %d guest(s) of %s to %s%s", run.id, user, len(selected), run.source,
                  run.target, f" (job {job})" if job else "")
         return run
 
-    def _claim(self, what: str, user: str, job: str = "") -> RunLock:
-        """Nothing runs here nor elsewhere (the scheduler): the run lock is ours."""
-        with self._lock:
-            if self._busy:
-                running = KIND_LABELS.get(self._busy_what, self._busy_what)
-                raise Busy(f"a {running} is already running: wait for it to end"
-                           + (", or cancel it" if self._busy_what != "deletion" else ""))
-            self._busy = True
-            self._busy_what = what
+    # ----------------------------------------------------------------- turns
+
+    @staticmethod
+    def _lock_for(cfg: Config, what: str) -> RunLock:
+        """The run slots a run of kind ``what`` takes (see ``antigrafa.runlock``)."""
+        return for_run(cfg.scheduler.directory, what, cfg.tuning.max_parallel_jobs)
+
+    @staticmethod
+    def _try_lock(lock: RunLock, cfg: Config, info: dict) -> bool:
         try:
-            cfg = self.config()
-            directory = cfg.scheduler.directory
-            lock = for_run(directory, what, cfg.tuning.max_parallel_jobs)
-            try:
-                got = lock.try_acquire({"by": "web", "what": what, "user": user, "job": job})
-            except OSError as exc:
-                raise ConfigError(f"cannot take the run lock in {directory} ([scheduler] data_dir): {exc}") from None
-            if not got:
-                raise Busy(f"{describe(lock.holder())} is running: wait for it to end")
-        except BaseException:
+            return lock.try_acquire(info)
+        except OSError as exc:
+            raise ConfigError(f"cannot take the run lock in {cfg.scheduler.directory} ([scheduler] data_dir): "
+                              f"{exc}") from None
+
+    @staticmethod
+    def _waits_for(lock: RunLock) -> str:
+        """What a run that cannot start waits for, as the page says it."""
+        try:
+            running = [describe(h) for h in lock.holders()]
+        except OSError:
+            running = []
+        if lock.exclusive:
+            return "until nothing else runs" + (f": {', '.join(running)}" if running else "")
+        return (f"for a free run slot ({lock.slots} at once, [tuning] max_parallel_jobs)"
+                + (f": {', '.join(running)}" if running else ""))
+
+    def _launch(self, run: Run, cfg: Config, what: str, body: Callable[[Run], None]) -> None:
+        """Start ``run`` in its thread: at once if its turn is free, else it waits for it
+        there ("waiting", cancellable). ``body(run)`` then runs it and ends it (``_finish``)."""
+        lock = self._lock_for(cfg, what)
+        info = {"by": "web", "what": what, "user": run.user, "job": run.job, "run": run.id, "uid": run.uid}
+        if self._try_lock(lock, cfg, info):
+            run.lock = lock
+        else:
+            run.state = "waiting"
+            run.waiting = self._waits_for(lock)
+        thread = threading.Thread(target=self._in_turn, args=(run, cfg, lock, info, body),
+                                  name=f"{run.kind}-{run.id}", daemon=True)
+        try:
             with self._lock:
-                self._busy = False
+                self._runs.appendleft(run)
+                self._threads[run.id] = thread
+                self._external_ids[run.uid] = run.id
+            self._save(run, new=True)
+            thread.start()
+        except BaseException:
+            lock.release()
+            with self._lock:
+                self._threads.pop(run.id, None)
             raise
-        return lock
+
+    def _in_turn(self, run: Run, cfg: Config, lock: RunLock, info: dict, body: Callable[[Run], None]) -> None:
+        logscope.current.set(run.uid)  # its log lines, and those of the threads it starts
+        events = logging.getLogger("antigrafa.jobs")  # not antigrafa.web: shown in the run's log
+        if run.lock is None:
+            events.info("%s #%d waits %s", KIND_LABELS.get(run.kind, run.kind), run.id, run.waiting)
+            while True:
+                if run.cancel.is_set():
+                    self._end_unstarted(run, "cancelled")
+                    return
+                try:
+                    if self._try_lock(lock, cfg, info):
+                        break
+                except ConfigError as exc:
+                    run.error = str(exc)
+                    self._end_unstarted(run, "failed")
+                    return
+                run.waiting = self._waits_for(lock)
+                run.cancel.wait(LOCK_POLL)
+            run.lock = lock
+            with self._lock:
+                if run.state == "waiting":
+                    run.state = "running"
+            run.waiting = ""
+            events.info("%s #%d: its turn has come, it starts", KIND_LABELS.get(run.kind, run.kind), run.id)
+        body(run)
+
+    def _end_unstarted(self, run: Run, state: str) -> None:
+        """A run that never got its turn: cancelled while it waited, or it could not wait."""
+        run.finished = _now()
+        run.waiting = ""
+        self._save(run, state=state)
+        with self._lock:
+            self._threads.pop(run.id, None)
+        run.state = state
+        log.info("%s %d ended before it started: %s", run.kind, run.id, state)
 
     def _save(self, run: Run, *, new: bool = False, state: str = "") -> None:
         """Write the run to runs/, so that it stays listed after a restart. ``state``: its
@@ -824,12 +883,6 @@ class BackupManager:
             log.warning("%s %d: cannot write it to %s (not listed after a restart): %s", run.kind, run.id,
                         directory / liverun.RUNS_DIR, exc)
 
-    def _unclaim(self, lock: RunLock | None) -> None:
-        if lock is not None:
-            lock.release()
-        with self._lock:
-            self._busy = False
-
     def start_restore(
         self,
         *,
@@ -843,7 +896,8 @@ class BackupManager:
         start: bool = False,
         user: str = "",
     ) -> Run:
-        """Check the request and the backup, then restore it in the background (raises on error).
+        """Check the request and the backup, then restore it in the background (raises on
+        error): at once if a run slot is free, else when one is.
 
         ``mode``: "new" (the id must be free), "overwrite" or "disk-only"; ``guest_id``:
         "" for the original id. The platform checks the rest (id, storages) when it starts.
@@ -858,47 +912,34 @@ class BackupManager:
             raise ConfigError("disk-only does not change the guest: nothing to start")
         if guest_id and not guest_id.isdigit():
             raise ConfigError(f"{guest_id!r} is not a guest id")
-        lock = self._claim("restore", user)
+        cfg = self.config()
+        repo = open_repository(cfg, target or None)
         try:
-            cfg = self.config()
-            repo = open_repository(cfg, target or None)
-            try:
-                repo.resolve(backup)  # never outside the target
-                backup = repo.find_backup(backup)  # its name or its UUID
-            except ValueError as exc:
-                raise ConfigError(str(exc)) from None
-            except BackupNotFound:
-                raise ConfigError(f"no backup {backup} in target {repo.cfg.name}") from None
-            backup_dir = repo.backup_dir(backup)
-            try:
-                manifest = backup_manifest(backup_dir)
-            except ManifestUnreadable as exc:
-                raise ConfigError(f"{backup}: {exc}") from None
-            platform = open_platform(cfg, manifest.get("source") or None)
-            original = manifest.get("guest") or {}
-            request = RestoreRequest(
-                guest_id=guest_id or str(original.get("id", "")), host=host, storage=storage,
-                overwrite=mode == "overwrite", disk_only=mode == "disk-only", stop=stop, start=start,
-            )
-            guest = Guest(request.guest_id, str(original.get("kind", "")), str(original.get("name", "")),
-                          host or str(original.get("host", "")))
-            with self._lock:
-                run = Run(self._next_id, user, platform.name, repo.cfg.name, [guest], kind="restore",
-                          backup=backup, request=request, lock=lock)
-                run.progress = Progress(label="restore", enabled=False)
-                self._next_id += 1
-            thread = threading.Thread(target=self._execute_restore, args=(run, platform, repo),
-                                      name=f"restore-{run.id}", daemon=True)
-            with self._lock:
-                self._runs.appendleft(run)
-                self._threads[run.id] = thread
-                self._external_ids[run.uid] = run.id
-                self.current = run
-            self._save(run, new=True)
-            thread.start()
-        except BaseException:
-            self._unclaim(lock)
-            raise
+            repo.resolve(backup)  # never outside the target
+            backup = repo.find_backup(backup)  # its name or its UUID
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+        except BackupNotFound:
+            raise ConfigError(f"no backup {backup} in target {repo.cfg.name}") from None
+        backup_dir = repo.backup_dir(backup)
+        try:
+            manifest = backup_manifest(backup_dir)
+        except ManifestUnreadable as exc:
+            raise ConfigError(f"{backup}: {exc}") from None
+        platform = open_platform(cfg, manifest.get("source") or None)
+        original = manifest.get("guest") or {}
+        request = RestoreRequest(
+            guest_id=guest_id or str(original.get("id", "")), host=host, storage=storage,
+            overwrite=mode == "overwrite", disk_only=mode == "disk-only", stop=stop, start=start,
+        )
+        guest = Guest(request.guest_id, str(original.get("kind", "")), str(original.get("name", "")),
+                      host or str(original.get("host", "")))
+        with self._lock:
+            run = Run(self._next_id, user, platform.name, repo.cfg.name, [guest], kind="restore",
+                      backup=backup, request=request)
+            run.progress = Progress(label="restore", enabled=False)
+            self._next_id += 1
+        self._launch(run, cfg, "restore", lambda run: self._execute_restore(run, platform, repo))
         log.info("restore %d started by %s: %s from %s as %s (%s)", run.id, user, backup, run.target,
                  request.guest_id, mode)
         return run
@@ -913,9 +954,10 @@ class BackupManager:
         finally:
             self._finish(run, None, time.monotonic() - start)
 
-    def _execute(self, run: Run, runner) -> None:
+    def _execute(self, run: Run, runner, prepare: Callable[[], None]) -> None:
         start = time.monotonic()
         try:
+            prepare()
             runner.run(run.guests)
         except Exception as exc:  # the engine itself failed: report it on the page
             logging.getLogger("antigrafa.jobs").exception("backup %d failed", run.id)
@@ -923,23 +965,8 @@ class BackupManager:
         finally:
             try:
                 runner.close()
-                self._prune_after(run)
             finally:
                 self._finish(run, runner, time.monotonic() - start)
-
-    def _prune_after(self, run: Run) -> None:
-        """A job with ``prune_after``: its retention, still under the run lock."""
-        if not run.job or run.cancel.is_set():
-            return
-        try:
-            cfg = self.config()
-            job = cfg.jobs.get(run.job)
-            if job is None or not job.prune_after:
-                return
-            run.pruned, run.prune_lines = jobs_state.prune_after(cfg, job, by="web", user=run.user, cancel=run.cancel)
-        except Exception as exc:  # never hides the end of the backup
-            log.error("job %s: retention not applied: %s", run.job, exc)
-            run.pruned = {"deleted": 0, "kept": 0, "failed": 0, "error": str(exc) or type(exc).__name__}
 
     def _finish(self, run: Run, runner, elapsed: float) -> None:
         if run.kind == "backup":
@@ -950,7 +977,6 @@ class BackupManager:
                     run.report.append(new_data)
             except Exception as exc:  # pragma: no cover - a report problem never hides the end of the run
                 run.report = [f"report unavailable: {exc}"]
-            run.report += run.prune_lines
         run.finished = _now()
         if run.kind == "restore":
             # Cancelled only if it stopped: a cancel that came too late leaves a finished restore
@@ -959,9 +985,6 @@ class BackupManager:
             state = (run.outcome or {}).get("state") or ("cancelled" if run.cancel.is_set() else "failed")
         else:
             state = backup_state(len(run.guests), run.results, run.error, run.cancel.is_set())
-            if run.pruned and run.pruned["error"]:
-                run.error = "; ".join(e for e in (run.error, f"retention: {run.pruned['error']}") if e)
-                state = "failed" if state == "ok" else state
         if run.job and run.kind not in MAINTENANCE:  # before the run shows as ended: the job's result is there
             try:
                 directory = self.config().scheduler.directory
@@ -970,34 +993,34 @@ class BackupManager:
             else:
                 result = jobs_state.job_result(run.started, state, len(run.guests), run.results, by="web",
                                                user=run.user, error=run.error)
-                if run.pruned is not None:
-                    result["pruned"] = run.pruned
                 jobs_state.record_end(directory, run.job, result)
         self._save(run, state=state)  # before the next run may start
         with self._lock:
-            self.current = None
             self._threads.pop(run.id, None)
-        self._unclaim(run.lock)
+        if run.lock is not None:
+            run.lock.release()
         run.lock = None
         run.state = state  # last: a run seen ended never keeps the next one from starting
         log.info("%s %d ended: %s", run.kind, run.id, run.state)
 
     def cancel(self, run_id: int, user: str = "") -> bool:
-        """Ask the running backup to stop (snapshots deleted, partial backups removed), or the
-        running restore (what it created removed, the guest replaced unlocked). A job of the
-        scheduler: its process is asked, and stops it within a second."""
+        """Ask a run of this server to stop: a backup (snapshots deleted, partial backups
+        removed), a restore (what it created removed, the guest replaced unlocked), or a run
+        still waiting for its turn (it never starts). A job of the scheduler: its process is
+        asked, and stops it within a second."""
         with self._lock:
-            run = self.current
-            own = run is not None and run.id == run_id
-        if not own:
+            run = next((r for r in self._runs if r.id == run_id), None)
+            if run is not None:
+                if run.state not in ("waiting", "running"):
+                    return False
+                run.state = "cancelling"
+                run.cancelled_by = user
+                run.cancel.set()
+        if run is None:
             return self._cancel_external(run_id, user)
-        with self._lock:
-            if run.state != "running":
-                return False
-            run.state = "cancelling"
-            run.cancelled_by = user
-            run.cancel.set()
-        logging.getLogger("antigrafa.jobs").warning("%s %d: cancel requested by %s", run.kind, run_id, user or "?")
+        with logscope.within(run.uid):  # in the run's own log
+            logging.getLogger("antigrafa.jobs").warning("%s %d: cancel requested by %s", run.kind, run_id,
+                                                        user or "?")
         return True
 
     def _cancel_external(self, run_id: int, user: str) -> bool:
@@ -1013,12 +1036,14 @@ class BackupManager:
         return True
 
     def shutdown(self, timeout: float | None = None) -> None:
-        """Server stopping: cancel the running backup and wait for its cleanup (snapshots)."""
+        """Server stopping: cancel the runs of this server (running or waiting) and wait for
+        their cleanup (snapshots)."""
         with self._lock:
-            run = self.current
-            thread = self._threads.get(run.id) if run else None
-        if run is not None and run.state == "running":
+            runs = [r for r in self._runs if r.state in ("waiting", "running")]
+            threads = list(self._threads.values())
+        for run in runs:
             self.cancel(run.id, "server shutdown")
-        if thread is not None:
-            thread.join(timeout)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        for thread in threads:
+            thread.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
         self.close()

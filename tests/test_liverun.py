@@ -226,3 +226,31 @@ def test_page_lists_scheduler_runs_with_its_own_newest_first(lab):
     assert details["report"] == ["Total: 2 guest(s), 2 OK"] and details["logs"] == ["a", "b"]
     assert m.status()["runs"][1]["id"] == runs[1]["id"]
     assert m.run(999) is None
+
+
+def test_two_jobs_at_once_each_log_their_own_lines(tmp_path):
+    # The scheduler runs several jobs at once in one process: each run's file has its own
+    # lines only, also those logged by the threads its backup starts
+    from antigrafa import logscope
+
+    both_in, done = threading.Barrier(2), {}
+
+    def job(name):
+        with LiveRun(tmp_path, name, by="scheduler", publish=60) as live:
+            both_in.wait(10)  # both runs capture at the same time
+            logging.getLogger("antigrafa.jobs").warning("main line of %s", name)
+            with logscope.Pool(2) as pool:
+                list(pool.map(lambda n: logging.getLogger("antigrafa.jobs").warning("guest %d of %s", n, name),
+                              range(2)))
+            both_in.wait(10)
+            live.finish("ok")
+        done[name] = live.data()["logs"]
+
+    threads = [threading.Thread(target=job, args=(name,)) for name in ("nightly", "databases")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    for name in ("nightly", "databases"):
+        assert sorted(line.split(None, 2)[2] for line in done[name]) == sorted(
+            [f"main line of {name}", f"guest 0 of {name}", f"guest 1 of {name}"])

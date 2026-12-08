@@ -159,6 +159,16 @@ def scheduler_status(directory: Path, now: datetime | None = None) -> dict:
     }
 
 
+def _pruned_by(cfg: Config, job: JobConfig) -> list[str]:
+    """The enabled prune jobs that apply the retention of backup job ``job`` ([]: none, or
+    it has no retention)."""
+    if job.type != "backup" or not job.retention.active:
+        return []
+    target = prune.job_target(cfg, job)
+    return [name for name, other in sorted(cfg.jobs.items())
+            if other.type == "prune" and other.enabled and other.target in ("", target)]
+
+
 def job_summaries(cfg: Config, now: datetime | None = None) -> list[dict]:
     """Every job: what, when, next run, last run (for ``job list`` and the web page)."""
     now = now or _now()
@@ -174,9 +184,9 @@ def job_summaries(cfg: Config, now: datetime | None = None) -> list[dict]:
             "target": job.target,
             "type": job.type,
             "what": describe_job(job),
-            # What a backup job keeps ("" with no retention), and whether it prunes after each run
+            # What a backup job keeps ("" with no retention), and the prune jobs that apply it
             "retention": job.retention.describe() if job.retention.active else "",
-            "prune_after": job.prune_after,
+            "pruned_by": _pruned_by(cfg, job),
             "schedule": job.timing.describe(),
             "next": _iso(max(upcoming, now) if upcoming else None),
             "last_start": state.get("last_start"),
@@ -199,9 +209,9 @@ def execute_job(
     runner_class=BackupRunner,
     live: LiveRun | None = None,
 ) -> tuple[dict, list[str]]:
-    """Run ``job`` now (the caller holds the run lock): back up its guests, then apply its
-    retention with ``prune_after``; or, a prune job, apply the retention of the backup
-    jobs. Its result, as kept in the job's state, and the report lines (also logged).
+    """Run ``job`` now (the caller holds the run lock): back up its guests; or, a prune
+    job, apply the retention of the backup jobs; or, a gc job, collect the chunks no
+    backup uses. Its result, as kept in the job's state, and the report lines (also logged).
     ``live``: the file the web page follows the run through (see ``antigrafa.liverun``)."""
     cancel = cancel if cancel is not None else threading.Event()
     if job.type == "prune":
@@ -239,17 +249,7 @@ def execute_job(
         if new_data:
             lines.append(new_data)
     state = backup_state(len(selected), results, error, cancel.is_set())
-    pruned = None
-    if job.prune_after and not cancel.is_set():
-        pruned, prune_lines = prune_after(cfg, job, by=by, user=user, cancel=cancel)
-        lines += prune_lines
-        if pruned["error"] and state == "ok":
-            state = "failed"
-        if pruned["error"]:
-            error = "; ".join(e for e in (error, f"retention: {pruned['error']}") if e)
     result = job_result(started, state, len(selected), results, by=by, user=user, error=error)
-    if pruned is not None:
-        result["pruned"] = pruned
     record_end(directory, job.name, result)
     for line in lines:
         log.info("%s", line)
@@ -257,14 +257,6 @@ def execute_job(
     if live is not None:
         live.finish(state, error, lines)
     return result, lines
-
-
-def prune_after(cfg: Config, job: JobConfig, *, by: str, user: str = "",
-                cancel: threading.Event | None = None) -> tuple[dict, list[str]]:
-    """``prune_after``: the retention applied to the guests of the backup job that just ran
-    (the caller holds the run lock). What it did, for the job's state, and its report lines."""
-    outcomes = prune.prune(cfg, [job], [prune.job_target(cfg, job)], by=f"job {job.name}", user=user, cancel=cancel)
-    return prune.summary(outcomes), prune.report_lines(outcomes)
 
 
 def execute_prune(
