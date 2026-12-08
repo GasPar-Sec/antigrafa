@@ -52,7 +52,7 @@ from ..overview import SizeCache, disk_usage, machine_info, root_path
 from ..platforms.base import Guest, PlatformError, RestoreRequest
 from ..progress import Progress
 from ..restore import restore_guest
-from ..runlock import RunLock, describe, for_run, locks_dir, write_json
+from ..runlock import RunLock, describe, for_run, locks_dir, turns_for, wake_all, write_json
 from ..targets import BackupNotFound, ManifestUnreadable, backup_manifest, backup_uuid, mount_fstype
 
 log = logging.getLogger(__name__)
@@ -276,6 +276,7 @@ class BackupManager:
         self._load = load
         self._runner_class = runner_class
         self._lock = threading.Lock()
+        self._turn_lock = threading.Lock()  # a new run: its place among the waiting runs
         self._runs: deque[Run] = deque(maxlen=HISTORY)  # newest first
         self._threads: dict[int, threading.Thread] = {}
         self._next_id = 1
@@ -614,6 +615,14 @@ class BackupManager:
         job = self.config().jobs.get(name)
         if job is None:
             raise ConfigError(f"unknown job {name}")
+        with self._lock:
+            again = next((r for r in self._runs if r.job == name and r.state in ACTIVE), None)
+            mine = {r.uid for r in self._runs}
+        if again is None:  # or run by the scheduler (or antigrafa job run)
+            again = next((r for r in self._external_runs() if r.uid not in mine and r.state in ACTIVE
+                          and r.data.get("job") == name), None)
+        if again is not None:
+            raise Busy(f"job {name} is already {again.state} (#{again.id}): it runs once at a time")
         if job.type in ("prune", "gc"):
             return self._start_maintenance(job, user)
         return self.start(source=job.source or None, target=job.target or None, guests=job.guests, every=job.all,
@@ -793,8 +802,13 @@ class BackupManager:
                               f"{exc}") from None
 
     @staticmethod
-    def _waits_for(lock: RunLock) -> str:
-        """What a run that cannot start waits for, as the page says it."""
+    def _waits_for(lock: RunLock, ahead: object | None = None) -> str:
+        """What a run that cannot start waits for, as the page says it. ``ahead``: the older
+        run of its class that waits before it (it starts after that one)."""
+        if ahead is not None:
+            if isinstance(ahead, Run):
+                return f"after {KIND_LABELS.get(ahead.kind, ahead.kind)} #{ahead.id}, started before it and waiting too"
+            return "after an older run that waits too"
         try:
             running = [describe(h) for h in lock.holders()]
         except OSError:
@@ -805,15 +819,20 @@ class BackupManager:
                 + (f": {', '.join(running)}" if running else ""))
 
     def _launch(self, run: Run, cfg: Config, what: str, body: Callable[[Run], None]) -> None:
-        """Start ``run`` in its thread: at once if its turn is free, else it waits for it
-        there ("waiting", cancellable). ``body(run)`` then runs it and ends it (``_finish``)."""
+        """Start ``run`` in its thread: at once if a slot is free and no older run waits for
+        one, else it waits for its turn there ("waiting", cancellable), after the runs
+        started before it. ``body(run)`` then runs it and ends it (``_finish``)."""
         lock = self._lock_for(cfg, what)
         info = {"by": "web", "what": what, "user": run.user, "job": run.job, "run": run.id, "uid": run.uid}
-        if self._try_lock(lock, cfg, info):
-            run.lock = lock
-        else:
-            run.state = "waiting"
-            run.waiting = self._waits_for(lock)
+        turns = turns_for(lock.directory)
+        with self._turn_lock:  # two runs started at the same moment: one after the other
+            ahead = turns.ahead(run, lock.exclusive)
+            if ahead is None and self._try_lock(lock, cfg, info):
+                run.lock = lock
+            else:
+                turns.join(run, lock.exclusive)
+                run.state = "waiting"
+                run.waiting = self._waits_for(lock, ahead)
         thread = threading.Thread(target=self._in_turn, args=(run, cfg, lock, info, body),
                                   name=f"{run.kind}-{run.id}", daemon=True)
         try:
@@ -825,6 +844,7 @@ class BackupManager:
             thread.start()
         except BaseException:
             lock.release()
+            turns.leave(run)
             with self._lock:
                 self._threads.pop(run.id, None)
             raise
@@ -834,19 +854,27 @@ class BackupManager:
         events = logging.getLogger("antigrafa.jobs")  # not antigrafa.web: shown in the run's log
         if run.lock is None:
             events.info("%s #%d waits %s", KIND_LABELS.get(run.kind, run.kind), run.id, run.waiting)
-            while True:
-                if run.cancel.is_set():
-                    self._end_unstarted(run, "cancelled")
-                    return
-                try:
-                    if self._try_lock(lock, cfg, info):
-                        break
-                except ConfigError as exc:
-                    run.error = str(exc)
-                    self._end_unstarted(run, "failed")
-                    return
-                run.waiting = self._waits_for(lock)
-                run.cancel.wait(LOCK_POLL)
+            turns = turns_for(lock.directory)
+            try:
+                while True:
+                    if run.cancel.is_set():
+                        self._end_unstarted(run, "cancelled")
+                        return
+                    seen = turns.wakes()
+                    ahead = turns.ahead(run, lock.exclusive)
+                    try:
+                        if ahead is None and self._try_lock(lock, cfg, info):
+                            break
+                    except ConfigError as exc:
+                        run.error = str(exc)
+                        self._end_unstarted(run, "failed")
+                        return
+                    run.waiting = self._waits_for(lock, ahead)
+                    # Woken when a slot is freed here, a run before it stops waiting, or it is
+                    # cancelled; else tries again (a slot freed by the scheduler's process)
+                    turns.wait(seen, LOCK_POLL)
+            finally:
+                turns.leave(run)
             run.lock = lock
             with self._lock:
                 if run.state == "waiting":
@@ -1018,6 +1046,7 @@ class BackupManager:
                 run.cancel.set()
         if run is None:
             return self._cancel_external(run_id, user)
+        wake_all()  # waiting: it ends now, and the next one may start
         with logscope.within(run.uid):  # in the run's own log
             logging.getLogger("antigrafa.jobs").warning("%s %d: cancel requested by %s", run.kind, run_id,
                                                         user or "?")

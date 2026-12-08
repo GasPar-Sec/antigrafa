@@ -80,8 +80,9 @@ def home(request: HttpRequest):
 
 @login_required
 @require_GET
-def backup_page(request: HttpRequest):
-    return _page(request, "backup")
+def jobs_page(request: HttpRequest):
+    """The Jobs page: start a backup, run a job now (backup, prune, gc), follow what runs."""
+    return _page(request, "jobs")
 
 
 @login_required
@@ -104,7 +105,7 @@ def status(request: HttpRequest):
     """The list of runs, and the details of one: ``?run=<id>`` or the most recent one.
 
     ``?kind=`` keeps the runs of those kinds only, comma-separated (each page shows its own:
-    the Backup page its backups and the prune and gc jobs); "active" is the newest run
+    the Jobs page its backups and the prune and gc jobs); "active" is the newest run
     going on or waiting, whatever its kind (several may: the list has them all).
     """
     manager = get_manager()

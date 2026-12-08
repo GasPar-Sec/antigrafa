@@ -6,8 +6,8 @@ Functions shared by every page: building elements, formatting, calling the API, 
 const CSRF = document.querySelector('meta[name="csrf-token"]').content;
 const $ = (id) => document.getElementById(id);
 // The page that shows the runs of each kind; ?run=<id> opens one there, scrolled to it
-const RUN_PAGES = {backup: "{% url 'backup_page' %}", restore: "{% url 'restore_page' %}",
-  prune: "{% url 'backup_page' %}", gc: "{% url 'backup_page' %}", delete: "{% url 'backup_page' %}"};
+const RUN_PAGES = {backup: "{% url 'jobs_page' %}", restore: "{% url 'restore_page' %}",
+  prune: "{% url 'jobs_page' %}", gc: "{% url 'jobs_page' %}", delete: "{% url 'jobs_page' %}"};
 const KIND_NAMES = {backup: "Backup", restore: "Restore", prune: "Retention", gc: "Garbage collection",
   delete: "Deletion"};
 // A prune, a garbage collection, a deletion that frees its space: on a target only, no guest

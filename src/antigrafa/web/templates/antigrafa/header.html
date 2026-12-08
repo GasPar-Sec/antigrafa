@@ -8,7 +8,7 @@
           <path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h5v-6h4v6h5V9.5"/>
         </svg>
       </a>
-      <a href="{% url 'backup_page' %}"{% if page == "backup" %} aria-current="page"{% endif %}>Backup</a>
+      <a href="{% url 'jobs_page' %}"{% if page == "jobs" %} aria-current="page"{% endif %}>Jobs</a>
       <a href="{% url 'restore_page' %}"{% if page == "restore" %} aria-current="page"{% endif %}>Restore</a>
       <a href="{% url 'manage_page' %}"{% if page == "manage" %} aria-current="page"{% endif %}>Manage</a>
     </nav>

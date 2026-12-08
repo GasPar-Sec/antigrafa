@@ -1,7 +1,7 @@
 {% extends "antigrafa/base.html" %}
 {% comment %}
-The pages of the interface (backup, restore): the header with the tabs, the page's own form, then the
-run panel and the list of the page's runs (the Backup page: the backups, and the prune and gc jobs).
+The pages of the interface (jobs, restore): the header with the tabs, the page's own form, then the
+run panel and the list of the page's runs (the Jobs page: the backups, and the prune and gc jobs).
 Several runs at once: a run that cannot start yet shows as "waiting", with what it waits for, and can
 be cancelled. A run of the other page, or of the scheduler, is pointed to in a banner.
 {% endcomment %}
@@ -49,7 +49,8 @@ be cancelled. A run of the other page, or of the scheduler, is pointed to in a b
 {% include "antigrafa/helpers.html" %}
 <script>
 "use strict";
-const PAGE = "{{ page }}";  // backup or restore
+const PAGE = "{{ page }}";  // jobs or restore
+const PAGE_RUN = PAGE === "restore" ? "restore" : "backup";  // what this page starts, in messages
 const PAGE_KINDS = PAGE === "restore" ? ["restore"] : ["backup", ...MAINTENANCE];  // the runs this page shows
 const PAGES = RUN_PAGES;
 let selectedRun = null;   // run shown; null: the most recent one of this page
@@ -182,7 +183,7 @@ function showOtherRun(active, external) {
     if (elsewhere) {
       const since = elsewhere.since ? ` since ${time(elsewhere.since)}` : "";
       $("other-run-text").textContent = `${elsewhere.label[0].toUpperCase()}${elsewhere.label.slice(1)} is running`
-        + `${since}. A ${PAGE} started now runs alongside it, or waits for its turn.`;
+        + `${since}. A ${PAGE_RUN} started now runs alongside it, or waits for its turn.`;
     }
     return;
   }
@@ -191,7 +192,7 @@ function showOtherRun(active, external) {
   text.replaceChildren(
     el("span", `${what} #${other.id} is ${other.state === "waiting" ? "waiting" : "running"} `
       + `(${other.job ? "job " + other.job + ", " : ""}started by ${other.user}). `
-      + `A ${PAGE} started now runs alongside it, or waits for its turn. `),
+      + `A ${PAGE_RUN} started now runs alongside it, or waits for its turn. `),
   );
   const link = el("a", `See ${what.toLowerCase()} #${other.id}`);
   link.href = `${PAGES[other.kind]}?run=${encodeURIComponent(other.id)}`;

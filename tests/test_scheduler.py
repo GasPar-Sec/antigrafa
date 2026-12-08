@@ -63,6 +63,70 @@ def test_run_lock_waits_for_the_holder(tmp_path):
     waiter.release()
 
 
+def _queue_waiters(tmp_path, names, order, exclusive=False, stop=None):
+    """One thread per name, each waiting for a run slot after the previous one started waiting."""
+    threads = []
+    for name in names:
+        waiting = threading.Event()
+
+        def take(name=name, waiting=waiting):
+            lock = RunLock(tmp_path, exclusive=exclusive)
+            if lock.acquire({"by": "scheduler", "job": name}, stop or threading.Event(), poll=30,
+                            on_wait=lambda holder: waiting.set()):
+                order.append(name)
+                lock.release()
+            else:
+                order.append(f"{name} stopped")
+
+        thread = threading.Thread(target=take)
+        thread.start()
+        assert waiting.wait(10)
+        threads.append(thread)
+    return threads
+
+
+def test_runs_waiting_for_a_run_slot_start_in_the_order_they_came(tmp_path):
+    holder = RunLock(tmp_path)
+    assert holder.try_acquire({"by": "web", "what": "backup", "run": 1})
+    order = []
+    threads = _queue_waiters(tmp_path, ["first", "second", "third"], order)
+    started = time.monotonic()
+    holder.release()  # wakes them at once (poll = 30 s): one after the other, oldest first
+    for thread in threads:
+        thread.join(10)
+    assert order == ["first", "second", "third"]
+    assert time.monotonic() - started < 10
+
+
+def test_a_waiting_run_that_stops_leaves_its_place_to_the_next(tmp_path):
+    holder = RunLock(tmp_path)
+    assert holder.try_acquire({"by": "web", "what": "backup"})
+    order, stop = [], threading.Event()
+    threads = _queue_waiters(tmp_path, ["first"], order, stop=stop)
+    threads += _queue_waiters(tmp_path, ["second"], order)
+    stop.set()
+    threads[0].join(10)
+    assert order == ["first stopped"]
+    holder.release()
+    threads[1].join(10)
+    assert order == ["first stopped", "second"]
+
+
+def test_a_waiting_garbage_collection_never_holds_back_a_backup(tmp_path):
+    """The classes wait apart: a backup does not wait behind a deletion, prune or gc that
+    waits until nothing runs."""
+    holder = RunLock(tmp_path, slots=2)
+    assert holder.try_acquire({"by": "web", "what": "backup"})
+    order = []
+    threads = _queue_waiters(tmp_path, ["gc"], order, exclusive=True)
+    backup = RunLock(tmp_path, slots=2)
+    assert backup.acquire({"by": "scheduler", "job": "b"}, threading.Event(), poll=30)  # the free slot, at once
+    backup.release()
+    holder.release()
+    threads[0].join(10)
+    assert order == ["gc"]
+
+
 def test_run_lock_across_processes_and_released_when_the_process_dies(tmp_path):
     script = textwrap.dedent(f"""
         import sys

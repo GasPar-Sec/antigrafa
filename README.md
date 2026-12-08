@@ -75,7 +75,7 @@ Edit `/etc/antigrafa/antigrafa.toml`. Every option is explained in the file itse
 
 | Tab | What you do there |
 |---|---|
-| Backup | start a backup, run a job now, follow what is running |
+| Jobs | start a backup, run a job now, follow what is running |
 | Restore | put a guest back on the cluster |
 | Manage | protect or delete backups, apply the retention, free the space |
 

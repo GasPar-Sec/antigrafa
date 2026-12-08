@@ -6,8 +6,8 @@ released by the system if the process dies), each with a ``.json`` that says wha
 for the other side's messages:
 
 - a backup or a restore takes one of the first ``max_parallel_jobs`` slots: that many run
-  at once, whoever starts them; the next waits for a free slot (the scheduler, ``antigrafa
-  backup``, the restores) or is refused (the web interface);
+  at once, whoever starts them; the next waits for a free slot, and the runs of one
+  process that wait start in the order they were started (``Turns``);
 - a deletion, a prune or a garbage collection takes every slot at once, or none: it waits
   until nothing else runs, and meanwhile never keeps a backup from starting. So a garbage
   collection never removes a chunk that a run is writing or reading.
@@ -173,6 +173,75 @@ def slot_paths(directory: Path, count: int) -> list[tuple[Path, Path]]:
              directory / (INFO_FILE if i == 0 else f"run-{i}.json")) for i in range(count)]
 
 
+class Turns:
+    """The runs of this process that wait for run slots, in the order they asked: each takes
+    a slot in its turn, never before an older one of its class (backups and restores among
+    themselves; deletions, prunes and garbage collections among themselves). A slot freed
+    here, a run that stops waiting or ``wake_all`` wakes them at once. Across processes
+    (the scheduler and the web interface), the first that tries after a slot is freed
+    takes it."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._waiting: list[tuple[object, bool]] = []  # (who, exclusive), oldest first
+        self._wakes = 0  # wakes so far: a wake between a try and the wait is not lost
+
+    def join(self, who: object, exclusive: bool) -> None:
+        with self._cond:
+            self._waiting.append((who, exclusive))
+
+    def leave(self, who: object) -> None:
+        with self._cond:
+            self._waiting = [w for w in self._waiting if w[0] is not who]
+            self._wakes += 1
+            self._cond.notify_all()
+
+    def ahead(self, who: object, exclusive: bool) -> object | None:
+        """The oldest run of the class ``exclusive`` that waits before ``who``; None when
+        there is none (its turn). ``who`` not in the queue: the oldest of its class."""
+        with self._cond:
+            for other, kind in self._waiting:
+                if other is who:
+                    return None
+                if kind == exclusive:
+                    return other
+        return None
+
+    def wakes(self) -> int:
+        with self._cond:
+            return self._wakes
+
+    def notify(self) -> None:
+        with self._cond:
+            self._wakes += 1
+            self._cond.notify_all()
+
+    def wait(self, seen: int, timeout: float) -> bool:
+        """Wait for a wake after ``seen`` (``wakes()`` before the last try), at most
+        ``timeout`` seconds; True when woken."""
+        with self._cond:
+            return self._cond.wait_for(lambda: self._wakes != seen, timeout)
+
+
+_TURNS: dict[str, Turns] = {}
+_TURNS_LOCK = threading.Lock()
+
+
+def turns_for(directory: Path) -> Turns:
+    """The queue of the run slots of ``directory``, in this process."""
+    key = os.path.normcase(os.path.abspath(directory))
+    with _TURNS_LOCK:
+        return _TURNS.setdefault(key, Turns())
+
+
+def wake_all() -> None:
+    """Wake every waiting run of this process: one of them was cancelled, or the process stops."""
+    with _TURNS_LOCK:
+        turns = list(_TURNS.values())
+    for queue in turns:
+        queue.notify()
+
+
 class RunLock:
     """A backup or a restore takes one of the ``slots`` first run slots (``max_parallel_jobs``):
     several run at once, never more than that, whichever process starts them. A deletion,
@@ -231,17 +300,30 @@ class RunLock:
         return True
 
     def acquire(self, info: dict, stop: threading.Event, poll: float = 5.0, on_wait=None) -> bool:
-        """Wait for the lock; False if ``stop`` is set first. ``on_wait(holder)`` is called
-        once, when it has to wait."""
-        waited = False
-        while not stop.is_set():
-            if self.try_acquire(info):
-                return True
-            if not waited and on_wait is not None:
-                on_wait(self.holder())
-            waited = True
-            stop.wait(poll)
-        return False
+        """Wait for the lock, in turn with the other runs of this process that wait for it
+        (``Turns``); False if ``stop`` is set first. ``on_wait(holder)`` is called once, when
+        it has to wait. Tries again when a slot is freed in this process, else every
+        ``poll`` seconds (a slot freed by another process)."""
+        turns = turns_for(self.directory)
+        me = object()
+        turns.join(me, self.exclusive)
+        try:
+            waited = False
+            while not stop.is_set():
+                seen = turns.wakes()
+                if turns.ahead(me, self.exclusive) is None and self.try_acquire(info):
+                    return True
+                if not waited and on_wait is not None:
+                    on_wait(self.holder())
+                waited = True
+                deadline = time.monotonic() + poll
+                while not stop.is_set():  # stop: within a quarter of a second
+                    left = deadline - time.monotonic()
+                    if left <= 0 or turns.wait(seen, min(left, 0.25)):
+                        break
+            return False
+        finally:
+            turns.leave(me)
 
     def release(self) -> None:
         fds, self._fds, self._info = self._fds, [], None
@@ -255,6 +337,7 @@ class RunLock:
             pass
         for fd in fds:
             _close_locked(fd)
+        turns_for(self.directory).notify()  # the next one waiting here: its turn may have come
 
     def holders(self) -> list[dict]:
         """What runs (here or in other processes), oldest slot first; [] when nothing does."""

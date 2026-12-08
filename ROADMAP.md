@@ -166,18 +166,18 @@ collection, which reads every backup left, may tell that one is no longer used.
       not, readable or not; protect, unprotect, delete after a confirmation that says
       what changes for the next backups; refused while anything runs); the retention of
       each backup job in the jobs table; the `prune` and `gc` jobs run now from the page,
-      followed in the run panel of the Backup page with their report and last result
+      followed in the run panel of the Jobs page with their report and last result
 - [x] Step 5: run the garbage collection now (command line and web): `antigrafa gc
       [--target] [--dry-run]` (since step 3); on the Backups page, for the destination
       shown, "Count what it would free" (a dry run) and "Run the garbage collection",
       without a gc job, under the run lock, followed and cancellable in the run panel of
-      the Backup page
+      the Jobs page
 - [x] Step 6: apply the retention now, after a preview (command line and web):
       `antigrafa prune [--job] [--target] [--dry-run]` (since step 2: the plan, then a
       confirmation); on the Backups page, for the destination shown, a preview per guest
       (each backup kept with why, each deleted), then "Apply the retention": under the
       run lock, planned again, it deletes only the backups of the preview (one due since
-      then waits until the next time), followed in the run panel of the Backup page
+      then waits until the next time), followed in the run panel of the Jobs page
 - [x] Step 7: free the space when deleting (`delete --gc`, a box on the web page, off by
       default): only the chunks of the deleted backups are candidates (read before they
       go), kept when any other backup still uses them (every backup left is read, as
@@ -230,7 +230,10 @@ line), within limits shared by every run of the machine.
       log has its own lines only, on the page and in the scheduler (they were mixed when
       two jobs ran at once). A deletion from the page that frees the space now waits for
       every backup too (it took only one slot). Two backups of a guest in the same second
-      get two names (the second one second later) instead of failing
+      get two names (the second one second later) instead of failing. The runs that wait
+      in a process (the page, the scheduler) start in the order they were started, as
+      soon as a slot is freed (a newer run no longer overtakes an older one); a job
+      already running or waiting cannot be run again from the page
 - [ ] Step 3: queue management. A deletion, a prune or a gc that waits keeps new backups
       from starting: it runs as soon as the backups in progress end, then the backups go
       on (today backups keep starting meanwhile, so with jobs that overlap it may wait

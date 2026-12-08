@@ -498,6 +498,83 @@ def test_manager_runs_a_job_now_and_records_it(lab):
         lab.manager.start_job("nope")
 
 
+def test_manager_waiting_runs_start_in_the_order_they_were_started(lab, monkeypatch):
+    from antigrafa.runlock import RunLock
+
+    m = lab.manager
+    monkeypatch.setattr(manager_module, "LOCK_POLL", 30)  # woken when a slot is freed, not by the poll
+    order = []
+    execute = m._execute
+    monkeypatch.setattr(m, "_execute", lambda run, *more: order.append(run.id) or execute(run, *more))
+    scheduler = RunLock(lab.cfg.scheduler.directory)
+    assert scheduler.try_acquire({"by": "scheduler", "job": "nightly", "what": "backup"})
+    try:
+        first, second, dropped = (m.start(source="lab", target=None, guests=["2"], user=u) for u in "abc")
+        assert [r.state for r in (first, second, dropped)] == ["waiting"] * 3
+        assert second.details()["waiting"] == f"after backup #{first.id}, started before it and waiting too"
+        assert m.cancel(dropped.id, "c")
+        _wait(lambda: dropped.state == "cancelled")
+    finally:
+        scheduler.release()
+    # A slot freed: the oldest waiting run takes it, not the one started at that moment
+    last = m.start(source="lab", target=None, guests=["2"], user="d")
+    for run in (first, second, last):
+        _wait(lambda: not run.active)
+        assert run.state == "ok"
+    assert order == [first.id, second.id, last.id]
+
+
+def test_manager_waits_after_an_older_run_of_this_process_started_elsewhere(lab):
+    """A run queued by ``RunLock.acquire`` in the same process (not one of the page's runs)."""
+    from antigrafa.runlock import RunLock
+
+    m = lab.manager
+    holder = RunLock(lab.cfg.scheduler.directory)
+    assert holder.try_acquire({"by": "cli", "what": "backup"})
+    stop, waiting, got = threading.Event(), threading.Event(), []
+    older = threading.Thread(target=lambda: got.append(RunLock(lab.cfg.scheduler.directory).acquire(
+        {"by": "cli", "what": "backup"}, stop, poll=30, on_wait=lambda h: waiting.set())))
+    older.start()
+    try:
+        assert waiting.wait(10)
+        run = m.start(source="lab", target=None, guests=["2"], user="alice")
+        assert run.state == "waiting" and run.details()["waiting"] == "after an older run that waits too"
+    finally:
+        stop.set()
+        older.join(10)
+        holder.release()
+    assert got == [False]
+    _wait(lambda: not run.active)
+    assert run.state == "ok"
+
+
+def test_manager_refuses_to_run_a_job_already_running_or_waiting(lab, monkeypatch):
+    from antigrafa.config import JobConfig
+    from antigrafa.runlock import RunLock
+
+    lab.cfg.jobs["dns"] = JobConfig(name="dns", guests=["2"], schedule="0 2 * * *")
+    m = lab.manager
+    scheduler = RunLock(lab.cfg.scheduler.directory)
+    assert scheduler.try_acquire({"by": "scheduler", "job": "other", "what": "backup"})
+    try:
+        run = m.start_job("dns", user="alice")
+        assert run.state == "waiting"
+        with pytest.raises(Busy, match=rf"job dns is already waiting \(#{run.id}\): it runs once at a time"):
+            m.start_job("dns", user="bob")
+    finally:
+        scheduler.release()
+    _wait(lambda: not run.active)
+    # Run by the scheduler at this moment: refused as well
+    running = manager_module.ExternalRun(99, "elsewhere", {"job": "dns", "state": "running"})
+    monkeypatch.setattr(m, "_external_runs", lambda directory=None: [running])
+    with pytest.raises(Busy, match=r"job dns is already running \(#99\)"):
+        m.start_job("dns")
+    monkeypatch.setattr(m, "_external_runs", lambda directory=None: [])
+    again = m.start_job("dns")  # ended: it runs again
+    _wait(lambda: not again.active)
+    assert again.state == "ok"
+
+
 def test_a_backup_job_run_from_the_page_deletes_nothing_its_prune_job_does(lab, tmp_path):
     from test_cleanup import _backup
 
@@ -1541,11 +1618,11 @@ def test_pages_require_a_login(client):
 
 def test_index_page_lists_sources_and_targets(client):
     _login(client)
-    page = client.get("/backup/").content.decode()
+    page = client.get("/jobs/").content.decode()
     assert "<option>lab</option>" in page and "<option>nas</option>" in page
     assert 'name="csrf-token"' in page
     client.fake.error = ConfigError("bad config")
-    assert "Configuration: bad config" in client.get("/backup/").content.decode()
+    assert "Configuration: bad config" in client.get("/jobs/").content.decode()
 
 
 def test_status_and_guests(client):
@@ -1632,10 +1709,14 @@ def test_restore_has_its_own_page(client):
     assert "<option>nas</option>" in page and 'const PAGE = "restore"' in page
     assert "Start a backup" not in page and "Recent restores" in page
     assert '<a href="/restore/" aria-current="page">Restore</a>' in page
-    backup = client.get("/backup/").content.decode()
-    assert "Start a backup" in backup and 'const PAGE = "backup"' in backup and "Recent backups" in backup
+    backup = client.get("/jobs/").content.decode()
+    assert "Start a backup" in backup and 'const PAGE = "jobs"' in backup and "Recent backups" in backup
     assert "Restore a guest" not in backup and 'id="restore-target"' not in backup
-    assert '<a href="/backup/" aria-current="page">Backup</a>' in backup and 'href="/restore/"' in backup
+    assert '<a href="/jobs/" aria-current="page">Jobs</a>' in backup and 'href="/restore/"' in backup
+    assert "<title>Jobs · Antigrafa</title>" in backup and ">Backup</a>" not in backup
+    assert 'const PAGE_RUN = PAGE === "restore" ? "restore" : "backup"' in backup  # "A backup started now..."
+    old = client.get("/backup/")  # its former address, in a bookmark
+    assert old.status_code == 301 and old["Location"] == "/jobs/"
     client.fake.error = ConfigError("bad config")
     assert "Configuration: bad config" in client.get("/restore/").content.decode()
     assert client.post("/restore/").status_code == 405
@@ -1665,7 +1746,7 @@ def test_status_of_one_kind_of_run(client):
     gc = manager_module.Run(9, "carol", "", "local", [], kind="gc", job="gc", state="ok")
     client.fake.status = lambda: {"busy": False, "runs": [gc.summary(), restore.summary(), backup.summary()]}
     client.fake.run = lambda run_id: {7: backup, 8: restore, 9: gc}.get(run_id)
-    data = client.get("/api/status?kind=backup,prune,gc").json()  # the Backup page: backups and jobs
+    data = client.get("/api/status?kind=backup,prune,gc").json()  # the Jobs page: backups and jobs
     assert [r["id"] for r in data["runs"]] == [9, 7] and data["run"]["kind"] == "gc"
     assert data["run"]["outcome"] is None and data["run"]["job"] == "gc"
 
@@ -1846,9 +1927,9 @@ def test_manage_page_errors_become_json(client, error, status):
     assert client.get("/api/catalog").status_code == status
 
 
-def test_backup_page_has_the_jobs(client):
+def test_jobs_page_has_the_jobs(client):
     _login(client)
-    page = client.get("/backup/").content.decode()
+    page = client.get("/jobs/").content.decode()
     assert "Scheduled jobs" in page and "/api/jobs" in page and 'id="jobs"' in page
     assert "Scheduled jobs" not in client.get("/restore/").content.decode()
 
@@ -2082,10 +2163,10 @@ def test_home_page_shows_what_runs_and_the_machine(client):
     assert "Running now" in page and "/api/running" in page and "/api/overview" in page
     # The Home tab is a house icon, named for screen readers
     assert 'href="/" class="home-tab" aria-label="Home" title="Home" aria-current="page"' in page
-    assert "<svg" in page and 'href="/backup/"' in page
+    assert "<svg" in page and 'href="/jobs/"' in page
     # Each run leads to the page of its kind, opened on that run
-    assert ('const RUN_PAGES = {backup: "/backup/", restore: "/restore/",\n  prune: "/backup/", gc: "/backup/", '
-            'delete: "/backup/"}' in page and "?run=" in page)  # prune, gc, delete: on the Backup page
+    assert ('const RUN_PAGES = {backup: "/jobs/", restore: "/restore/",\n  prune: "/jobs/", gc: "/jobs/", '
+            'delete: "/jobs/"}' in page and "?run=" in page)  # prune, gc, delete: on the Jobs page
     assert "Start a backup" not in page and 'id="run"' not in page
 
 
@@ -2145,7 +2226,7 @@ def test_manager_overview_reports_a_source_it_cannot_reach(lab, monkeypatch):
 
 def test_run_pages_scroll_to_the_run_they_are_opened_on(client):
     _login(client)
-    for url in ("/backup/", "/restore/"):
+    for url in ("/jobs/", "/restore/"):
         page = client.get(url).content.decode()
         assert "scrollToRun = true" in page and '$("run").scrollIntoView' in page
 

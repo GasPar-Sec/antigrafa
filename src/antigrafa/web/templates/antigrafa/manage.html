@@ -3,7 +3,7 @@
 The Manage page: the backups of a destination, to protect or delete them; its retention, applied after a
 preview; and its garbage collection, which frees the space of the backups deleted. A deletion, a retention or a
 garbage collection runs once nothing else does: started while a backup, a restore or a job runs (here or in the
-scheduler), it waits for its turn, followed on the Backup page, and the page says what runs.
+scheduler), it waits for its turn, followed on the Jobs page, and the page says what runs.
 {% endcomment %}
 {% block title %}Manage · Antigrafa{% endblock %}
 {% block body %}
@@ -88,7 +88,7 @@ scheduler), it waits for its turn, followed on the Backup page, and the page say
       <li><em>Count</em> only shows how much it would free.</li>
       <li>It reads every backup, so it can take a while. It waits until nothing else runs, and nothing else runs
         meanwhile.</li>
-      <li>You can follow it, and cancel it, on the Backup page.</li>
+      <li>You can follow it, and cancel it, on the Jobs page.</li>
     </ul>
     <p class="muted" id="gc-last"></p>
     <div class="row">
@@ -276,7 +276,7 @@ async function deleteTicked() {
     let question = `Delete these ${plan.backups.length} backup(s) from ${plan.target}? This cannot be undone.`;
     if (free) {
       question += "\n\nTheir disk space is then freed. This reads every other backup, so it can take a while; "
-        + "you follow it on the Backup page.";
+        + "you follow it on the Jobs page.";
     }
     if (plan.warnings.length) question += "\n\n" + plan.warnings.join("\n");
     if (!confirm(question)) return;
@@ -286,7 +286,7 @@ async function deleteTicked() {
       return;
     }
     const data = await call("{% url 'delete' %}", {method: "POST", body: JSON.stringify(body)});
-    if (data.run) {  // something runs: the deletion waits for its turn, followed on the Backup page
+    if (data.run) {  // something runs: the deletion waits for its turn, followed on the Jobs page
       window.location.href = `${RUN_PAGES.delete}?run=${encodeURIComponent(data.run)}`;
       return;
     }
@@ -375,7 +375,7 @@ async function applyRetention() {
   }
 }
 
-// The garbage collection of the destination chosen, followed in the run panel of the Backup page
+// The garbage collection of the destination chosen, followed in the run panel of the Jobs page
 async function startGc(dryRun) {
   const target = $("catalog-target").value;
   if (!dryRun && !confirm(`Free the disk space on ${target} now? The data no backup uses any more is removed.`)) {
