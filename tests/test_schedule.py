@@ -51,7 +51,7 @@ def test_cron_day_of_month_or_day_of_week():
 
 @pytest.mark.parametrize(("macro", "same"), [("@daily", "0 0 * * *"), ("@hourly", "0 * * * *"),
                                              ("@weekly", "0 0 * * 0"), ("@monthly", "0 0 1 * *")])
-def test_cron_macros(macro, same):
+def test_cron_macros_match_their_schedules(macro, same):
     a, b = parse_schedule(schedule=macro), parse_schedule(schedule=same)
     assert nxt(a, 2026, 11, 22, 10, 7) == nxt(b, 2026, 11, 22, 10, 7)
 
@@ -72,7 +72,7 @@ def test_cron_macros(macro, same):
         ("0 0 31 2 *", "never matches"),
     ],
 )
-def test_bad_cron(text, message):
+def test_invalid_cron_schedules_are_refused(text, message):
     with pytest.raises(ValueError, match=message):
         parse_schedule(schedule=text)
 
@@ -89,7 +89,7 @@ def test_every_counts_from_the_previous_start():
 
 
 @pytest.mark.parametrize("text", ["6", "0h", "6w", "h", "-1h", "1.5h"])
-def test_bad_interval(text):
+def test_invalid_intervals_are_refused(text):
     with pytest.raises(ValueError, match="m, h or d"):
         parse_schedule(every=text)
 
@@ -121,6 +121,6 @@ def test_at_times_and_days():
         ({"every": 6}, "must be text"),
     ],
 )
-def test_bad_schedule_keys(keys, message):
+def test_invalid_schedule_combinations_are_refused(keys, message):
     with pytest.raises(ValueError, match=message):
         parse_schedule(**keys)

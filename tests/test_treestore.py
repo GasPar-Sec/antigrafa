@@ -374,13 +374,19 @@ def test_tree_comes_back_from_the_catalog(tmp_path):
     out = tmp_path / "python"
     out.mkdir()
     with tarfile.open(fileobj=io.BytesIO(archive), encoding="utf-8", errors="surrogateescape") as t:
+        links = {m.name.removeprefix("./"): m.linkname for m in t if m.issym()}
         t.extractall(out, filter="fully_trusted")
     got = _snapshot(out)
     assert got.keys() == expected.keys()
     for path, item in expected.items():
         assert got[path].get("data") == item.get("data"), path
         assert got[path]["type"] == item["type"], path
-        assert got[path].get("target") == item.get("target"), path
+        if "target" in item:
+            assert links[path] == item["target"], path  # in the archive, on every system
+            target = got[path]["target"]
+            if sys.platform == "win32":  # from Python 3.15, tarfile makes the link with "\\"
+                target = target.replace("\\", "/")
+            assert target == item["target"], path
         if sys.platform != "win32":  # Windows keeps no Unix modes nor nanoseconds
             assert got[path]["mode"] == item["mode"], path
             if "mtime" in item:  # tarfile reads it as a float: nanoseconds only from GNU tar, below

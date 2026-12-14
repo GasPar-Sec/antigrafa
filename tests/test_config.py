@@ -44,7 +44,7 @@ def test_example_configuration_is_valid():
     assert pve.node_host("pve9") == "pve9"  # unknown node: name used as is
     nightly = cfg.jobs["nightly"]
     assert (nightly.keep_last, nightly.keep_daily, nightly.keep_weekly, nightly.keep_monthly) == (3, 7, 4, 6)
-    assert nightly.prune_after and not cfg.jobs["databases"].retention.active
+    assert nightly.retention.active and not cfg.jobs["databases"].retention.active
     assert cfg.jobs["prune"].type == "prune" and cfg.jobs["prune"].target == ""
     assert cfg.jobs["gc"].type == "gc" and cfg.instance.folder == "testhost"  # the host name by default
 
@@ -56,19 +56,19 @@ def test_minimal_configuration_uses_defaults(tmp_path):
     assert cfg.targets["local"].sync == "filesystem"
 
 
-def test_proxmox_source_defaults(tmp_path):
+def test_a_proxmox_source_has_default_ssh_settings_and_no_nodes(tmp_path):
     settings = load_config(_write(tmp_path, MINIMAL + PROXMOX)).source("pve").settings
     assert isinstance(settings, ProxmoxSettings)
     assert settings.ssh == ProxmoxSSH()
     assert settings.nodes == {}
 
 
-def test_missing_file(tmp_path):
+def test_a_missing_configuration_file_is_an_error(tmp_path):
     with pytest.raises(ConfigError, match="not found"):
         load_config(tmp_path / "nope.toml")
 
 
-def test_invalid_toml(tmp_path):
+def test_invalid_toml_names_the_file(tmp_path):
     with pytest.raises(ConfigError, match="antigrafa.toml"):
         load_config(_write(tmp_path, "[target.local\n"))
 
@@ -104,7 +104,7 @@ def test_the_configuration_is_read_as_utf8_whatever_the_system(tmp_path):
         (MINIMAL + PROXMOX + "ssh = 'root'\n", r"\[source.pve.ssh\] must be a table"),
     ],
 )
-def test_invalid_content(tmp_path, text, message):
+def test_invalid_settings_are_refused_with_a_clear_message(tmp_path, text, message):
     with pytest.raises(ConfigError, match=message):
         load_config(_write(tmp_path, text))
 
@@ -150,12 +150,12 @@ def test_secret_from_value_or_file(tmp_path):
     assert load_config(_write(tmp_path, text)).source("pve").settings.secret() == "inline"
 
 
-def test_missing_secret(tmp_path):
+def test_a_missing_token_secret_names_its_section(tmp_path):
     with pytest.raises(ConfigError, match=r"\[source.pve\]: token_secret"):
         load_config(_write(tmp_path, MINIMAL + PROXMOX)).source("pve").settings.secret()
 
 
-def test_target_selection():
+def test_the_target_is_picked_by_name_or_is_the_only_one():
     cfg = load_config(EXAMPLE)
     assert cfg.target("nas").path == "/mnt/nas/antigrafa"
     with pytest.raises(ConfigError, match="several targets.*local, nas"):
@@ -167,7 +167,7 @@ def test_target_selection():
     assert single.target(None) is cfg.targets["local"]
 
 
-def test_source_selection():
+def test_the_source_is_picked_by_name_or_is_the_only_one():
     a = SourceConfig("a", "proxmox", None)
     b = SourceConfig("b", "proxmox", None)
     assert Config({"a": a}, {}, Tuning()).source(None) is a
@@ -179,7 +179,7 @@ def test_source_selection():
         both.source("c")
 
 
-def test_remote_hash_setting(tmp_path):
+def test_remote_hash_is_on_by_default_and_must_be_a_boolean(tmp_path):
     assert load_config(_write(tmp_path, MINIMAL + PROXMOX)).source("pve").settings.remote_hash is True
     text = MINIMAL + PROXMOX + "remote_hash = false\n"
     assert load_config(_write(tmp_path, text)).source("pve").settings.remote_hash is False
@@ -187,7 +187,7 @@ def test_remote_hash_setting(tmp_path):
         load_config(_write(tmp_path, MINIMAL + PROXMOX + "remote_hash = 'yes'\n"))
 
 
-def test_snapshot_mode_setting(tmp_path):
+def test_snapshot_mode_is_proxmox_by_default_and_must_be_known(tmp_path):
     assert load_config(_write(tmp_path, MINIMAL + PROXMOX)).source("pve").settings.snapshot_mode == "proxmox"
     text = MINIMAL + PROXMOX + 'snapshot_mode = "storage"\n'
     assert load_config(_write(tmp_path, text)).source("pve").settings.snapshot_mode == "storage"
@@ -258,7 +258,7 @@ allowed_hosts = ["backup.lab"]
         ("colour = \"blue\"", "unknown keys colour"),
     ],
 )
-def test_invalid_web_section(tmp_path, web, message):
+def test_invalid_web_settings_name_the_web_section(tmp_path, web, message):
     with pytest.raises(ConfigError, match=rf"\[web\]: .*{message}"):
         load_config(_write(tmp_path, MINIMAL + "[web]\n" + web + "\n"))
 
@@ -324,7 +324,7 @@ compression_level = 9
         ("size = 5", "unknown keys size"),
     ],
 )
-def test_invalid_log_section(tmp_path, log, message):
+def test_invalid_log_settings_name_the_log_section(tmp_path, log, message):
     with pytest.raises(ConfigError, match=rf"\[log\]: .*{message}"):
         load_config(_write(tmp_path, MINIMAL + "[log]\n" + log + "\n"))
 
@@ -365,7 +365,7 @@ def test_jobs_and_scheduler_sections(tmp_path):
     assert str(load_config(_write(tmp_path, MINIMAL)).scheduler.directory) == default_scheduler_dir()
 
 
-def test_scheduler_default_directory():
+def test_the_scheduler_directory_depends_on_the_system():
     from antigrafa.config import default_scheduler_dir
 
     assert default_scheduler_dir(platform="linux") == "/var/lib/antigrafa/scheduler"
@@ -373,7 +373,7 @@ def test_scheduler_default_directory():
         r"D:\Data\antigrafa\scheduler"
 
 
-def test_job_forms(tmp_path):
+def test_jobs_take_guests_or_all_and_every_at_or_a_schedule(tmp_path):
     text = MINIMAL + PROXMOX + """
 [job.a]
 guests = [100, "101"]
@@ -410,7 +410,7 @@ enabled = false
         ('all = true\nschedule = "@daily"\nwhen = "now"', "unknown keys when"),
     ],
 )
-def test_invalid_job(tmp_path, job, message):
+def test_invalid_jobs_are_refused_with_a_clear_message(tmp_path, job, message):
     with pytest.raises(ConfigError, match=message):
         load_config(_write(tmp_path, MINIMAL + PROXMOX + "\n[job.j]\n" + job + "\n"))
 
@@ -427,3 +427,19 @@ def test_job_needs_a_source_and_picks_the_only_one(tmp_path):
         load_config(_write(tmp_path, MINIMAL + "[scheduler]\nx = 1\n"))
     with pytest.raises(ConfigError, match="data_dir must be a string"):
         load_config(_write(tmp_path, MINIMAL + "[scheduler]\ndata_dir = 1\n"))
+
+
+def test_max_parallel_jobs_defaults_to_one_and_is_read(tmp_path):
+    assert Tuning().max_parallel_jobs == 1  # one backup at a time, as before
+    cfg = load_config(_write(tmp_path, '[target.local]\npath = "/x"\n[tuning]\nmax_parallel_jobs = 3\n'))
+    assert cfg.tuning.max_parallel_jobs == 3
+
+
+@pytest.mark.parametrize("key, value", [
+    ("max_parallel_jobs", 0), ("max_parallel_jobs", 33), ("max_parallel_jobs", "2"), ("max_parallel_jobs", True),
+    ("max_parallel_guests", 0), ("max_parallel_per_host", -1),
+])
+def test_parallel_limits_must_be_whole_numbers_from_1(tmp_path, key, value):
+    text = '[target.local]\npath = "/x"\n[tuning]\n' + f"{key} = {value!r}\n".replace("True", "true").replace("'", '"')
+    with pytest.raises(ConfigError, match=f"{key} must be a whole number from 1"):
+        load_config(_write(tmp_path, text))

@@ -52,12 +52,20 @@ ca_file = "/etc/antigrafa/pve-root-ca.pem"
 # 'qm unlock <id>' (VM) or 'pct unlock <id>' (container) on the node.
 snapshot_mode = "auto"           # default: "proxmox"
 
-# VMs with ZFS disks: keep the last snapshot on the node, so the next backup reads only
-# what changed (much faster).
-# Side effect: while this snapshot exists, Proxmox refuses to roll back to an older one.
-# To roll back, delete the @antigrafa_... snapshot first (the next backup then reads the
-# whole disk again). After each backup, the older @antigrafa_... snapshots of the guest
-# are deleted, except those listed in Proxmox's snapshot list.
+# ZFS volumes and LVM-thin disks: keep the last snapshot on the node, so the next backup
+# reads only what changed (much faster). It takes space: what the guest rewrites or deletes
+# until the next backup. After each backup, the older antigrafa_<id>_... snapshots of the guest
+# are deleted, except those listed in Proxmox's snapshot list. <id> is this server's: the
+# snapshots of another Antigrafa server are never deleted.
+# Side effects while this snapshot exists:
+#   - ZFS: Proxmox refuses to roll back to an older snapshot.
+#   - LVM-thin: Proxmox refuses to convert the guest to a template.
+# To do it, or after you stop backing up a guest, delete the snapshot first:
+# 'antigrafa snapshots --guest <id> --delete' (the next backup reads the whole disk again).
+# 'antigrafa snapshots' lists them all; '--all --delete' removes all of this server's, before
+# you retire it.
+# LVM-thin: no snapshot is kept when the thin pool is 80% full or more, because a full pool
+# stops the writes of its guests.
 # incremental = true
 
 # "qemu" mode only: folder on each node where the VM's writes are kept during its backup.
@@ -137,7 +145,9 @@ port = 8443                   # open https://<this machine>:8443/
 # A job runs by itself on a schedule. They are run by the antigrafa-scheduler service.
 #   antigrafa job list        the jobs and their last result
 #   antigrafa job run <name>  run one now
-# Only one backup, restore or prune runs at a time; the others wait their turn.
+# Backups and restores run up to [tuning] max_parallel_jobs at a time (1 by default); the
+# others wait their turn in the queue. A prune or a gc waits until no backup or restore
+# runs; the backups queued after it wait for it.
 # Changes in this file are picked up within 15 seconds: no restart needed.
 #
 # Which guests:
@@ -160,6 +170,7 @@ all = true
 exclude = [9000]
 schedule = "0 2 * * *"
 # Retention: which backups to keep. With no keep_... line, every backup is kept forever.
+# The backup job only says what to keep: a prune job (below) deletes the rest.
 # Same rules as Proxmox Backup Server, counted from the newest backup:
 #   keep_last     the N newest backups
 #   keep_daily    one backup per day (the newest of the day), for the last N days that
@@ -184,7 +195,6 @@ keep_weekly = 4
 keep_monthly = 6
 # keep_yearly = 2
 # keep_days = 2
-prune_after = true            # apply the retention after each run (otherwise: a prune job, or antigrafa prune)
 
 # A second backup job: guests 101 and 102, every 6 hours, to the local folder.
 [job.databases]
@@ -194,8 +204,9 @@ guests = [101, 102]
 every = "6h"
 # enabled = false             # keep the job in the file, but do not run it
 
-# A prune job: applies the retention (keep_...) of every enabled backup job.
-# Here once a day at noon.
+# A prune job: applies the retention (keep_...) of every enabled backup job. Without a
+# prune job, nothing is deleted on its own (antigrafa prune, or the Manage page, does it
+# by hand). Here once a day at noon.
 # Note: deleting a backup does not free disk space by itself. Backups share pieces of
 # data ("chunks"); a gc job removes the ones no backup uses any more.
 [job.prune]
@@ -246,11 +257,20 @@ compression = "zip"
 # The default values suit most setups: change them only to fix a measured problem.
 [tuning]
 chunk_size_mib = 4            # disks are cut into pieces ("chunks") of this size
-max_parallel_guests = 4       # guests backed up at the same time
-max_parallel_per_host = 1     # guests backed up at the same time on one node
+max_parallel_jobs = 1         # backups and restores at the same time (jobs, web page,
+                              # command line); the next one waits. 1 to 32
+max_parallel_guests = 4       # guests backed up at the same time, in each backup
+max_parallel_per_host = 1     # guests read at the same time on one node, every backup
+                              # together
+# What cannot start at once waits in one queue, whoever started it (jobs, web page,
+# command line), first come first started; the web page can reorder or cancel it. A
+# deletion, a prune or a garbage collection waits until no backup or restore runs, and
+# the backups queued after it wait for it.
 
 # Writing to the target: Antigrafa writes more pieces at once while the target keeps up,
-# and fewer when a write takes longer than writer_target_latency_ms.
+# and fewer when a write takes longer than writer_target_latency_ms. The backups of one
+# process (the scheduler, the web page) that write to the same target share these
+# limits; a restore of a guest waits for a backup of it, and the other way round.
 writer_min_concurrency = 1
 writer_max_concurrency = 8
 writer_start_concurrency = 2
@@ -270,8 +290,7 @@ low_priority = true           # read with low priority on the node, after the gu
 
 # Slow connection: if a read stays very slow, it is usually a network fault on that one
 # connection (for example a bad link in a bond). Antigrafa then opens a new connection
-# and continues where it stopped. Not available for Ceph RBD, VMs read through QEMU and
-# incremental backups.
+# and continues where it stopped. Not available for Ceph RBD and VMs read through QEMU.
 stream_min_mib_s = 1          # slower than this (MiB/s) for stream_window_s: new connection; 0 = never
 stream_window_s = 60          # seconds
 stream_max_reconnects = 5     # new connections per disk, at most

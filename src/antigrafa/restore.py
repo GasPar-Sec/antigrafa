@@ -11,15 +11,16 @@ import dataclasses
 import logging
 import threading
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .catalog import HARDLINK, Entry
 from .chunkstore import ChunkStore, digest_of
 from .index import read_dynamic_index, read_index
+from .logscope import Pool
 from .pipeline import READ_AHEAD, in_order
 from .platforms.base import Platform, PlatformError, RestoreDisk, RestoreRequest
 from .progress import Progress
+from .runlock import guest_slot
 from .tarstream import tar_stream
 from .targets import Repository, backup_manifest
 from .treestore import load_catalog
@@ -46,7 +47,7 @@ class BackupDisk(RestoreDisk):
         def load(digest: bytes) -> bytes | None:
             return None if digest == zero else self.store.read(digest)
 
-        with ThreadPoolExecutor(self.jobs, thread_name_prefix="restore") as pool:
+        with Pool(self.jobs, thread_name_prefix="restore") as pool:
             yield from in_order(pool, load, self.digests, self.jobs * READ_AHEAD)
 
 
@@ -134,16 +135,35 @@ def restore_guest(
     progress: Progress | None = None,
     cancel: threading.Event | None = None,
     jobs: int = 4,
+    locks: Path | None = None,
+    poll: float = 1.0,
 ) -> str:
-    """Restore the backup ``backup`` (its name in the repository, or its UUID) as ``request`` says."""
+    """Restore the backup ``backup`` (its name in the repository, or its UUID) as ``request`` says.
+
+    ``locks``: the folder of the locks shared by every run of the machine (``locks_dir``).
+    The restore then waits for a backup of the guest it replaces to end (checked every
+    ``poll`` seconds), and a backup of that guest waits for the restore. None: no wait.
+    """
+    progress = progress if progress is not None else Progress(enabled=False)
+    cancel = cancel if cancel is not None else threading.Event()
     backup = repo.find_backup(backup)
     backup_dir = repo.backup_dir(backup)
     manifest = backup_manifest(backup_dir)
     if manifest.get("source") not in (None, platform.name):
         raise PlatformError(f"{backup} comes from source {manifest.get('source')}, not {platform.name}")
     disks = backup_disks(repo, backup_dir, manifest, jobs)
-    log.info("restoring %s as %s %s", backup, manifest.get("guest", {}).get("kind", "?").upper(), request.guest_id)
-    return platform.restore_guest(
-        manifest, disks, request, progress if progress is not None else Progress(enabled=False),
-        cancel if cancel is not None else threading.Event(),
-    )
+    kind = str((manifest.get("guest") or {}).get("kind", ""))
+    label = f"{kind.upper() or '?'} {request.guest_id}"
+    slot = guest_slot(locks, platform.name, kind, request.guest_id) if locks is not None else None
+    if slot is not None and not slot.try_acquire():
+        log.info("%s: a backup of this guest is running: the restore waits for it to end", label)
+        progress.set_status("waiting for a backup of this guest")
+        if not slot.acquire(cancel, poll):
+            raise PlatformError("cancelled")  # nothing restored yet
+        progress.set_status("")
+    try:
+        log.info("restoring %s as %s", backup, label)
+        return platform.restore_guest(manifest, disks, request, progress, cancel)
+    finally:
+        if slot is not None:
+            slot.release()

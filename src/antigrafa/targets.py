@@ -52,6 +52,7 @@ TRASH_DIR = ".trash"
 CHUNKS_DIR = ".chunks"
 INSTANCE_FILE = ".instance.json"  # in the machine's folder: which machine it belongs to
 PROTECTED_NAME = "protected"
+_CLAIMING = threading.Lock()  # claim(): one at a time in this process
 LOCK_FILE = ".retention-lock.json"  # in the machine's folder: the retention lock, in days
 # The UUID of a backup made before backups had one: derived from its name, so always the same
 LEGACY_UUID_NAMESPACE = uuid.UUID("6f1c3b0e-8a52-4d7e-9b1a-2c4f5e6d7a80")
@@ -174,7 +175,7 @@ class TargetConfig:
 
 def write_json_file(path: Path, data: dict) -> None:
     """Replace ``path`` at once: a reader never sees half a file."""
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
     os.replace(tmp, path)
 
@@ -241,6 +242,7 @@ class Repository:
         # fsync per chunk: slower, but chunks are still on disk before the manifest.
         self._flush_at_end = cfg.sync != "none" and filesystem_sync_supported()
         self._sync_each = cfg.sync == "file" or (cfg.sync == "filesystem" and not self._flush_at_end)
+        self.machine_id: str | None = None  # the machine that claimed it (see ``claim``)
         self.legacy = False  # the older layout, not moved yet (see ``claim``)
         self._set_root(self.base / self.instance)
         self._uuids: set[str] | None = None  # every UUID of the target, read once (see new_uuid)
@@ -301,7 +303,12 @@ class Repository:
         """Before writing (backup, deletion, garbage collection; the caller holds the run
         lock): the machine's folder is this machine's. A target of the older layout is moved
         into it; a folder that another machine wrote first is refused (``TargetOwned``). The
-        retention lock of the configuration is then written in it, when higher."""
+        retention lock of the configuration is then written in it, when higher. Backups that
+        run at once in this process claim one after the other."""
+        with _CLAIMING:
+            self._claim(machine_id)
+
+    def _claim(self, machine_id: str) -> None:
         if self.legacy:
             self._move_legacy()
         marker = self.root / INSTANCE_FILE
@@ -321,7 +328,17 @@ class Repository:
                 f"{self.cfg.name}: {self.root} belongs to another Antigrafa machine ({host}): nothing written. "
                 f"Give this one its own folder ([instance] name), or, if it replaces that machine, "
                 f"delete {marker}")
+        self.machine_id = machine_id
         self._raise_lock()
+
+    def owner(self) -> str | None:
+        """The machine id written in the machine's folder; None: not claimed yet. An error
+        when it cannot be read."""
+        try:
+            data = json.loads((self.root / INSTANCE_FILE).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        return str(data.get("machine_id")) if isinstance(data, dict) else "?"
 
     # ------------------------------------------------------------------ retention lock
 

@@ -45,6 +45,10 @@ runuser -u antigrafa -- ssh -i /etc/antigrafa/id_ed25519 root@<node> true
 
 No output and no error: it works.
 
+Every guest is read on the node it runs on, whatever node `url` names. A node Antigrafa
+cannot reach (its name does not resolve, no address in `[source.<name>.nodes.<node>]`,
+or the key is missing) fails its guests before any snapshot, with the address it tried.
+
 ## Configuration
 
 Fill in the `[source.cluster1]` section of `/etc/antigrafa/antigrafa.toml`

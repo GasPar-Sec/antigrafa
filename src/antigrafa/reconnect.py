@@ -22,7 +22,11 @@ starts one chunk earlier, and that chunk must be the one already received. If no
 disk fails (``ResumeMismatch``) rather than mix two different archives.
 
 A container read file by file (``filescan``) has no chunk numbers: ``ReconnectingScan``
-starts the scan again after the last path received whole.
+starts the scan again after the last path received whole. Its node may work for long with
+nothing to send (a large file that changed little, a huge tree before the path to start
+after): it says so, and that time is not spent waiting for the network (``Meter.excuse``).
+
+A read is also stopped when the backup is cancelled, even while nothing arrives.
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any, BinaryIO, TypeVar
 
+from . import logscope
 from .delta import NOT_READ
 from .progress import human_bytes
 
@@ -61,6 +66,16 @@ class StreamWatch:
         return self.min_rate > 0 and self.window > 0
 
 
+CANCEL_POLL = 0.5  # seconds between two looks at the cancel event
+
+
+class ReadCancelled(Exception):
+    """The read was stopped because the backup is cancelled."""
+
+    def __init__(self) -> None:
+        super().__init__("cancelled")
+
+
 class ResumeMismatch(RuntimeError):
     """The stream opened again does not give the chunks the first one gave."""
 
@@ -74,6 +89,7 @@ class Meter:
         self._lock = threading.Lock()
         self._waited = 0.0
         self._received = 0
+        self._excusable = 0.0  # waited up to the last ``excuse``
         self._since: float | None = None  # start of the read in progress
 
     def read(self, size: int = -1) -> bytes:
@@ -93,6 +109,13 @@ class Meter:
         """A chunk the node did not send because it did not change: it arrived all the same."""
         with self._lock:
             self._received += length
+
+    def excuse(self, seconds: float) -> None:
+        """The node worked that long since it last said so, with little to send: the time
+        waited meanwhile is not the connection's."""
+        with self._lock:
+            self._waited -= min(seconds, max(0.0, self._waited - self._excusable))
+            self._excusable = self._waited
 
     def totals(self) -> tuple[float, int]:
         """Seconds spent waiting (the read in progress included), bytes received."""
@@ -126,7 +149,8 @@ class SlowDetector:
 
 
 class _Watchdog:
-    """Samples a ``Meter`` from its own thread; stops the stream once it collapsed."""
+    """Samples a ``Meter`` from its own thread; stops the stream once it collapsed, or once
+    ``cancel`` is set."""
 
     def __init__(
         self,
@@ -135,24 +159,36 @@ class _Watchdog:
         decide: Callable[[float], bool],  # stop the stream at this rate?
         kill: Callable[[], None],
         clock: Callable[[], float],
+        cancel: threading.Event | None = None,
     ) -> None:
         self.rate = 0.0
-        self.fired = False
+        self.fired = False  # stopped: it collapsed
+        self.cancelled = False  # stopped: the backup is cancelled
+        self._cancel = cancel
         self._meter, self._watch, self._decide, self._kill, self._clock = meter, watch, decide, kill, clock
-        self._interval = min(5.0, watch.window / 4)
+        self._interval = min(5.0, watch.window / 4) if watch.enabled else CANCEL_POLL
+        if cancel is not None:
+            self._interval = min(self._interval, CANCEL_POLL)
         self._stopped = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="stream-watch", daemon=True)
+        self._thread = logscope.thread(self._run, name="stream-watch", daemon=True)
         self._thread.start()
 
     def _run(self) -> None:
-        detector = SlowDetector(self._watch)
+        detector = SlowDetector(self._watch) if self._watch.enabled else None
         while True:
-            rate = detector.update(self._clock(), *self._meter.totals())
+            if self._cancel is not None and self._cancel.is_set():
+                self.cancelled = True  # before the kill, as below
+                self._kill()
+                return
+            rate = detector.update(self._clock(), *self._meter.totals()) if detector is not None else None
             if rate is not None:
                 if self._decide(rate):
                     self.rate = rate
                     self.fired = True  # before the kill: a read it cuts short always sees it
                     self._kill()
+                    return
+                detector = None  # goes on with this stream, which can still be cancelled
+            if detector is None and self._cancel is None:
                 return
             if self._stopped.wait(self._interval):
                 return
@@ -183,6 +219,7 @@ class ReconnectingReader:
         chunk_size: int,
         clock: Callable[[], float] = time.monotonic,
         check: bool = False,
+        cancel: threading.Event | None = None,
     ) -> None:
         self.stream = stream
         self.parse = parse
@@ -191,6 +228,7 @@ class ReconnectingReader:
         self.label = label
         self.chunk_size = chunk_size
         self.check = check
+        self.cancel = cancel if hasattr(stream, "kill") else None
         self.reconnects = 0
         self.meter: Meter | None = None  # of the stream being read
         self._clock = clock
@@ -208,11 +246,11 @@ class ReconnectingReader:
         last = b""  # digest of chunk ``start - 1``
         while True:
             meter = self.meter = Meter(self.stream.stdout, self._clock)
-            dog = self._watchdog(meter) if self.watch.enabled else None
+            dog = self._watchdog(meter) if self.watch.enabled or self.cancel is not None else None
             parsed = self.parse(meter, first)
             try:
                 for digest, data, length in parsed:
-                    if dog is not None and dog.fired:
+                    if dog is not None and (dog.fired or dog.cancelled):
                         break  # possibly cut short by the stop: read again
                     if data is None or data is NOT_READ:
                         meter.credit(length)
@@ -232,7 +270,7 @@ class ReconnectingReader:
                 raise
             except Exception:
                 # A stream stopped in the middle of a record cannot be parsed to the end
-                if dog is None or not dog.fired:
+                if dog is None or not (dog.fired or dog.cancelled):
                     raise
             finally:
                 if dog is not None:
@@ -240,6 +278,8 @@ class ReconnectingReader:
                 close = getattr(parsed, "close", None)
                 if close is not None:
                     close()
+            if dog is not None and dog.cancelled:
+                raise ReadCancelled()
             if dog is None or not dog.fired:
                 if first < start:  # ended before the chunk to check
                     raise ResumeMismatch(f"{self.label}: the new connection ended before chunk {start - 1}")
@@ -250,7 +290,7 @@ class ReconnectingReader:
     def _watchdog(self, meter: Meter) -> _Watchdog:
         # kill() is only called when _decide agreed, that is for a stream that has it
         stream = self.stream
-        return _Watchdog(meter, self.watch, self._decide, lambda: stream.kill(), self._clock)
+        return _Watchdog(meter, self.watch, self._decide, lambda: stream.kill(), self._clock, self.cancel)
 
     def _decide(self, rate: float) -> bool:
         """Called by the watchdog thread: stop this stream for a new connection?"""
@@ -305,7 +345,9 @@ class ReconnectingScan:
         watch: StreamWatch,
         label: str,
         clock: Callable[[], float] = time.monotonic,
+        cancel: threading.Event | None = None,
     ) -> None:
+        self.cancel = cancel
         self.open = open
         self.watch = watch
         self.label = label
@@ -319,13 +361,15 @@ class ReconnectingScan:
             stream.__enter__()
             meter = Meter(stream.stdout, self._clock)
             dog = None
-            if self.watch.enabled:
+            cancel = self.cancel if hasattr(stream, "kill") else None
+            if self.watch.enabled or cancel is not None:
                 reopenable = _reopenable(stream)
 
                 def decide(rate: float, reopenable: bool = reopenable) -> bool:
                     return _restart(self.label, rate, self.watch, self.reconnects, reopenable)
 
-                dog = _Watchdog(meter, self.watch, decide, lambda stream=stream: stream.kill(), self._clock)
+                dog = _Watchdog(meter, self.watch, decide, lambda stream=stream: stream.kill(), self._clock,
+                                cancel)
             try:
                 try:
                     yield from feed(meter)
@@ -333,6 +377,9 @@ class ReconnectingScan:
                     if dog is not None:
                         dog.stop()
             except Exception as exc:
+                if dog is not None and dog.cancelled:
+                    stream.close(abort=True)
+                    raise ReadCancelled() from None
                 if dog is None or not dog.fired:  # an error of its own, not the stop
                     stream.__exit__(type(exc), exc, exc.__traceback__)
                     raise
@@ -340,7 +387,7 @@ class ReconnectingScan:
                 stream.__exit__(type(exc), exc, exc.__traceback__)
                 raise
             else:
-                if dog is not None and dog.fired:  # stopped as it ended: what came is whole
+                if dog is not None and (dog.fired or dog.cancelled):  # stopped as it ended: what came is whole
                     stream.close(abort=True)
                 else:
                     stream.__exit__(None, None, None)  # its exit status checked

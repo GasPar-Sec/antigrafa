@@ -32,8 +32,10 @@ from dataclasses import dataclass, field
 
 from ...delta import changed_command, encode_changed, encode_reference, remote_command
 from ...filescan import scan_command
-from ...ssh import RemoteStream, SSHHost
+from ...reconnect import ReadCancelled
+from ...ssh import RemoteStream, SSHHost, StoppableSSH
 from ..base import DiskSource, PlatformError
+from .thindiff import changed_ranges as thin_changed_ranges, pool_problem
 from .zfsdiff import changed_ranges
 
 log = logging.getLogger(__name__)
@@ -395,30 +397,53 @@ class _ZfsSnapshots:
         return [line.split("@", 1)[1] for line in out.splitlines() if "@" in line]
 
 
-class ZfsZvolSource(_ZfsSnapshots, VolumeSource):
-    """A zvol, read from its snapshot. Incremental when a base snapshot is known.
+class IncrementalSource(VolumeSource):
+    """A disk whose storage knows what changed between two snapshots.
 
     ``keeps_base``: the snapshot of this backup stays on the node as the base of the
     next one (``incremental``, storage snapshots). ``base``: (name, guid) of the
-    snapshot the previous backup read, kept by it: only the chunks ZFS says changed
-    since then are read (see ``zfsdiff``); anything unexpected, and it is a full read.
+    snapshot the previous backup read, kept by it: only the chunks the storage says
+    changed since then are read; anything unexpected, and it is a full read.
     """
+
+    device: str
+    changes_unit = ""  # what the storage counts, for the log
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.dataset = f"{self.cfg['pool']}/{self.disk.volname}"
-        self.device = f"/dev/zvol/{self.dataset}" + ("" if self.live else f"@{self.snapname}")
-        self._restore_snapdev: str | None = None  # command that puts snapdev back
+        self._ranges: list[tuple[int, int]] = []  # the changed chunks read (reopener)
         self.keeps_base = False
         self.base: tuple[str, str] | None = None
         self.base_size: int | None = None  # size of the volume in that backup
         self.snapshot_guid = ""
-        self._size: int | None = None
 
+    @abstractmethod
+    def size(self) -> int: ...
+
+    @abstractmethod
     def _guid(self, snapshot: str) -> str:
-        """GUID of ``dataset@snapshot``, "" when it does not exist."""
-        snap = shlex.quote(f"{self.dataset}@{snapshot}")
-        return self.ssh.run(f"zfs get -Hp -o value guid {snap} 2>/dev/null || true").strip()
+        """What identifies snapshot ``snapshot`` of this volume, "" when it does not exist."""
+
+    @abstractmethod
+    def _changed_since(self, name: str, size: int, chunk_size: int) -> tuple[list[tuple[int, int]], int]:
+        """Chunks changed since snapshot ``name``, and how many changes the storage listed."""
+
+    @abstractmethod
+    def _destroy_base(self, name: str) -> None:
+        """Delete snapshot ``name``, known to exist."""
+
+    @abstractmethod
+    def destroy_snapshot(self, name: str) -> None:
+        """Delete snapshot ``name`` of this volume; nothing to do when it does not exist."""
+
+    def plan_base(self, keep: bool) -> None:
+        """Whether the snapshot of this backup is to stay as the base of the next one."""
+        self.keeps_base = keep
+
+    @property
+    def may_hold_bases(self) -> bool:
+        """Old bases are looked for on this volume."""
+        return True
 
     def manifest_extra(self) -> dict:
         if self.keeps_base and self.snapshot_guid:
@@ -429,9 +454,21 @@ class ZfsZvolSource(_ZfsSnapshots, VolumeSource):
         ranges = self._changes(reference, chunk_size)
         if ranges is None:
             return super().open_hashed_stream(reference, chunk_size)
-        self._read = ""  # only the changed chunks: this read cannot start mid-way yet
+        self._read, self._reference, self._ranges = "changed", reference, ranges
         command = changed_command(self.device, chunk_size, self.size(), self.prefix)
         return self._opened(self.ssh.stream(command, input=encode_changed(reference, ranges)))
+
+    def reopener(self, chunk_size: int) -> Callable[[int], RemoteStream] | None:
+        if self._read != "changed":
+            return super().reopener(chunk_size)
+        reference, ranges, size = self._reference, self._ranges, self.size()
+
+        def reopen(start: int) -> RemoteStream:
+            # The same changed chunks, from chunk ``start`` on: the snapshot does not change
+            command = changed_command(self.device, chunk_size, size, self.prefix, start)
+            return self._opened(self.ssh.stream(command, input=encode_changed(reference, ranges)))
+
+        return reopen
 
     def _changes(self, reference: list[bytes], chunk_size: int) -> list[tuple[int, int]] | None:
         """Chunks changed since the base, or None (``read_mode`` says why) for a full read."""
@@ -451,17 +488,22 @@ class ZfsZvolSource(_ZfsSnapshots, VolumeSource):
             why = f"base snapshot {name} is gone"
         if not why:
             try:
-                ranges, records = changed_ranges(
-                    self.ssh, f"{self.dataset}@{name}", f"{self.dataset}@{self.snapname}", size, chunk_size, self.prefix
-                )
+                ranges, records = self._changed_since(name, size, chunk_size)
+            except ReadCancelled:
+                raise
             except Exception as exc:  # whatever went wrong, a full read is always right
                 why = f"changes since {name} unknown: {exc}"
             else:
                 changed = sum(last - first + 1 for first, last in ranges)
-                self.read_mode = f"incremental since {name}: {changed} of {total} chunks changed ({records} ZFS records)"
+                self.read_mode = (f"incremental since {name}: {changed} of {total} chunks changed "
+                                  f"({records} {self.changes_unit})")
                 return ranges
         self.read_mode = f"full read: {why}"
         return None
+
+    def _changes_ssh(self) -> SSHHost | StoppableSSH:
+        """To ask the node what changed: it may read for long before it answers."""
+        return self.ssh if self.cancel is None else StoppableSSH(self.ssh, self.cancel)
 
     def drop_base(self) -> None:
         """Delete the previous base snapshot, once a newer backup is complete."""
@@ -469,7 +511,33 @@ class ZfsZvolSource(_ZfsSnapshots, VolumeSource):
             return
         name, guid = self.base
         if self._guid(name) == guid:  # never a snapshot that is not the one we kept
-            self.ssh.run(f"zfs destroy {shlex.quote(f'{self.dataset}@{name}')}")
+            self._destroy_base(name)
+
+
+class ZfsZvolSource(_ZfsSnapshots, IncrementalSource):
+    """A zvol, read from its snapshot. Incremental: see ``zfsdiff``."""
+
+    changes_unit = "ZFS records"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.dataset = f"{self.cfg['pool']}/{self.disk.volname}"
+        self.device = f"/dev/zvol/{self.dataset}" + ("" if self.live else f"@{self.snapname}")
+        self._restore_snapdev: str | None = None  # command that puts snapdev back
+        self._size: int | None = None
+
+    def _guid(self, snapshot: str) -> str:
+        """GUID of ``dataset@snapshot``, "" when it does not exist."""
+        snap = shlex.quote(f"{self.dataset}@{snapshot}")
+        return self.ssh.run(f"zfs get -Hp -o value guid {snap} 2>/dev/null || true").strip()
+
+    def _changed_since(self, name: str, size: int, chunk_size: int) -> tuple[list[tuple[int, int]], int]:
+        return changed_ranges(
+            self._changes_ssh(), f"{self.dataset}@{name}", f"{self.dataset}@{self.snapname}", size, chunk_size, self.prefix
+        )
+
+    def _destroy_base(self, name: str) -> None:
+        self.ssh.run(f"zfs destroy {shlex.quote(f'{self.dataset}@{name}')}")
 
     def prepare(self) -> None:
         if self.live:
@@ -584,11 +652,25 @@ class ZfsDatasetSource(_ZfsSnapshots, VolumeSource):
         return f".zfs/snapshot/{self.snapname}"
 
 
+def rbd_command(storage_id: str, cfg: dict) -> str:
+    """``rbd`` with the options to reach the Ceph cluster of a storage."""
+    cmd = "rbd"
+    if cfg.get("monhost"):  # external Ceph cluster: same options Proxmox uses
+        cmd += f" -m {shlex.quote(cfg['monhost'])}"
+        cmd += f" --keyring {shlex.quote(f'/etc/pve/priv/ceph/{storage_id}.keyring')}"
+        cmd += f" --id {shlex.quote(cfg.get('username', 'admin'))}"
+    return cmd
+
+
+def rbd_pool(cfg: dict) -> str:
+    """``pool`` or ``pool/namespace`` of a storage."""
+    pool, ns = cfg.get("pool", "rbd"), cfg.get("namespace")
+    return f"{pool}/{ns}" if ns else pool
+
+
 class RbdSource(VolumeSource):
     def _image(self) -> str:
-        pool = self.cfg.get("pool", "rbd")
-        ns = self.cfg.get("namespace")
-        return f"{pool}/{ns}/{self.disk.volname}" if ns else f"{pool}/{self.disk.volname}"
+        return f"{rbd_pool(self.cfg)}/{self.disk.volname}"
 
     def _spec(self) -> str:
         return self._image() if self.live else f"{self._image()}@{self.snapname}"
@@ -605,13 +687,7 @@ class RbdSource(VolumeSource):
         return [s["name"] for s in json.loads(out or "[]") if "name" in s]
 
     def _rbd(self) -> str:
-        cmd = "rbd"
-        if self.cfg.get("monhost"):  # external Ceph cluster: same options Proxmox uses
-            storeid = self.disk.storage
-            cmd += f" -m {shlex.quote(self.cfg['monhost'])}"
-            cmd += f" --keyring {shlex.quote(f'/etc/pve/priv/ceph/{storeid}.keyring')}"
-            cmd += f" --id {shlex.quote(self.cfg.get('username', 'admin'))}"
-        return cmd
+        return rbd_command(self.disk.storage, self.cfg)
 
     def size(self) -> int:
         out = self.ssh.run(f"{self._rbd()} info --format json {shlex.quote(self._spec())}")
@@ -624,19 +700,60 @@ class RbdSource(VolumeSource):
         return self._spec()
 
 
-class LvmThinSource(_LogicalVolume, _BlockDevice, VolumeSource):
+class LvmThinSource(_LogicalVolume, _BlockDevice, IncrementalSource):
+    """An LVM-thin volume, read from its snapshot. Incremental: see ``thindiff``.
+
+    A snapshot kept as a base takes space in the pool, and a full pool stops the writes
+    of every guest in it: none is kept when the pool is too full (``pool_problem``).
+    """
+
+    changes_unit = "ranges of blocks"
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.vg = self.cfg["vgname"]
-        # Name Proxmox (LvmThinPlugin) gives to volume snapshots.
-        self.snap_lv = f"snap_{self.disk.volname}_{self.snapname}"
+        self.snap_lv = self._snapshot_lv(self.snapname)
         self.lv = self.disk.volname if self.live else self.snap_lv
         self.device = f"/dev/{self.vg}/{self.lv}"
         self._activated = False
+        self._keep = False  # asked by the plan; decided by prepare()
+        self._prepared = False
+
+    def _snapshot_lv(self, name: str) -> str:
+        """Name Proxmox (LvmThinPlugin) gives to volume snapshots."""
+        return f"snap_{self.disk.volname}_{name}"
+
+    def plan_base(self, keep: bool) -> None:
+        self._keep = keep
+
+    @property
+    def may_hold_bases(self) -> bool:
+        return self._prepared or self.live  # not read by this backup: left alone
 
     def prepare(self) -> None:
         self._activate(self.lv, force=not self.live)
         self.ssh.run(_wait_for_device(self.device))
+        self._prepared = True
+        if not self._keep or self.live or not self.remote_hash:
+            return  # without remote_hash, a base would only take space
+        try:
+            why = pool_problem(self.ssh, self.vg, self.cfg.get("thinpool", ""))
+            guid = "" if why else self._guid(self.snapname)
+        except Exception as exc:  # the next backup reads everything: no reason to fail this one
+            why, guid = str(exc), ""
+        self.snapshot_guid, self.keeps_base = guid, bool(guid)
+        if not guid:
+            log.warning("%s (%s): its snapshot is not kept, the next backup reads the whole disk: %s",
+                        self.disk.key, self.disk.volid, why or "its LVM UUID is unknown")
+
+    def _guid(self, snapshot: str) -> str:
+        lv = shlex.quote(f"{self.vg}/{self._snapshot_lv(snapshot)}")
+        return self.ssh.run(f"lvs --noheadings -o lv_uuid {lv} 2>/dev/null || true").strip()
+
+    def _changed_since(self, name: str, size: int, chunk_size: int) -> tuple[list[tuple[int, int]], int]:
+        return thin_changed_ranges(
+            self._changes_ssh(), self.vg, self._snapshot_lv(name), self.snap_lv, size, chunk_size, self.prefix
+        )
 
     def take_snapshot(self) -> None:
         # A thin snapshot: no size, flagged "activation skip" like those of Proxmox
@@ -644,12 +761,18 @@ class LvmThinSource(_LogicalVolume, _BlockDevice, VolumeSource):
         self.ssh.run(f"lvcreate -s -n {shlex.quote(self.snap_lv)} {origin}")
 
     def drop_snapshot(self) -> None:
-        lv = shlex.quote(f"{self.vg}/{self.snap_lv}")
+        self.destroy_snapshot(self.snapname)
+
+    def destroy_snapshot(self, name: str) -> None:
+        lv = shlex.quote(f"{self.vg}/{self._snapshot_lv(name)}")
         self.ssh.run(_if_exists(f"lvs {lv}", f"lvremove -f {lv}"))
+
+    def _destroy_base(self, name: str) -> None:
+        self.ssh.run(f"lvremove -f {shlex.quote(f'{self.vg}/{self._snapshot_lv(name)}')}")
 
     def snapshots(self) -> list[str]:
         out = self.ssh.run(f"lvs --noheadings -o lv_name {shlex.quote(self.vg)}")
-        prefix = f"snap_{self.disk.volname}_"
+        prefix = self._snapshot_lv("")
         return [name[len(prefix):] for name in out.split() if name.startswith(prefix)]
 
     def cleanup(self) -> None:

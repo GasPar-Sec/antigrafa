@@ -156,7 +156,7 @@ def test_deleting_with_free_removes_only_the_chunks_no_other_backup_uses(repo, c
 
 
 def test_deleting_with_free_counts_first_in_a_dry_run(repo):
-    old, kept = _backup(repo, T0), _backup(repo, T0 + DAY)
+    old, _ = _backup(repo, T0), _backup(repo, T0 + DAY)
     before = _chunks(repo)
     deleted, freed = garbage.delete_and_free(repo, _listed(repo, old), by="t", dry_run=True)
     assert deleted is None and freed.candidates == 2 and freed.removed == 1 and freed.still_used == 1
@@ -592,7 +592,7 @@ def test_a_gc_job_in_the_configuration(tmp_path):
 
 
 @pytest.fixture
-def gc_config(config, repo_dir, tmp_path):
+def gc_config(config, repo_dir):
     """The command line's target with a deleted backup, and one left."""
     repo = Repository(TargetConfig(name="local", path=str(repo_dir)))
     repo.open()
@@ -602,7 +602,7 @@ def gc_config(config, repo_dir, tmp_path):
     return SimpleNamespace(path=config, repo=repo)
 
 
-def test_gc_dry_run(gc_config, capsys):
+def test_gc_dry_run_counts_what_it_would_remove_and_changes_nothing(gc_config, capsys):
     assert cli.main(["-c", gc_config.path, "gc", "--dry-run"]) == 0
     out = capsys.readouterr().out
     assert "Garbage collection on local: 1 chunk(s) would be removed" in out
@@ -610,7 +610,7 @@ def test_gc_dry_run(gc_config, capsys):
     assert "dry run: nothing changed" in out and len(_chunks(gc_config.repo)) == 3
 
 
-def test_gc(gc_config, capsys):
+def test_gc_removes_unused_chunks_and_unfinished_backups(gc_config, capsys):
     assert cli.main(["-c", gc_config.path, "gc", "--target", "local"]) == 0
     out = capsys.readouterr().out
     assert "Garbage collection on local: 1 chunk(s) removed" in out and "1 unfinished backup(s) removed" in out
@@ -642,14 +642,18 @@ def test_delete_with_gc_that_cannot_free_fails(gc_config, capsys):
     assert "Space on local not freed: no chunk removed, a backup left cannot be read" in capsys.readouterr().out
 
 
-def test_gc_waits_for_nobody(gc_config, tmp_path, caplog):
+def test_gc_waits_until_no_backup_runs(gc_config, tmp_path, quick_lock, caplog):
+    caplog.set_level(logging.INFO)
     lock = RunLock(tmp_path / "scheduler")
     assert lock.try_acquire({"by": "scheduler", "job": "nightly"})
+    timer = threading.Timer(0.3, lock.release)
+    timer.start()
     try:
-        assert cli.main(["-c", gc_config.path, "gc"]) == 1
+        assert cli.main(["-c", gc_config.path, "gc"]) == 0
     finally:
-        lock.release()
-    assert "job nightly (started by the scheduler) is running" in caplog.text and len(_chunks(gc_config.repo)) == 3
+        timer.join()
+    assert "waiting until no backup or restore runs (now: job nightly (started by the scheduler)" in caplog.text
+    assert len(_chunks(gc_config.repo)) < 3  # collected once the backup ended
 
 
 def test_gc_reports_a_backup_that_cannot_be_read(gc_config, capsys):
@@ -870,7 +874,7 @@ def test_gc_prints_how_long_it_took(gc_config, capsys):
                      out, re.MULTILINE)
 
 
-def test_a_gc_job_logs_how_long_it_took(gc_config, tmp_path, caplog):
+def test_a_gc_job_logs_how_long_it_took(gc_config, caplog):
     caplog.set_level(logging.INFO)
     with open(gc_config.path, "a") as f:
         f.write('[job.gc]\ntype = "gc"\nschedule = "0 3 * * 0"\n')

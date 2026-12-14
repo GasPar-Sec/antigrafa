@@ -1,6 +1,6 @@
 {% extends "antigrafa/base.html" %}
 {% comment %}
-The home page: the backups running now (each line leads to the Backup page), this machine,
+The home page: the backups running now (each line leads to the Jobs page), this machine,
 the recent results, the hosts of each source, and the disks with the space Antigrafa takes.
 {% endcomment %}
 {% block title %}Antigrafa{% endblock %}
@@ -53,7 +53,7 @@ function runningLine(r) {
   const where = r.kind === "restore" ? `${r.guest} from ${r.target}`
     : MAINTENANCE.includes(r.kind) ? `on ${r.target}` : `${r.source} → ${r.target}`;
   const what = `${kind} #${r.id} · ${r.job ? "job " + r.job + " · " : ""}${where}`
-    + `${r.state === "cancelling" ? " · cancelling" : ""}`;
+    + `${r.state === "cancelling" ? " · cancelling" : r.state === "waiting" ? " · waiting for its turn" : ""}`;
   link.append(el("div", what, "running-what"));
   const guests = r.kind === "restore" || MAINTENANCE.includes(r.kind) ? kind : `${r.guests_done}/${r.guests_total} guests`;
   if (r.progress) {
@@ -168,6 +168,13 @@ function spaceBar(d) {
   return bar;
 }
 
+// The space is measured once a day: it says how old the number is
+function measuredAgo(d) {
+  if (d.measuring) return ", measuring again…";
+  const hours = Math.floor(Math.max(...d.targets.map((t) => t.age || 0)) / 3600);
+  return hours ? `, ${hours} h ago` : "";
+}
+
 function showDisks(disks) {
   const box = $("disks");
   box.replaceChildren();
@@ -186,8 +193,8 @@ function showDisks(disks) {
     } else {
       // No destination on this disk (the system disk alone): no share of Antigrafa to give
       const share = !d.targets.length ? null
-        : d.antigrafa === null ? "Antigrafa: measuring…"
-        : `Antigrafa ${bytes(d.antigrafa)} (${percent(d.antigrafa, d.total)})`;
+        : d.antigrafa === null ? (d.measuring ? "Antigrafa: measuring…" : "Antigrafa: measured after the backup running")
+        : `Antigrafa ${bytes(d.antigrafa)} (${percent(d.antigrafa, d.total)})${measuredAgo(d)}`;
       const other = Math.max(0, d.used - (d.antigrafa || 0));
       const numbers = [share, `other ${bytes(other)}`, `free ${bytes(d.free)} / ${bytes(d.total)}`].filter(Boolean);
       line.append(spaceBar(d), el("div", numbers.join("  ·  "), "numbers"));
@@ -197,11 +204,11 @@ function showDisks(disks) {
   if (!disks.length) box.append(el("p", "No disk to show.", "muted"));
 }
 
-async function loadOverview() {
+async function loadOverview(measure) {
   clearTimeout(overviewTimer);
   let again = 60000;
   try {
-    const data = await call("{% url 'overview' %}");
+    const data = await call("{% url 'overview' %}" + (measure === true ? "?measure=1" : ""));
     showMachine(data.machine);
     showKpis(data);
     showSources(data.sources);
@@ -214,7 +221,7 @@ async function loadOverview() {
   overviewTimer = setTimeout(loadOverview, again);
 }
 
-$("load-overview").addEventListener("click", loadOverview);
+$("load-overview").addEventListener("click", () => loadOverview(true));
 loadRunning();
 loadOverview();
 </script>

@@ -145,5 +145,6 @@ EOF
   Check: antigrafa job list; journalctl -u antigrafa-scheduler -f
 EOF
 else
+    # shellcheck disable=SC2086  # a list: one argument per service
     echo "Services: $(systemctl is-active $SERVICES | paste -sd' ' -) ($SERVICES)"
 fi

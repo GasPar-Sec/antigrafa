@@ -136,10 +136,14 @@ class ProxmoxAPI:
     def storage(self, storage_id: str) -> dict:
         # The list, not GET /storage/<id>: that one requires Datastore.Allocate (the
         # right to change storages), the list only Datastore.Audit (read-only).
-        for entry in self.get("/storage") or []:
+        for entry in self.storages():
             if entry.get("storage") == storage_id:
                 return entry
         raise ProxmoxError(f"storage {storage_id}: not found, or not visible to the token (Datastore.Audit)")
+
+    def storages(self) -> list[dict]:
+        """The configuration of every storage the token sees (Datastore.Audit)."""
+        return list(self.get("/storage") or [])
 
     def nodes(self) -> list[dict]:
         """The nodes of the cluster: ``node``, ``status`` (online, offline...)."""

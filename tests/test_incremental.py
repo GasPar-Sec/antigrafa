@@ -145,6 +145,50 @@ def test_changed_command_and_input():
     )
 
 
+def test_changed_command_from_a_chunk():
+    cmd = changed_command("/dev/zvol/rpool/data/vm-1-disk-0@s", 4 * MiB, 32 * MiB, start=3)
+    assert cmd.endswith(f" {4 * MiB} {32 * MiB} /dev/zvol/rpool/data/vm-1-disk-0@s 3")
+
+
+@pytest.mark.parametrize("start", [1, 2, 3, 5])
+def test_the_changed_chunks_read_again_from_a_chunk_give_the_rest_of_the_disk(tmp_path, start):
+    # A new connection after a stream that collapsed: the records from chunk ``start``,
+    # numbered from there (what the reader parses with the reference from there on)
+    old, new = _versions()
+    image = tmp_path / "disk.img"
+    image.write_bytes(new)
+    reference = [_sha(c) for c in _chunks(old)]
+    ranges = [(1, 1), (3, 4)]
+    ns = _namespace(delta.CHANGED_SCRIPT)
+    whole, rest = io.BytesIO(), io.BytesIO()
+    ns["relay_changed"](ns["Device"](str(image), CHUNK), io.BytesIO(encode_changed(reference, ranges)), whole, CHUNK,
+                        len(new))
+    ns["relay_changed"](ns["Device"](str(image), CHUNK), io.BytesIO(encode_changed(reference, ranges)), rest, CHUNK,
+                        len(new), start)
+    whole.seek(0)
+    rest.seek(0)
+    everything = list(read_records(whole, reference))
+    assert list(read_records(rest, reference[start:])) == everything[start:]
+
+
+def test_the_changed_script_starts_from_a_chunk_on_a_real_interpreter(tmp_path):
+    old, new = _versions()
+    image = tmp_path / "disk.img"
+    image.write_bytes(new)
+    reference = [_sha(c) for c in _chunks(old)]
+    res = subprocess.run(
+        [sys.executable, "-c", delta.CHANGED_SCRIPT, str(CHUNK), str(len(new)), str(image), "4"],
+        input=encode_changed(reference, [(1, 1), (3, 4)]),
+        capture_output=True,
+        timeout=60,
+    )
+    assert res.returncode == 0, res.stderr
+    records = list(read_records(io.BytesIO(res.stdout), reference[4:]))
+    assert [d for d, _, _ in records] == [_sha(c) for c in _chunks(new)[4:]]
+    assert [r[1] for r in records][0] == _chunks(new)[4]  # chunk 4 changed: sent
+    assert records[1][1] is NOT_READ  # chunk 5: not even read
+
+
 def test_unread_chunks_do_not_count_for_the_read_throttle(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -221,7 +265,7 @@ def test_a_free_to_the_end_inside_the_volume():
     assert ranges == [[14, 15]]
 
 
-def test_nothing_changed():
+def test_a_stream_without_write_records_changes_nothing():
     assert _changed(_dump()) == ([], 0)
 
 
@@ -252,7 +296,7 @@ def test_an_output_it_does_not_understand_fails(lines, message):
         ns["changed_chunks"](lines, 4 * MiB, 64 * MiB)
 
 
-def test_zstream_is_required(monkeypatch):
+def test_zstream_or_zstreamdump_is_required(monkeypatch):
     ns = _namespace(zfsdiff.CHANGES_SCRIPT)
     monkeypatch.setattr(ns["shutil"], "which", lambda name: "/usr/sbin/zstreamdump" if name == "zstreamdump" else None)
     assert ns["dump_command"]() == ["zstreamdump", "-v"]  # before OpenZFS 2.0

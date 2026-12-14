@@ -199,7 +199,7 @@ def test_a_marker_that_does_not_say_this_machine_is_refused(tmp_path, content):
         repo.claim(ME)
 
 
-def test_an_unreadable_marker_is_refused(tmp_path, monkeypatch):
+def test_an_unreadable_marker_is_refused(tmp_path):
     repo = _repo(tmp_path / "nas")
     (repo.root / INSTANCE_FILE).mkdir()  # cannot be read as a file
     with pytest.raises(TargetOwned, match="cannot be read"):
@@ -226,7 +226,7 @@ def test_a_damaged_machine_id_is_an_error(tmp_path):
         operations.machine_id(_cfg(tmp_path))
 
 
-def test_a_machine_id_being_written_is_waited_for(tmp_path, monkeypatch):
+def test_a_machine_id_being_written_is_waited_for(tmp_path):
     (tmp_path / "sched").mkdir()
     path = tmp_path / "sched" / "machine-id"
     path.write_text("")  # created by another process, not written yet
@@ -258,14 +258,6 @@ def test_a_machine_id_that_cannot_be_made_is_an_error(tmp_path):
 # --------------------------------------------------------------------------- the commands
 
 
-@pytest.fixture
-def quick_lock(monkeypatch):
-    """The commands wait for the run lock checking every 50 ms, not 5 s."""
-    real = runlock.RunLock.acquire
-    monkeypatch.setattr(runlock.RunLock, "acquire", lambda self, info, stop, poll=5.0, on_wait=None:
-                        real(self, info, stop, 0.05, on_wait))
-
-
 def _held_for(directory, seconds):
     lock = runlock.RunLock(directory)
     assert lock.try_acquire({"by": "scheduler", "job": "nightly"})
@@ -287,6 +279,31 @@ def test_backup_to_a_folder_of_another_machine_writes_nothing(config, fake_runne
     _repo(repo_dir).claim(OTHER)
     assert cli.main(["-c", config, "backup", "--guest", "100"]) == 1
     assert "belongs to another Antigrafa machine" in caplog.text and fake_runner.last is None
+
+
+def test_a_backup_cancelled_in_the_queue_from_the_page_stops_the_command(config, fake_runner, tmp_path, quick_lock,
+                                                                         caplog):
+    caplog.set_level(logging.INFO)
+    holder = runlock.RunLock(tmp_path / "scheduler")
+    assert holder.try_acquire({"by": "scheduler", "job": "nightly"})
+
+    def cancel_it():
+        deadline = time.monotonic() + 10
+        while not runlock.RunQueue(tmp_path / "scheduler").entries() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        [entry] = runlock.RunQueue(tmp_path / "scheduler").entries()
+        runlock.RunQueue(tmp_path / "scheduler").cancel(entry["id"], by="carol")
+
+    canceller = threading.Thread(target=cancel_it)
+    canceller.start()
+    try:
+        assert cli.main(["-c", config, "backup", "--guest", "100"]) == 1
+    finally:
+        canceller.join(10)
+        holder.release()
+    assert "cancelled from the web page before it started (by carol)" in caplog.text
+    assert fake_runner.last is None  # nothing backed up
+    assert runlock.RunQueue(tmp_path / "scheduler").entries() == []
 
 
 def test_restore_waits_for_the_run_lock(config, tmp_path, quick_lock, caplog):

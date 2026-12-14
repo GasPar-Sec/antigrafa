@@ -176,8 +176,8 @@ def latest_warnings(backups: list[Backup], chosen: list[Backup]) -> list[str]:
 
 def next_read(deleted: Backup, older: Backup) -> str:
     """What the next backup of a guest reads when it starts from ``older`` instead of
-    ``deleted``: an incremental ZFS disk is read whole once (the base snapshot of ``older``
-    is gone from the node); a container backed up file by file reads only the files
+    ``deleted``: an incremental disk (ZFS, LVM-thin) is read whole once (the base snapshot
+    of ``older`` is gone from the node); a container backed up file by file reads only the files
     changed since ``older``; any other disk is read whole every time anyway."""
     def disks(backup: Backup) -> list[dict]:
         return [d for d in backup.manifest.get("disks") or [] if isinstance(d, dict)]

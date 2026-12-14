@@ -1,9 +1,10 @@
 """What the overview at the top of the web page shows: this machine and its disks.
 
 Nothing here depends on Django. The space Antigrafa takes on a destination is the size
-of its directory: walking every chunk takes from a second to minutes (NFS), so it is
-measured in the background and kept for a while (``SizeCache``); the page shows
-"measuring" until the first measure ends.
+of its directory, and adding up every chunk keeps a hard disk busy for minutes. So it is
+measured in the background, most of the time at rest, once a day and never while a backup
+runs (``SizeCache``); the last measure is kept in a file, across restarts. The page says how
+old it is, and its Reload button asks for a new one.
 """
 
 from __future__ import annotations
@@ -16,14 +17,19 @@ import socket
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from . import __version__
 from .index import MANIFEST_NAME
+from .runlock import read_json, write_json
 
 log = logging.getLogger(__name__)
 
-SIZE_MAX_AGE = 600.0  # seconds a measure of a destination stays valid
+SIZE_MAX_AGE = 24 * 3600.0  # seconds a measure of a destination stays valid
+SIZES_FILE = "target-sizes.json"  # in the scheduler's directory: the last measures
+WORK = 0.05  # seconds of reading between two rests
+REST = 4  # times longer at rest than reading: the disk stays free for the others
 
 
 def machine_info() -> dict:
@@ -85,12 +91,18 @@ def disk_usage(path: str) -> dict:
     return {"total": usage.total, "used": usage.used, "free": usage.free, "device": os.stat(path).st_dev}
 
 
-def directory_size(path: str | os.PathLike) -> tuple[int, int]:
+class _Stopped(Exception):
+    """The measure is no longer wanted."""
+
+
+def directory_size(path: str | os.PathLike, rest: Callable[[], None] = lambda: None) -> tuple[int, int]:
     """Bytes the files under ``path`` take on disk, and the number of complete backups
-    (manifests) among them. Files that vanish meanwhile (a backup running) are skipped."""
+    (manifests) among them. Files that vanish meanwhile (a backup running) are skipped.
+    ``rest()``: called between two folders."""
     total = backups = 0
     pending = [Path(path)]
     while pending:
+        rest()
         try:
             entries = os.scandir(pending.pop())
         except OSError:
@@ -114,21 +126,56 @@ def directory_size(path: str | os.PathLike) -> tuple[int, int]:
 class SizeCache:
     """Sizes of directories, measured in the background, each at most every ``max_age``."""
 
-    def __init__(self, max_age: float = SIZE_MAX_AGE, measure=directory_size, clock=time.monotonic) -> None:
+    def __init__(self, max_age: float = SIZE_MAX_AGE, measure=None, clock=time.monotonic) -> None:
         self.max_age = max_age
-        self._measure = measure
+        self._measure = measure if measure is not None else self._measure_gently
+        self._file: Path | None = None  # where the measures are kept (``keep_in``)
+        self._stop = threading.Event()
         self._clock = clock
         self._lock = threading.Lock()
         self._sizes: dict[str, tuple[int, int, float]] = {}  # path -> bytes, backups, when
         self._running: dict[str, threading.Thread] = {}
 
-    def get(self, path: str) -> dict:
+    def keep_in(self, file: Path) -> None:
+        """Read the measures kept in ``file``, the first time, and write the next ones there."""
+        with self._lock:
+            if self._file is not None:
+                return
+            self._file = Path(file)
+            data = read_json(self._file)
+            for path, kept in (data or {}).items():
+                try:
+                    age = max(0.0, time.time() - float(kept["at"]))
+                    self._sizes.setdefault(path, (int(kept["bytes"]), int(kept["backups"]), self._clock() - age))
+                except (TypeError, KeyError, ValueError):
+                    continue
+
+    def stop(self) -> None:
+        """End the measures in progress."""
+        self._stop.set()
+
+    def _measure_gently(self, path: str) -> tuple[int, int]:
+        since = time.monotonic()
+
+        def rest() -> None:
+            nonlocal since
+            worked = time.monotonic() - since
+            if worked >= WORK:
+                self._stop.wait(REST * worked)
+                since = time.monotonic()
+            if self._stop.is_set():
+                raise _Stopped
+
+        return directory_size(path, rest)
+
+    def get(self, path: str, busy: bool = False, again: bool = False) -> dict:
         """The last measure of ``path`` (``bytes`` and ``backups`` None until the first one
-        ends); starts a new one when there is none or it is too old."""
+        ends); starts a new one when there is none, it is too old, or ``again``, but not
+        while the disk is ``busy`` with a backup."""
         with self._lock:
             known = self._sizes.get(path)
-            stale = known is None or self._clock() - known[2] > self.max_age
-            if stale and path not in self._running:
+            stale = known is None or again or self._clock() - known[2] > self.max_age
+            if stale and not busy and path not in self._running:
                 thread = threading.Thread(target=self._run, args=(path,), name="measure-target", daemon=True)
                 self._running[path] = thread
                 thread.start()
@@ -147,6 +194,10 @@ class SizeCache:
     def _run(self, path: str) -> None:
         try:
             size, backups = self._measure(path)
+        except _Stopped:
+            with self._lock:
+                self._running.pop(path, None)
+            return
         except Exception as exc:  # never kills the page: the next call tries again
             log.warning("size of %s: %s", path, exc)
             with self._lock:
@@ -155,3 +206,15 @@ class SizeCache:
         with self._lock:
             self._sizes[path] = (size, backups, self._clock())
             self._running.pop(path, None)
+            self._write()
+
+    def _write(self) -> None:
+        if self._file is None:
+            return
+        now, wall = self._clock(), time.time()
+        try:
+            self._file.parent.mkdir(parents=True, exist_ok=True)
+            write_json(self._file, {p: {"bytes": size, "backups": backups, "at": wall - (now - when)}
+                                    for p, (size, backups, when) in self._sizes.items()})
+        except OSError as exc:
+            log.warning("the space used is not kept: %s", exc)

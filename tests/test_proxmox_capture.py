@@ -62,7 +62,7 @@ def test_passthrough_disk_is_rejected():
         guest_disks("qemu", {"scsi0": "/dev/disk/by-id/ata-XYZ,size=1T"})
 
 
-def test_source_selection():
+def test_each_storage_type_gets_its_reader():
     ssh = FakeSSH()
     zfs = {"type": "zfspool", "pool": "rpool/data"}
     assert isinstance(make_source(ssh, zfs, Disk("scsi0", "local-zfs:vm-100-disk-0"), "s"), ZfsZvolSource)
@@ -123,7 +123,7 @@ def test_lvmthin_activates_proxmox_snapshot_volume():
     assert ssh.commands[-1] == "lvchange -an pve/snap_vm-100-disk-0_s1"
 
 
-def test_low_priority_prefix(monkeypatch):
+def test_reads_run_at_low_io_and_cpu_priority():
     streamed = []
 
     class SSH(FakeSSH):
@@ -191,7 +191,7 @@ def test_hashed_stream_pipes_the_read_through_the_script():
     assert argv[-1] == src.stream_command()
 
 
-def test_hashed_stream_disabled():
+def test_no_hashed_stream_without_remote_hash():
     ssh = StreamingSSH()
     src = make_source(ssh, {"type": "rbd", "pool": "vms"}, Disk("scsi0", "ceph:vm-1-disk-0"), "s")
     assert src.open_hashed_stream([b"a" * 32], 4096) is None  # remote_hash off by default here
@@ -279,7 +279,7 @@ def test_stop_command_escapes_regular_expression_characters():
     [("32G", 32 * 1024**3), ("528K", 528 * 1024), ("4M", 4 * 1024**2), ("1.5T", int(1.5 * 1024**4)),
      ("4096", 4096), (" 8G ", 8 * 1024**3), ("", None), ("big", None), ("8 G", None)],
 )
-def test_parse_size(value, size):
+def test_proxmox_sizes_are_parsed_to_bytes(value, size):
     assert parse_size(value) == size
 
 
@@ -342,7 +342,7 @@ def _zvol(ssh):
     return ZfsZvolSource(ssh, {"type": "zfspool", "pool": "rpool/data"}, Disk("scsi0", "local-zfs:vm-100-disk-0"), "antigrafa_1")
 
 
-def test_zfs_storage_snapshot():
+def test_zfs_storage_snapshots_are_taken_and_dropped_once():
     ssh = FakeSSH({"zfs list -H -o name -t snapshot -d 1": "rpool/data/vm-100-disk-0@antigrafa_0\nrpool/data/vm-100-disk-0@daily\n"})
     for src in (_zvol(ssh), ZfsDatasetSource(ssh, {"type": "zfspool", "pool": "rpool/data"},
                                              Disk("rootfs", "local-zfs:vm-100-disk-0"), "antigrafa_1")):
@@ -511,14 +511,24 @@ def test_hashed_read_reopens_with_the_rest_of_the_reference():
     assert argv[-1] == "dd if=/dev/zvol/rpool/data/vm-100-disk-0@snap1 bs=4M iflag=direct,skip_bytes skip=2097152 status=none"
 
 
-def test_reads_that_cannot_start_mid_way_are_not_reopened(monkeypatch):
+def test_an_incremental_zvol_read_starts_again_from_the_chunk_it_stopped_at(monkeypatch):
+    from antigrafa.delta import changed_command, encode_changed
+
     ssh = StreamingSSH({"zfs get -Hp -o value volsize": f"{4 * MiB}\n"})
     zvol = make_source(ssh, ZFS, Disk("scsi0", "local-zfs:vm-100-disk-0"), "snap1", remote_hash=True)
     monkeypatch.setattr(zvol, "_changes", lambda reference, chunk_size: [(1, 2)])
-    zvol.open_hashed_stream([b"a" * 32] * 4, MiB)  # incremental: only the changed chunks
-    assert zvol.reopener(MiB) is None
+    reference = [b"a" * 32] * 4
+    zvol.open_hashed_stream(reference, MiB)  # incremental: only the changed chunks
+    zvol.reopener(MiB)(2)
+    command, sent = ssh.streamed
+    # The same changed chunks, the same reference, from chunk 2 on
+    assert command == changed_command("/dev/zvol/rpool/data/vm-100-disk-0@snap1", MiB, 4 * MiB, zvol.prefix, 2)
+    assert sent == encode_changed(reference, [(1, 2)])
 
-    rbd = make_source(ssh, {"type": "rbd", "pool": "vms"}, Disk("scsi0", "ceph:vm-1-disk-0"), "s")
+
+def test_reads_that_cannot_start_mid_way_are_not_reopened():
+    ssh = StreamingSSH({"zfs get -Hp -o value volsize": f"{4 * MiB}\n"})
+    rbd =make_source(ssh, {"type": "rbd", "pool": "vms"}, Disk("scsi0", "ceph:vm-1-disk-0"), "s")
     rbd.open_stream()  # rbd export: no offset
     assert rbd.reopener(MiB) is None
 

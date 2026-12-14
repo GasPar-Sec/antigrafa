@@ -60,7 +60,7 @@ def api(view):
     return wrapper
 
 
-RUN_KINDS = ("backup", "restore", "prune", "gc", "delete")
+RUN_KINDS = ("backup", "restore", "prune", "gc", "delete", "snapshots")
 
 
 def _page(request: HttpRequest, page: str):
@@ -80,8 +80,9 @@ def home(request: HttpRequest):
 
 @login_required
 @require_GET
-def backup_page(request: HttpRequest):
-    return _page(request, "backup")
+def jobs_page(request: HttpRequest):
+    """The Jobs page: start a backup, run a job now (backup, prune, gc), follow what runs."""
+    return _page(request, "jobs")
 
 
 @login_required
@@ -98,18 +99,26 @@ def manage_page(request: HttpRequest):
     return _page(request, "manage")
 
 
+@login_required
+@require_GET
+def snapshots_page(request: HttpRequest):
+    """The Snapshots page: those Antigrafa keeps on the nodes, to delete what is left over, or
+    all of this server's before it is retired."""
+    return _page(request, "snapshots")
+
+
 @require_GET
 @api
 def status(request: HttpRequest):
     """The list of runs, and the details of one: ``?run=<id>`` or the most recent one.
 
     ``?kind=`` keeps the runs of those kinds only, comma-separated (each page shows its own:
-    the Backup page its backups and the prune and gc jobs); "active" is the running run,
-    whatever its kind: only one runs at a time.
+    the Jobs page its backups and the prune and gc jobs); "active" is the newest run
+    going on or waiting, whatever its kind (several may: the list has them all).
     """
     manager = get_manager()
     data = manager.status()
-    data["active"] = next((r for r in data["runs"] if r["state"] in ("running", "cancelling")), None)
+    data["active"] = next((r for r in data["runs"] if r["state"] in ("waiting", "running", "cancelling")), None)
     kinds = [k for k in (request.GET.get("kind") or "").split(",") if k]
     if kinds:
         unknown = [k for k in kinds if k not in RUN_KINDS]
@@ -135,6 +144,8 @@ def running(request: HttpRequest):
 @api
 def overview(request: HttpRequest):
     """This machine, the recent backups, the hosts of each source and the disks."""
+    if request.GET.get("measure"):  # the Reload button
+        return JsonResponse(get_manager().overview(measure=True))
     return JsonResponse(get_manager().overview())
 
 
@@ -246,6 +257,31 @@ def delete(request: HttpRequest):
     return JsonResponse(result, status=202 if "run" in result else 200)
 
 
+@require_GET
+@api
+def snapshots(request: HttpRequest):
+    """The Antigrafa snapshots on the nodes of ``?source=``, this server's and the others'."""
+    return JsonResponse(get_manager().snapshots(request.GET.get("source") or None))
+
+
+@require_POST
+@api
+def delete_snapshots(request: HttpRequest):
+    """Delete ``snapshots`` (their ``key`` in the list), or with ``all`` every one of this server
+    on the source; followed like a backup."""
+    body = _json(request)
+    if not isinstance(body.get("all", False), bool):
+        raise ConfigError("all must be true or false")
+    keys = body.get("snapshots", [])
+    if not isinstance(keys, list) or not all(
+        isinstance(k, list) and len(k) == 3 and all(isinstance(v, str) for v in k) for k in keys
+    ):
+        raise ConfigError("snapshots must be a list of snapshot keys")
+    run = get_manager().delete_snapshots(_text(body.get("source")), keys, every=body.get("all", False),
+                                         user=request.user.get_username())
+    return JsonResponse({"run": run.id}, status=202)
+
+
 @require_POST
 @api
 def gc(request: HttpRequest):
@@ -281,6 +317,36 @@ def cancel(request: HttpRequest, run_id: int):
     if not get_manager().cancel(run_id, request.user.get_username()):
         return JsonResponse({"error": "this run is not running"}, status=409)
     return JsonResponse({"run": run_id, "state": "cancelling"})
+
+
+@require_GET
+@api
+def queue(request: HttpRequest):
+    """The runs that wait for their turn, first to start first (the page, the scheduler,
+    the command line)."""
+    return JsonResponse({"queue": get_manager().queue()})
+
+
+@require_POST
+@api
+def queue_move(request: HttpRequest, entry_id: str):
+    """Move a waiting run one place: ``{"direction": "up" | "down"}``."""
+    direction = _json(request).get("direction")
+    if direction not in ("up", "down"):
+        raise ConfigError('direction must be "up" or "down"')
+    if not get_manager().move_queued(entry_id, -1 if direction == "up" else 1, request.user.get_username()):
+        return JsonResponse({"error": "this run no longer waits, or is already at that end of the queue"},
+                            status=409)
+    return JsonResponse({"queue": get_manager().queue()})
+
+
+@require_POST
+@api
+def queue_cancel(request: HttpRequest, entry_id: str):
+    """Cancel a waiting run before it starts."""
+    if not get_manager().cancel_queued(entry_id, request.user.get_username()):
+        return JsonResponse({"error": "this run no longer waits"}, status=409)
+    return JsonResponse({"queue": get_manager().queue()})
 
 
 @require_GET

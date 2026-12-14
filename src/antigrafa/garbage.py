@@ -13,7 +13,8 @@ folder (one folder per machine, see ``antigrafa.targets``), so there is no grace
    (a manifest, an index, a catalog) stops the collection before the first removal:
    the chunks it uses are unknown.
 3. Sweep: every chunk not marked is removed, and the temporary files of interrupted
-   writes. A dry run only counts them.
+   writes. A dry run only counts them. A chunk in quarantine goes once no backup uses it,
+   or once a backup stored it again.
 
 ``delete_and_free`` frees the space of a deletion at once (``antigrafa delete --gc``, the
 box of the web page): only the chunks of the backups deleted are candidates, read before
@@ -57,6 +58,8 @@ class GcResult:
     chunks: int = 0  # chunks in the store before
     removed: int = 0  # chunks removed (or that would be, dry run)
     removed_bytes: int = 0
+    quarantined: int = 0  # chunks in quarantine removed: unused, or stored again since
+    quarantined_bytes: int = 0
     temporary: int = 0  # temporary files of interrupted writes removed
     unfinished: list[str] = field(default_factory=list)  # backup directories without a manifest
     failed: int = 0  # chunks that could not be removed
@@ -154,7 +157,7 @@ def collect(repo: Repository, dry_run: bool = False, cancel: threading.Event | N
     result = GcResult(repo.cfg.name)
     unfinished = unfinished_backups(repo)
     result.unfinished = ["/".join(p.relative_to(repo.root).parts) for p in unfinished]
-    folders = sorted(p for p in repo.store.chunk_dir.iterdir() if p.is_dir())
+    folders = sorted(p for p in repo.store.chunk_dir.iterdir() if p.is_dir() and p != repo.store.bad_dir)
     result.folders = len(folders)
     sweep = f"{repo.cfg.name}: chunk folders swept"
     if progress is not None:  # announced: the overall percentage spans both phases
@@ -200,6 +203,7 @@ def _clean_and_sweep(repo: Repository, folders: list[Path], marked: set[bytes], 
                 return
             if task is not None:
                 task.advance(1)
+        _sweep_quarantine(repo, marked, result, dry_run)
     finally:
         if task is not None:
             task.close()
@@ -241,6 +245,24 @@ def _sweep(repo: Repository, folder: Path, marked: set[bytes], result: GcResult,
     return True
 
 
+def _sweep_quarantine(repo: Repository, marked: set[bytes], result: GcResult, dry_run: bool) -> None:
+    for digest, path in sorted(repo.store.quarantined().items()):
+        if digest in marked and not repo.store.has(digest):
+            continue  # still needed: the next backup asks its source for it
+        try:
+            size = path.stat().st_size
+            if not dry_run:
+                path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            result.failed += 1
+            log.error("%s: %s not removed: %s", repo.cfg.name, path.name, exc)
+            continue
+        result.quarantined += 1
+        result.quarantined_bytes += size
+
+
 def _remove_empty_chunk_folders(repo: Repository) -> None:
     for folder in repo.store.chunk_dir.iterdir():
         if folder.is_dir():
@@ -258,6 +280,8 @@ def report_line(result: GcResult, dry_run: bool = False) -> str:
             f"({human_bytes(result.removed_bytes)}), {result.kept} kept for {result.backups} backup(s)")
     if result.unfinished:
         line += f"; {len(result.unfinished)} unfinished backup(s) {verb}"
+    if result.quarantined:
+        line += f"; {result.quarantined} chunk(s) in quarantine {verb} ({human_bytes(result.quarantined_bytes)})"
     if result.temporary:
         line += f"; {result.temporary} temporary file(s) {verb}"
     if result.failed:

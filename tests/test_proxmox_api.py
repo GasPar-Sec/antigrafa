@@ -104,12 +104,12 @@ def test_guests_skips_templates_and_sorts(server, api):
     assert _query(fake.requests[0]) == {"type": ["vm"]}
 
 
-def test_guests_empty_cluster(server, api):
+def test_an_empty_cluster_has_no_guest(server, api):
     server(None)
     assert api.guests() == []
 
 
-def test_guest_label():
+def test_a_guest_label_gives_its_kind_id_and_name():
     assert Guest("100", "vm", "web", "pve1", "running").label == "VM 100 (web)"
     assert Guest("200", "ct", "dns", "pve1", "running").label == "CT 200 (dns)"
 
@@ -149,7 +149,7 @@ def test_create_snapshot_container_has_no_vmstate(server, api):
     assert fake.requests[0].full_url.endswith("/nodes/pve1/lxc/200/snapshot")
 
 
-def test_delete_snapshot(server, api):
+def test_a_snapshot_is_deleted_by_its_quoted_name(server, api):
     g = Guest("100", "vm", "web", "pve1", "running")
     fake = server("UPID:x", {"status": "stopped", "exitstatus": "OK"})
     api.delete_snapshot(g, "antigrafa 1")
@@ -164,7 +164,7 @@ def test_delete_with_params_uses_query_string(server, api):
     assert fake.requests[0].data is None
 
 
-def test_storage(server, api):
+def test_a_storage_is_read_from_the_storage_list(server, api):
     # Read from the list: GET /storage/<id> would need Datastore.Allocate
     fake = server([{"storage": "local", "type": "dir"}, {"storage": "local-zfs", "type": "zfspool", "pool": "rpool/data"}])
     assert api.storage("local-zfs")["type"] == "zfspool"
@@ -181,7 +181,7 @@ def test_nodes_and_their_storages(server, api):
     assert api.node_storages("pve1", "images") == []  # nothing visible
 
 
-def test_storage_not_visible(server, api):
+def test_a_storage_the_token_cannot_see_is_a_clear_error(server, api):
     server([{"storage": "local", "type": "dir"}])
     with pytest.raises(ProxmoxError, match="storage ceph: not found, or not visible to the token"):
         api.storage("ceph")
@@ -190,7 +190,7 @@ def test_storage_not_visible(server, api):
         api.storage("ceph")
 
 
-def test_permissions(server, api):
+def test_permissions_are_the_rights_on_a_path(server, api):
     fake = server({"/vms/100": {"VM.Audit": 1, "VM.Snapshot": 0}})
     assert api.permissions("/vms/100") == {"VM.Audit", "VM.Snapshot"}
     assert fake.requests[0].full_url.split("?")[0].endswith("/access/permissions")
@@ -207,13 +207,13 @@ def test_rejected_token_says_so(server, api):
         api.guests()
 
 
-def test_failed_task_raises(server, api):
+def test_a_failed_task_is_an_error_with_its_exit_status(server, api):
     server({"status": "stopped", "exitstatus": "snapshot feature is not available"})
     with pytest.raises(ProxmoxError, match="not available"):
         api.wait_task("pve1", "UPID:x")
 
 
-def test_task_timeout(server, api):
+def test_a_task_that_takes_too_long_times_out(server, api):
     server({"status": "running"})
     with pytest.raises(ProxmoxError, match="timed out"):
         api.wait_task("pve1", "UPID:x", timeout=-1)
@@ -226,7 +226,7 @@ def test_http_error_includes_detail(server, api):
         api.get("/cluster/resources")
 
 
-def test_network_error(server, api):
+def test_a_network_error_names_the_request(server, api):
     server(urllib.error.URLError("connection refused"))
     with pytest.raises(ProxmoxError, match="GET /version: connection refused"):
         api.get("/version")

@@ -24,6 +24,7 @@ from cryptography.x509.oid import NameOID
 from antigrafa import cli
 from antigrafa.config import Config, ConfigError, InstanceConfig, Tuning, WebConfig
 from antigrafa.platforms.base import AccessDenied, Guest, PlatformError
+from antigrafa.runlock import locks_dir
 from antigrafa.targets import Repository, TargetConfig
 from antigrafa.web import certs, files, manager as manager_module, server, settings as web_settings, views
 from antigrafa.web.manager import BackupManager, Busy
@@ -168,7 +169,7 @@ def test_invalid_certificate_and_no_host_name(tmp_path):
 # --------------------------------------------------------------------------- settings
 
 
-def test_local_names(monkeypatch):
+def test_the_certificate_names_are_those_of_this_machine(monkeypatch):
     monkeypatch.setattr(socket, "gethostname", lambda: "Backup")
     monkeypatch.setattr(socket, "getfqdn", lambda host: "backup.lab")
     monkeypatch.setattr(socket, "gethostbyname_ex", lambda host: ("backup", [], ["10.0.0.5", "127.0.0.1"]))
@@ -255,6 +256,7 @@ def lab(tmp_path, monkeypatch):
     )
     opened = []
     monkeypatch.setattr(manager_module, "open_platform", lambda c, name: opened.append(name) or platform)
+    monkeypatch.setattr(manager_module, "LOCK_POLL", 0.05)  # a waiting run tries again every 50 ms, not 2 s
     m = BackupManager("antigrafa.toml", load=lambda path: cfg)
     yield SimpleNamespace(manager=m, platform=platform, gate=gate, cfg=cfg, opened=opened)
     gate.go.set()
@@ -284,13 +286,21 @@ def test_manager_runs_a_backup_and_reports_it(lab, caplog):
     assert details["user"] == "alice" and details["source"] == "lab" and details["target"] == "local"
     assert "1/disk0" in [t["name"] for t in details["progress"]["tasks"]]  # held: still being read
 
-    with pytest.raises(Busy):
-        m.start(source="lab", target=None, every=True, user="bob")
+    # One run slot (max_parallel_jobs = 1): a second backup is accepted, and waits for it
+    second = m.start(source="lab", target=None, every=True, user="bob")
+    assert second.state == "waiting" and second.details()["progress"] is None
+    assert second.details()["waiting"] == ("for a free run slot (1 at once, [tuning] max_parallel_jobs): "
+                                           "backup #1 of the web interface")
+    assert [r["state"] for r in m.status()["runs"]] == ["waiting", "running"]
 
     _wait(lambda: len(run.results) == 1)  # the container ends while the VM is held
     lab.gate.go.set()
     _wait(lambda: not run.active)
     assert run.state == "ok"
+    _wait(lambda: not second.active)  # then the second one ran
+    assert second.state == "ok" and second.details()["waiting"] == ""
+    assert any("waits for a free run slot" in line for line in second.logs)
+    assert not any("waits for a free run slot" in line for line in run.logs)  # each run its own log
     details = run.details()
     assert details["progress"] is None
     # In the order the guests ended: the small container first
@@ -326,7 +336,7 @@ def test_manager_selection_exclusion_and_errors(lab):
     assert not m.status()["busy"]  # a refused start never blocks the next one
 
 
-def test_manager_cancel(lab, caplog):
+def test_a_running_backup_is_cancelled_once_by_its_id(lab):
     m = lab.manager
     run = m.start(source="lab", target=None, guests=["1"], user="alice")
     lab.gate.reading.wait(10)
@@ -377,12 +387,37 @@ def test_manager_log_paging_survives_the_line_limit(monkeypatch):
 
 
 def test_manager_log_ignores_the_web_server_itself(lab):
+    from antigrafa import logscope
+
     run = manager_module.Run(1, "alice", "lab", "local", [])
-    lab.manager.current = run
-    logging.getLogger("antigrafa.jobs").warning("engine")
-    logging.getLogger("antigrafa.web.views").warning("web")
-    lab.manager.current = None
+    lab.manager._runs.appendleft(run)
+    with logscope.within(run.uid):
+        logging.getLogger("antigrafa.jobs").warning("engine")
+        logging.getLogger("antigrafa.web.views").warning("web")
+    logging.getLogger("antigrafa.jobs").warning("no-run")  # a line of no run goes in no run's log
     assert [line.split()[-1] for line in run.logs] == ["engine"]
+
+
+def test_each_run_of_the_page_logs_its_own_lines_also_from_the_threads_it_starts(lab):
+    from antigrafa import logscope
+
+    m = lab.manager
+    first, second = (manager_module.Run(n, "alice", "lab", "local", []) for n in (1, 2))
+    m._runs.extendleft([first, second])
+
+    def work(name):
+        logging.getLogger("antigrafa.jobs").warning("line of %s", name)
+
+    for run in (first, second):
+        with logscope.within(run.uid), logscope.Pool(2) as pool:
+            list(pool.map(work, [run.uid] * 3))
+        thread = None
+        with logscope.within(run.uid):
+            thread = logscope.thread(work, args=(run.uid,))
+        thread.start()
+        thread.join()
+    for run in (first, second):
+        assert [line.split()[-1] for line in run.logs] == [run.uid] * 4
 
 
 def test_manager_guests_checks_rights_when_nothing_is_visible(lab):
@@ -392,7 +427,7 @@ def test_manager_guests_checks_rights_when_nothing_is_visible(lab):
         lab.manager.guests("lab")
 
 
-def test_manager_refuses_to_start_while_the_scheduler_runs(lab, monkeypatch):
+def test_manager_waits_for_the_scheduler_to_free_a_run_slot(lab):
     from antigrafa.runlock import RunLock
 
     m = lab.manager
@@ -401,14 +436,20 @@ def test_manager_refuses_to_start_while_the_scheduler_runs(lab, monkeypatch):
     try:
         status = m.status()
         assert status["busy"] and status["external"]["label"] == "job nightly (started by the scheduler)"
-        with pytest.raises(Busy, match="job nightly \\(started by the scheduler\\) is running: wait for it to end"):
-            m.start(source="lab", target=None, every=True, user="alice")
-        with pytest.raises(Busy, match="job nightly"):
+        with pytest.raises(ConfigError, match="no backup x"):  # checked at once, even when it would wait
             m.start_restore(target=None, backup="x", user="alice")
-        assert not m._busy  # refused: nothing claimed here
+        run = m.start(source="lab", target=None, every=True, user="alice")
+        assert run.state == "waiting" and run.lock is None
+        assert run.details()["waiting"] == ("for a free run slot (1 at once, [tuning] max_parallel_jobs): "
+                                            "job nightly (started by the scheduler)")
+        time.sleep(0.2)
+        assert run.state == "waiting" and run.results == []  # nothing done while it waits
     finally:
         scheduler.release()
-    assert m.status() == {"busy": False, "runs": [], "external": None}
+    lab.gate.go.set()
+    _wait(lambda: not run.active)
+    assert run.state == "ok" and len(run.results) == 2
+    assert m.status()["busy"] is False and m.status()["external"] is None
 
 
 def test_manager_holds_the_run_lock_while_it_runs(lab):
@@ -451,14 +492,172 @@ def test_manager_runs_a_job_now_and_records_it(lab):
     assert run.job == "nightly" and run.summary()["job"] == "nightly" and [g.id for g in run.guests] == ["2"]
     _wait(lambda: not run.active)
     state = sched.read_job_state(lab.cfg.scheduler.directory, "nightly")
-    assert state["last_start"] == run.started.isoformat()
+    assert state["last_start"] >= run.started.isoformat()  # when its turn came
     assert state["last"]["state"] == "ok" and state["last"]["by"] == "web" and state["last"]["user"] == "alice"
     assert lab.manager.jobs()["jobs"][0]["last"]["guests_ok"] == 1
     with pytest.raises(ConfigError, match="unknown job nope"):
         lab.manager.start_job("nope")
 
 
-def test_a_job_run_from_the_page_applies_its_retention_after(lab, tmp_path):
+def test_manager_waiting_runs_start_in_the_order_they_were_started(lab, monkeypatch):
+    from antigrafa.runlock import RunLock
+
+    m = lab.manager
+    monkeypatch.setattr(manager_module, "LOCK_POLL", 30)  # woken when a slot is freed, not by the poll
+    order = []
+    execute = m._execute
+    monkeypatch.setattr(m, "_execute", lambda run, *more: order.append(run.id) or execute(run, *more))
+    scheduler = RunLock(lab.cfg.scheduler.directory)
+    assert scheduler.try_acquire({"by": "scheduler", "job": "nightly", "what": "backup"})
+    try:
+        first, second, dropped = (m.start(source="lab", target=None, guests=["2"], user=u) for u in "abc")
+        assert [r.state for r in (first, second, dropped)] == ["waiting"] * 3
+        assert second.details()["waiting"] == \
+            f"in the queue, 1 run before it (next: backup #{first.id} of the web interface)"
+        assert m.cancel(dropped.id, "c")
+        _wait(lambda: dropped.state == "cancelled")
+    finally:
+        scheduler.release()
+    # A slot freed: the oldest waiting run takes it, not the one started at that moment
+    last = m.start(source="lab", target=None, guests=["2"], user="d")
+    for run in (first, second, last):
+        _wait(lambda: not run.active)
+        assert run.state == "ok"
+    assert order == [first.id, second.id, last.id]
+
+
+def test_manager_waits_after_an_older_run_of_this_process_started_elsewhere(lab):
+    """A run queued by ``RunLock.acquire`` in the same process (not one of the page's runs)."""
+    from antigrafa.runlock import RunLock
+
+    m = lab.manager
+    holder = RunLock(lab.cfg.scheduler.directory)
+    assert holder.try_acquire({"by": "cli", "what": "backup"})
+    stop, waiting, got = threading.Event(), threading.Event(), []
+    older = threading.Thread(target=lambda: got.append(RunLock(lab.cfg.scheduler.directory).acquire(
+        {"by": "cli", "what": "backup"}, stop, poll=30, on_wait=lambda h: waiting.set())))
+    older.start()
+    try:
+        assert waiting.wait(10)
+        run = m.start(source="lab", target=None, guests=["2"], user="alice")
+        assert run.state == "waiting" and run.details()["waiting"] == "in the queue, 1 run before it (next: backup)"
+    finally:
+        stop.set()
+        older.join(10)
+        holder.release()
+    assert got == [False]
+    _wait(lambda: not run.active)
+    assert run.state == "ok"
+
+
+def _external_waiter(directory, job, out):
+    """A run of another kind of process (the scheduler) that waits in the queue."""
+    from antigrafa.runlock import RunCancelled, RunLock
+
+    waiting = threading.Event()
+
+    def take():
+        lock = RunLock(directory)
+        try:
+            if lock.acquire({"by": "scheduler", "job": job, "what": "backup"}, threading.Event(), poll=30,
+                            on_wait=lambda holder: waiting.set()):
+                out.append(job)
+                lock.release()
+        except RunCancelled as exc:
+            out.append(f"{job}: {exc}")
+
+    thread = threading.Thread(target=take)
+    thread.start()
+    assert waiting.wait(10)
+    return thread
+
+
+def test_manager_shows_one_queue_for_every_process_and_reorders_it(lab, monkeypatch):
+    from antigrafa.runlock import RunLock
+
+    m = lab.manager
+    monkeypatch.setattr(manager_module, "LOCK_POLL", 0.05)
+    directory = lab.cfg.scheduler.directory
+    holder = RunLock(directory)
+    assert holder.try_acquire({"by": "cli", "what": "restore"})
+    order = []
+    execute = m._execute
+    monkeypatch.setattr(m, "_execute", lambda run, *more: order.append(f"#{run.id}") or execute(run, *more))
+    try:
+        run = m.start(source="lab", target=None, guests=["2"], user="alice")
+        thread = _external_waiter(directory, "nightly", order)
+        queue = m.queue()
+        assert [(q["position"], q["label"], q["run"], q["by"], q["user"]) for q in queue] == [
+            (1, f"backup #{run.id} of the web interface", run.id, "web", "alice"),
+            (2, "job nightly (started by the scheduler)", None, "scheduler", ""),
+        ]
+        assert m.status()["queue"] == queue
+        with pytest.raises(ConfigError, match="one place up or down"):
+            m.move_queued(queue[1]["id"], -2)
+        assert m.move_queued(queue[1]["id"], -1, "bob")  # the scheduler's job first
+        assert not m.move_queued(queue[1]["id"], -1, "bob")  # already first
+        assert m.queue()[0]["label"] == "job nightly (started by the scheduler)"
+        _wait(lambda: "in the queue, 1 run before it (next: job nightly" in run.details()["waiting"])
+    finally:
+        holder.release()
+    thread.join(10)
+    _wait(lambda: not run.active)
+    assert order == ["nightly", f"#{run.id}"] and run.state == "ok" and m.queue() == []
+
+
+def test_manager_cancels_a_queued_run_of_the_page_or_of_another_process(lab, monkeypatch):
+    from antigrafa.runlock import RunLock
+
+    m = lab.manager
+    monkeypatch.setattr(manager_module, "LOCK_POLL", 0.05)
+    directory = lab.cfg.scheduler.directory
+    holder = RunLock(directory)
+    assert holder.try_acquire({"by": "cli", "what": "restore"})
+    out = []
+    try:
+        run = m.start(source="lab", target=None, guests=["2"], user="alice")
+        thread = _external_waiter(directory, "nightly", out)
+        mine, theirs = m.queue()
+        assert m.cancel_queued(mine["id"], "carol")  # as its cancel button does
+        _wait(lambda: run.state == "cancelled")
+        assert run.cancelled_by == "carol" and run.results == []
+        assert m.cancel_queued(theirs["id"], "carol")  # in its own process
+        thread.join(10)
+        assert out == ["nightly: cancelled from the web page before it started (by carol)"]
+        assert not m.cancel_queued(theirs["id"], "carol") and m.queue() == []
+        assert not m.move_queued(theirs["id"], 1)
+    finally:
+        holder.release()
+
+
+def test_manager_refuses_to_run_a_job_already_running_or_waiting(lab, monkeypatch):
+    from antigrafa.config import JobConfig
+    from antigrafa.runlock import RunLock
+
+    lab.cfg.jobs["dns"] = JobConfig(name="dns", guests=["2"], schedule="0 2 * * *")
+    m = lab.manager
+    scheduler = RunLock(lab.cfg.scheduler.directory)
+    assert scheduler.try_acquire({"by": "scheduler", "job": "other", "what": "backup"})
+    try:
+        run = m.start_job("dns", user="alice")
+        assert run.state == "waiting"
+        with pytest.raises(Busy, match=rf"job dns is already waiting \(#{run.id}\): it runs once at a time"):
+            m.start_job("dns", user="bob")
+    finally:
+        scheduler.release()
+    _wait(lambda: not run.active)
+    # Run by the scheduler at this moment: refused as well
+    running = manager_module.ExternalRun(99, "elsewhere", {"job": "dns", "state": "running"})
+    monkeypatch.setattr(m, "_external_runs", lambda directory=None: [running])
+    with pytest.raises(Busy, match=r"job dns is already running \(#99\)"):
+        m.start_job("dns")
+    monkeypatch.setattr(m, "_external_runs", lambda directory=None: [])
+    again = m.start_job("dns")  # ended: it runs again
+    _wait(lambda: not again.active)
+    assert again.state == "ok"
+
+
+def test_a_backup_job_run_from_the_page_deletes_nothing_its_prune_job_does(lab, tmp_path):
     from test_cleanup import _backup
 
     from antigrafa import scheduler as sched
@@ -469,32 +668,34 @@ def test_a_job_run_from_the_page_applies_its_retention_after(lab, tmp_path):
     repo.open()
     old = [_backup(repo, datetime(2026, 11, d, 22, 30, tzinfo=timezone.utc), guest="2", source="lab", kind="ct")
            for d in (1, 2, 3)]
-    lab.cfg.jobs["dns"] = JobConfig(name="dns", guests=["2"], schedule="0 2 * * *", keep_last=2, prune_after=True)
+    lab.cfg.jobs["dns"] = JobConfig(name="dns", guests=["2"], schedule="0 2 * * *", keep_last=2)
+    lab.cfg.jobs["cleanup"] = JobConfig(name="cleanup", type="prune", every="1d")
     run = lab.manager.start_job("dns", user="alice")
     _wait(lambda: not run.active)
-    assert run.state == "ok"
+    assert run.state == "ok" and not any(line.startswith("Retention") for line in run.report)
+    assert len(lab.manager.backups("local")) == 4  # the 3 old ones and the new one
+    assert "pruned" not in sched.read_job_state(lab.cfg.scheduler.directory, "dns")["last"]
+    run = lab.manager.start_job("cleanup", user="alice")
+    _wait(lambda: not run.active)
     left = [b["path"] for b in lab.manager.backups("local")]
     assert len(left) == 2 and old[2] in left and not set(old[:2]) & set(left)
-    assert "Retention on local: 2 backup(s) deleted, 2 kept, 1 guest(s)" in run.report
-    last = sched.read_job_state(lab.cfg.scheduler.directory, "dns")["last"]
-    assert last["pruned"] == {"deleted": 2, "kept": 2, "failed": 0, "error": ""}
 
 
-def test_a_failed_retention_after_a_job_run_from_the_page_fails_it(lab, tmp_path, monkeypatch):
+def test_a_backup_job_run_from_the_page_never_runs_the_retention(lab, tmp_path, monkeypatch):
     from antigrafa import scheduler as sched
     from antigrafa.config import JobConfig, SchedulerConfig
 
     lab.cfg.scheduler = SchedulerConfig(data_dir=str(tmp_path / "sched"))
-    lab.cfg.jobs["dns"] = JobConfig(name="dns", guests=["2"], schedule="0 2 * * *", keep_last=2, prune_after=True)
+    lab.cfg.jobs["dns"] = JobConfig(name="dns", guests=["2"], schedule="0 2 * * *", keep_last=2)
 
     def broken(*args, **kwargs):
         raise RuntimeError("disk on fire")
 
-    monkeypatch.setattr(sched.prune, "prune", broken)
+    monkeypatch.setattr(sched.prune, "prune", broken)  # never called by a backup job
     run = lab.manager.start_job("dns", user="alice")
     _wait(lambda: not run.active)
-    assert run.state == "failed" and run.error == "retention: disk on fire"
-    assert sched.read_job_state(lab.cfg.scheduler.directory, "dns")["last"]["pruned"]["error"] == "disk on fire"
+    assert run.state == "ok" and run.error == ""
+    assert sched.read_job_state(lab.cfg.scheduler.directory, "dns")["last"]["state"] == "ok"
 
 
 def _scheduled(lab, tmp_path):
@@ -574,8 +775,9 @@ def test_a_gc_job_that_fails_fails_its_run(lab, tmp_path):
 def test_a_prune_or_gc_job_holds_the_run_lock_and_can_be_cancelled(lab, tmp_path, monkeypatch):
     from antigrafa import scheduler as sched
     from antigrafa.config import JobConfig
+    from antigrafa.runlock import RunLock
 
-    _scheduled(lab, tmp_path)
+    _, paths = _three(lab, tmp_path)
     started, go = threading.Event(), threading.Event()
 
     def held(cfg, job, *, by, user="", cancel=None, live=None, progress=None):
@@ -588,17 +790,24 @@ def test_a_prune_or_gc_job_holds_the_run_lock_and_can_be_cancelled(lab, tmp_path
     lab.cfg.jobs["gc"] = JobConfig(name="gc", type="gc", schedule="0 3 * * 0")
     run = lab.manager.start_job("gc", user="bob")
     assert started.wait(10)
-    holder = sched.RunLock(lab.cfg.scheduler.directory).holder()
+    holder = RunLock(lab.cfg.scheduler.directory).holder()
     assert holder["what"] == "gc" and holder["job"] == "gc" and holder["by"] == "web"
-    with pytest.raises(Busy, match="a garbage collection is already running: wait for it to end, or cancel it"):
-        lab.manager.start(source="lab", target=None, every=True)
-    with pytest.raises(Busy, match="a garbage collection is already running"):
-        lab.manager.delete("local", ["lab/ct/2/2026-11-01T22-30-00Z"])
+    # What starts meanwhile waits for it: a backup, a deletion
+    backup = lab.manager.start(source="lab", target=None, every=True)
+    deletion = lab.manager.run(lab.manager.delete("local", [paths[0]])["run"])
+    assert backup.state == deletion.state == "waiting"
+    assert backup.details()["waiting"].endswith("job gc (started by the web interface)")
+    # One queue: the deletion waits behind the backup started before it
+    assert deletion.details()["waiting"] == \
+        f"in the queue, 1 run before it (next: backup #{backup.id} of the web interface)"
+    for waiting in (backup, deletion):
+        assert lab.manager.cancel(waiting.id, "carol")
     assert lab.manager.cancel(run.id, "carol")
     go.set()
-    _wait(lambda: not run.active)
+    _wait(lambda: not run.active and not backup.active and not deletion.active)
+    assert backup.state == deletion.state == "cancelled" and backup.results == []
     assert run.state == "cancelled" and run.cancelled_by == "carol" and run.report == ["done"]
-    assert not lab.manager.status()["busy"]
+    assert not lab.manager.status()["busy"] and len(lab.manager.catalog("local")) == 3  # nothing deleted
 
 
 def test_a_prune_or_gc_job_on_an_unknown_target_is_refused_at_once(lab, tmp_path):
@@ -661,11 +870,15 @@ def test_the_garbage_collection_from_the_page_needs_a_known_target_and_a_free_lo
     assert lock.try_acquire({"by": "scheduler", "job": "nightly", "what": "backup"})
     try:
         for dry_run in (True, False):  # a count too: it reads what a collection now would
-            with pytest.raises(Busy, match=r"job nightly \(started by the scheduler\) is running"):
-                lab.manager.start_gc("local", dry_run=dry_run)
+            run = lab.manager.start_gc("local", dry_run=dry_run)
+            assert run.state == "waiting"
+            assert run.details()["waiting"] == "until nothing else runs: job nightly (started by the scheduler)"
+            assert lab.manager.cancel(run.id, "bob")
+            _wait(lambda: not run.active)
+            assert run.state == "cancelled" and run.outcome is None  # it never started
     finally:
         lock.release()
-    assert not lab.manager.status()["busy"] and lab.manager.status()["runs"] == []
+    assert not lab.manager.status()["busy"]
 
 
 def test_the_garbage_collection_from_the_page_fails_when_a_backup_cannot_be_read(lab, tmp_path):
@@ -696,12 +909,16 @@ def test_the_garbage_collection_from_the_page_holds_the_lock_and_can_be_cancelle
     assert started.wait(10)
     holder = RunLock(lab.cfg.scheduler.directory).holder()
     assert holder["what"] == "gc" and holder["job"] == "" and holder["user"] == "bob"
-    with pytest.raises(Busy, match="a garbage collection is already running: wait for it to end, or cancel it"):
-        lab.manager.start_gc("local", dry_run=True)
+    count = lab.manager.start_gc("local", dry_run=True)
+    assert count.state == "waiting"
+    assert count.details()["waiting"] == f"until nothing else runs: garbage collection #{run.id} of the web interface"
+    assert lab.manager.cancel(count.id, "carol")
     assert lab.manager.cancel(run.id, "carol")
     go.set()
-    _wait(lambda: not run.active)
+    # The waiting one ends when its thread wakes up ("cancelling" until then): both waited for
+    _wait(lambda: not run.active and not count.active)
     assert run.state == "cancelled" and run.cancelled_by == "carol"
+    assert count.state == "cancelled" and count.cancelled_by == "carol"
     assert run.report == ["Garbage collection on local: 0 chunk(s) removed (0 B), 0 kept for 0 backup(s) "
                           "(cancelled before the end)"]
     assert not lab.manager.status()["busy"]
@@ -773,14 +990,14 @@ def test_the_manage_page_says_when_the_retention_runs_next(lab, tmp_path):
     info = lab.manager.target_info("local")
     assert info == {"lock_days": 0, "next_retention": None, "last_gc": None}
     lab.cfg.jobs = {
-        "nightly": JobConfig(name="nightly", all=True, keep_last=2, prune_after=True, every="12h"),
+        "nightly": JobConfig(name="nightly", all=True, keep_last=2, every="1h"),  # a backup job deletes nothing
         "weekly": JobConfig(name="weekly", type="prune", every="7d"),
         "off": JobConfig(name="off", type="prune", every="1h", enabled=False),  # never runs
         "gc": JobConfig(name="gc", type="gc", every="1h"),  # not a retention
     }
     nxt = lab.manager.target_info("local")["next_retention"]
     due = datetime.fromisoformat(nxt["time"]) - datetime.now(timezone.utc)
-    assert nxt["job"] == "nightly" and abs(due.total_seconds()) < 60  # never run: due now
+    assert nxt["job"] == "weekly" and abs(due.total_seconds()) < 60  # never run: due now
     del lab.cfg.jobs["nightly"]
     assert lab.manager.target_info("local")["next_retention"]["job"] == "weekly"
     lab.cfg.jobs["weekly"].target = "elsewhere"  # a prune job of another target
@@ -864,7 +1081,7 @@ def test_a_deletion_that_cannot_free_the_space_fails_but_deletes(lab, tmp_path):
     assert len(lab.manager.catalog("local")) == 2 and run.report[0] == "1 backup(s) deleted"
 
 
-def test_a_deletion_with_free_refused_at_once(lab, tmp_path):
+def test_a_deletion_with_free_is_checked_at_once_then_waits_for_its_turn(lab, tmp_path):
     from antigrafa.runlock import RunLock
 
     repo, paths = _three(lab, tmp_path)
@@ -873,14 +1090,19 @@ def test_a_deletion_with_free_refused_at_once(lab, tmp_path):
         lab.manager.delete("local", [paths[0]], free=True)
     with pytest.raises(ConfigError, match="unknown target"):
         lab.manager.delete("nope", [paths[1]], free=True)
+    assert lab.manager.status()["runs"] == []
     lock = RunLock(lab.cfg.scheduler.directory)
     assert lock.try_acquire({"by": "scheduler", "job": "nightly", "what": "backup"})
     try:
-        with pytest.raises(Busy, match=r"job nightly \(started by the scheduler\) is running"):
-            lab.manager.delete("local", [paths[1]], free=True)
+        run = lab.manager.run(lab.manager.delete("local", [paths[1]], free=True)["run"])
+        assert run.state == "waiting"
+        assert run.details()["waiting"] == "until nothing else runs: job nightly (started by the scheduler)"
+        time.sleep(0.2)
+        assert len(lab.manager.catalog("local")) == 3  # nothing deleted while it waits
     finally:
         lock.release()
-    assert len(lab.manager.catalog("local")) == 3 and lab.manager.status()["runs"] == []
+    _wait(lambda: not run.active)
+    assert run.state == "ok" and len(lab.manager.catalog("local")) == 2
 
 
 def test_a_deletion_with_free_holds_the_lock_and_can_be_cancelled(lab, tmp_path, monkeypatch):
@@ -898,11 +1120,14 @@ def test_a_deletion_with_free_holds_the_lock_and_can_be_cancelled(lab, tmp_path,
     monkeypatch.setattr(garbage, "delete_and_free", held)
     run = lab.manager.run(lab.manager.delete("local", [paths[0]], user="bob", free=True)["run"])
     assert started.wait(10)
-    with pytest.raises(Busy, match="a deletion is already running: wait for it to end, or cancel it"):
-        lab.manager.start_gc("local")
+    gc = lab.manager.start_gc("local")  # waits for the deletion
+    assert gc.state == "waiting"
+    assert gc.details()["waiting"] == f"until nothing else runs: deletion #{run.id} of the web interface"
+    assert lab.manager.cancel(gc.id, "carol")
     assert lab.manager.cancel(run.id, "carol")
     go.set()
-    _wait(lambda: not run.active)
+    _wait(lambda: not run.active and not gc.active)
+    assert gc.state == "cancelled" and gc.report == []
     assert run.state == "cancelled" and run.cancelled_by == "carol" and len(lab.manager.catalog("local")) == 3
     assert run.report == ["0 backup(s) deleted",
                           "Space on local not freed: cancelled: the space is freed by the next garbage collection"]
@@ -949,7 +1174,7 @@ def test_a_deletion_that_fails_is_reported_and_the_others_still_deleted(lab, tmp
     assert done["deleted"] == [paths[1]] and done["failed"] == [{"path": paths[0], "error": "device busy"}]
 
 
-def test_nothing_starts_while_the_page_deletes_and_nothing_to_cancel_then(lab, tmp_path, monkeypatch):
+def test_a_backup_started_while_the_page_deletes_waits_for_the_deletion(lab, tmp_path, monkeypatch):
     _, paths = _three(lab, tmp_path)
     deleting, go = threading.Event(), threading.Event()
     real = Repository.delete_backup
@@ -964,27 +1189,37 @@ def test_nothing_starts_while_the_page_deletes_and_nothing_to_cancel_then(lab, t
     worker.start()
     try:
         assert deleting.wait(10)
-        with pytest.raises(Busy, match=r"^a deletion is already running: wait for it to end$"):
-            lab.manager.start(source="lab", target=None, every=True)
+        run = lab.manager.start(source="lab", target=None, every=True)
+        assert run.state == "waiting" and run.details()["waiting"].startswith("for a free run slot")
+        time.sleep(0.2)
+        assert run.state == "waiting"
     finally:
         go.set()
         worker.join(10)
-    assert len(lab.manager.catalog("local")) == 2 and not lab.manager.status()["busy"]
+    lab.gate.go.set()
+    _wait(lambda: not run.active)
+    assert run.state == "ok" and not lab.manager.status()["busy"]
+    assert len(lab.manager.catalog("local")) == 2 + 2  # one deleted, then a backup of each guest
 
 
-def test_the_page_deletes_nothing_while_the_scheduler_runs(lab, tmp_path):
+def test_a_deletion_from_the_page_waits_while_the_scheduler_runs(lab, tmp_path):
     from antigrafa.runlock import RunLock
 
     _, paths = _three(lab, tmp_path)
     lock = RunLock(lab.cfg.scheduler.directory)
     assert lock.try_acquire({"by": "scheduler", "job": "nightly", "what": "backup"})
     try:
-        with pytest.raises(Busy, match=r"job nightly \(started by the scheduler\) is running"):
-            lab.manager.delete("local", [paths[0]])
         assert lab.manager.delete("local", [paths[0]], dry_run=True)["backups"] == [paths[0]]  # no lock needed
+        answer = lab.manager.delete("local", [paths[0]], user="bob")
+        run = lab.manager.run(answer["run"])  # it cannot delete at once: a run that waits
+        assert run.kind == "delete" and run.state == "waiting"
+        time.sleep(0.2)
+        assert len(lab.manager.catalog("local")) == 3
     finally:
         lock.release()
-    assert len(lab.manager.catalog("local")) == 3
+    _wait(lambda: not run.active)
+    assert run.state == "ok" and run.report == ["1 backup(s) deleted"]
+    assert len(lab.manager.catalog("local")) == 2
 
 
 def _retention(lab, tmp_path, **keys):
@@ -1051,7 +1286,7 @@ def test_the_retention_preview_without_a_job_or_a_target(lab, tmp_path):
     assert not lab.manager.status()["busy"] and lab.manager.status()["runs"] == []
 
 
-def test_the_retention_is_not_applied_while_the_scheduler_runs_but_previewed(lab, tmp_path):
+def test_the_retention_waits_while_the_scheduler_runs_but_is_previewed(lab, tmp_path):
     from antigrafa.runlock import RunLock
 
     _, paths = _retention(lab, tmp_path)
@@ -1059,11 +1294,14 @@ def test_the_retention_is_not_applied_while_the_scheduler_runs_but_previewed(lab
     assert lock.try_acquire({"by": "scheduler", "job": "nightly", "what": "backup"})
     try:
         assert lab.manager.retention_preview("local")["delete"] == 2  # no lock needed
-        with pytest.raises(Busy, match=r"job nightly \(started by the scheduler\) is running"):
-            lab.manager.start_prune("local", paths[:2])
+        run = lab.manager.start_prune("local", paths[:2])
+        assert run.state == "waiting"
+        time.sleep(0.2)
+        assert len(lab.manager.catalog("local")) == 3
     finally:
         lock.release()
-    assert len(lab.manager.catalog("local")) == 3
+    _wait(lambda: not run.active)
+    assert run.state == "ok" and len(lab.manager.catalog("local")) == 1
 
 
 def test_the_retention_from_the_page_reports_a_failed_deletion(lab, tmp_path, monkeypatch):
@@ -1098,8 +1336,9 @@ class FakeRestore:
         self.calls, self.error = [], error
         self.started, self.go = threading.Event(), threading.Event()
 
-    def __call__(self, platform, repo, backup, request, progress, cancel):
+    def __call__(self, platform, repo, backup, request, progress, cancel, locks=None):
         self.calls.append((platform, backup, request))
+        self.locks = locks
         with progress.task(100, name="rootfs") as task:
             task.advance(40)
             self.started.set()
@@ -1132,6 +1371,8 @@ def test_manager_restores_a_backup_named_by_its_uuid(lab, monkeypatch):
     run = lab.manager.start_restore(target=None, backup=backup["uuid"], user="bob")
     _wait(lambda: not run.active)
     assert fake.calls[0][1] == backup["path"]  # the engine gets its name
+    # The locks shared with the backups: a backup of the guest it replaces runs first
+    assert fake.locks == locks_dir(lab.cfg.scheduler.directory)
     assert run.details()["backup"] == backup["path"]
     with pytest.raises(ConfigError, match="no backup 00000000-0000-4000-8000-000000000000 in target local"):
         lab.manager.start_restore(target=None, backup="00000000-0000-4000-8000-000000000000", user="bob")
@@ -1156,8 +1397,13 @@ def test_manager_restores_a_backup_and_reports_it(lab, monkeypatch):
     fake.started.wait(10)
     status = m.status()
     assert status["busy"] and status["runs"][0]["kind"] == "restore" and status["runs"][0]["guest"] == "CT 2 (dns)"
-    with pytest.raises(Busy, match="a restore is already running"):
-        m.start(source="lab", target=None, every=True)
+    # One run slot: a backup started now waits for the restore; cancelled, it never starts
+    waiting = m.start(source="lab", target=None, every=True, user="carol")
+    assert waiting.state == "waiting" and f"restore #{run.id} of the web interface" in waiting.details()["waiting"]
+    assert m.cancel(waiting.id, "carol")
+    _wait(lambda: not waiting.active)
+    assert waiting.state == "cancelled" and waiting.results == [] and lab.platform.snapshots == set()
+    assert any("backup %d: cancel requested by carol" % waiting.id in line for line in waiting.logs)
     details = run.details()
     assert details["backup"] == backup["path"] and details["user"] == "bob"
     assert details["restore"] == {"guest_id": "2", "host": "", "storage": "", "mode": "new", "stop": "",
@@ -1265,7 +1511,7 @@ def test_manager_cannot_write_its_runs_but_still_runs(lab, tmp_path, caplog):
     assert "not listed after a restart" in caplog.text
 
 
-def test_manager_restore_locations(lab, monkeypatch):
+def test_the_manager_lists_restore_locations_of_a_source(lab, monkeypatch):
     with pytest.raises(PlatformError, match="not supported on memory"):  # the base platform
         lab.manager.restore_locations("lab", "vm")
     monkeypatch.setattr(lab.platform, "restore_locations", lambda kind: [{"host": "h1", "kind": kind}], raising=False)
@@ -1325,6 +1571,9 @@ class FakeManager:
         self.cancelled = []
         self.error = None
         self.run_obj = manager_module.Run(7, "alice", "lab", "local", [GUESTS[0]])
+        self.waiting = [{"id": "q1", "position": 1, "label": "backup #8 of the web interface", "run": 8},
+                        {"id": "q2", "position": 2, "label": "job nightly (started by the scheduler)", "run": None}]
+        self.moved = []
 
     def choices(self):
         if self.error:
@@ -1337,7 +1586,18 @@ class FakeManager:
         return [manager_module.guest_dict(g) for g in GUESTS]
 
     def status(self):
-        return {"busy": True, "runs": [self.run_obj.summary()]}
+        return {"busy": True, "runs": [self.run_obj.summary()], "queue": self.waiting}
+
+    def queue(self):
+        return self.waiting
+
+    def move_queued(self, entry_id, offset, user=""):
+        self.moved.append((entry_id, offset, user))
+        return entry_id == "q2"
+
+    def cancel_queued(self, entry_id, user=""):
+        self.moved.append((entry_id, "cancel", user))
+        return entry_id == "q1"
 
     def running(self):
         return [{**self.run_obj.summary(), "progress": None}]
@@ -1463,14 +1723,14 @@ def test_pages_require_a_login(client):
 
 def test_index_page_lists_sources_and_targets(client):
     _login(client)
-    page = client.get("/backup/").content.decode()
+    page = client.get("/jobs/").content.decode()
     assert "<option>lab</option>" in page and "<option>nas</option>" in page
     assert 'name="csrf-token"' in page
     client.fake.error = ConfigError("bad config")
-    assert "Configuration: bad config" in client.get("/backup/").content.decode()
+    assert "Configuration: bad config" in client.get("/jobs/").content.decode()
 
 
-def test_status_and_guests(client):
+def test_the_status_and_guests_apis_answer_a_logged_in_user(client):
     _login(client)
     client.fake.run_obj.add_log("hello")
     data = client.get("/api/status").json()
@@ -1482,7 +1742,7 @@ def test_status_and_guests(client):
     assert client.get("/api/guests").status_code == 403
 
 
-def test_start_and_cancel(client):
+def test_a_backup_is_started_and_cancelled_through_the_api(client):
     _login(client)
     body = {"source": "lab", "target": "", "all": True, "exclude": ["2"]}
     response = client.post("/api/backups", json.dumps(body), content_type="application/json")
@@ -1494,6 +1754,24 @@ def test_start_and_cancel(client):
     assert client.post("/api/backups/8/cancel").status_code == 409
     assert client.fake.cancelled == [(7, "alice"), (8, "alice")]
     assert client.get("/api/backups/7/cancel").status_code == 405  # never by a simple link
+
+
+def test_the_queue_api_lists_moves_and_cancels(client):
+    _login(client)
+    client.fake.moved = []
+    assert [q["id"] for q in client.get("/api/queue").json()["queue"]] == ["q1", "q2"]
+    assert client.get("/api/status").json()["queue"][0]["run"] == 8
+    up = client.post("/api/queue/q2/move", json.dumps({"direction": "up"}), content_type="application/json")
+    assert up.status_code == 200 and up.json()["queue"][0]["id"] == "q1"
+    down = client.post("/api/queue/q1/move", json.dumps({"direction": "down"}), content_type="application/json")
+    assert down.status_code == 409 and "no longer waits" in down.json()["error"]
+    bad = client.post("/api/queue/q1/move", json.dumps({"direction": "top"}), content_type="application/json")
+    assert bad.status_code == 400 and "up" in bad.json()["error"]
+    assert client.post("/api/queue/q1/cancel").status_code == 200
+    assert client.post("/api/queue/q2/cancel").status_code == 409
+    assert client.fake.moved == [("q2", -1, "alice"), ("q1", 1, "alice"), ("q1", "cancel", "alice"),
+                                 ("q2", "cancel", "alice")]
+    assert client.get("/api/queue/q1/cancel").status_code == 405  # never by a simple link
 
 
 @pytest.mark.parametrize(
@@ -1534,7 +1812,7 @@ def test_backups_listed_for_the_restore(client):
     assert client.get("/api/backups").status_code == 502
 
 
-def test_restore_locations_listed(client):
+def test_the_restore_locations_api_lists_nodes_and_storages(client):
     assert client.get("/api/restore-locations?source=lab&kind=ct").status_code == 401
     _login(client)
     [location] = client.get("/api/restore-locations?source=lab&kind=ct").json()["locations"]
@@ -1554,10 +1832,14 @@ def test_restore_has_its_own_page(client):
     assert "<option>nas</option>" in page and 'const PAGE = "restore"' in page
     assert "Start a backup" not in page and "Recent restores" in page
     assert '<a href="/restore/" aria-current="page">Restore</a>' in page
-    backup = client.get("/backup/").content.decode()
-    assert "Start a backup" in backup and 'const PAGE = "backup"' in backup and "Recent backups" in backup
+    backup = client.get("/jobs/").content.decode()
+    assert "Start a backup" in backup and 'const PAGE = "jobs"' in backup and "Recent backups" in backup
     assert "Restore a guest" not in backup and 'id="restore-target"' not in backup
-    assert '<a href="/backup/" aria-current="page">Backup</a>' in backup and 'href="/restore/"' in backup
+    assert '<a href="/jobs/" aria-current="page">Jobs</a>' in backup and 'href="/restore/"' in backup
+    assert "<title>Jobs · Antigrafa</title>" in backup and ">Backup</a>" not in backup
+    assert 'const PAGE_RUN = PAGE === "restore" ? "restore" : "backup"' in backup  # "A backup started now..."
+    old = client.get("/backup/")  # its former address, in a bookmark
+    assert old.status_code == 301 and old["Location"] == "/jobs/"
     client.fake.error = ConfigError("bad config")
     assert "Configuration: bad config" in client.get("/restore/").content.decode()
     assert client.post("/restore/").status_code == 405
@@ -1587,12 +1869,12 @@ def test_status_of_one_kind_of_run(client):
     gc = manager_module.Run(9, "carol", "", "local", [], kind="gc", job="gc", state="ok")
     client.fake.status = lambda: {"busy": False, "runs": [gc.summary(), restore.summary(), backup.summary()]}
     client.fake.run = lambda run_id: {7: backup, 8: restore, 9: gc}.get(run_id)
-    data = client.get("/api/status?kind=backup,prune,gc").json()  # the Backup page: backups and jobs
+    data = client.get("/api/status?kind=backup,prune,gc").json()  # the Jobs page: backups and jobs
     assert [r["id"] for r in data["runs"]] == [9, 7] and data["run"]["kind"] == "gc"
     assert data["run"]["outcome"] is None and data["run"]["job"] == "gc"
 
 
-def test_start_a_restore(client):
+def test_a_restore_is_started_through_the_api(client):
     body = {"target": "local", "backup": "lab/ct/2/2026-11-21T20-40-09Z", "guest_id": " 902 ", "mode": "overwrite",
             "stop": "stop", "start": True}
     assert client.post("/api/restores", json.dumps(body), content_type="application/json").status_code == 401
@@ -1768,9 +2050,9 @@ def test_manage_page_errors_become_json(client, error, status):
     assert client.get("/api/catalog").status_code == status
 
 
-def test_backup_page_has_the_jobs(client):
+def test_jobs_page_has_the_jobs(client):
     _login(client)
-    page = client.get("/backup/").content.decode()
+    page = client.get("/jobs/").content.decode()
     assert "Scheduled jobs" in page and "/api/jobs" in page and 'id="jobs"' in page
     assert "Scheduled jobs" not in client.get("/restore/").content.decode()
 
@@ -1824,7 +2106,7 @@ def test_add_change_and_remove_a_user(web_config):
     assert not server.remove_user(web_config, "x", "carol")
 
 
-def test_cli_web_users(web_config, monkeypatch, capsys):
+def test_web_users_are_added_and_deleted_from_the_command_line(web_config, monkeypatch, capsys):
     monkeypatch.setattr(cli, "load_config", lambda path: web_config)
     monkeypatch.setattr("sys.stdin", io.StringIO(PASSWORD + "\r\n"))
     assert cli.main(["web", "adduser", "erin", "--password-stdin"]) == 0
@@ -1839,7 +2121,7 @@ def test_cli_web_users(web_config, monkeypatch, capsys):
     assert cli.main(["web", "deluser", "erin"]) == 2
 
 
-def test_cli_web_without_its_dependencies(monkeypatch, caplog):
+def test_cli_web_without_its_dependencies(monkeypatch):
     import importlib
 
     def missing(name):
@@ -1949,7 +2231,7 @@ def test_manager_shutdown_waits_for_the_cleanup(lab):
     ("listen", "expected"),
     [("10.0.0.5", "https://10.0.0.5:8443/"), ("fd00::5", "https://[fd00::5]:8443/")],
 )
-def test_address_shown(listen, expected):
+def test_the_address_shown_puts_an_ipv6_address_in_brackets(listen, expected):
     cfg = SimpleNamespace(web=WebConfig(listen=listen))
     assert server.address(cfg) == expected
 
@@ -2004,10 +2286,10 @@ def test_home_page_shows_what_runs_and_the_machine(client):
     assert "Running now" in page and "/api/running" in page and "/api/overview" in page
     # The Home tab is a house icon, named for screen readers
     assert 'href="/" class="home-tab" aria-label="Home" title="Home" aria-current="page"' in page
-    assert "<svg" in page and 'href="/backup/"' in page
+    assert "<svg" in page and 'href="/jobs/"' in page
     # Each run leads to the page of its kind, opened on that run
-    assert ('const RUN_PAGES = {backup: "/backup/", restore: "/restore/",\n  prune: "/backup/", gc: "/backup/", '
-            'delete: "/backup/"}' in page and "?run=" in page)  # prune, gc, delete: on the Backup page
+    assert ('const RUN_PAGES = {backup: "/jobs/", restore: "/restore/",\n  prune: "/jobs/", gc: "/jobs/", '
+            'delete: "/jobs/"}' in page and "?run=" in page)  # prune, gc, delete: on the Jobs page
     assert "Start a backup" not in page and 'id="run"' not in page
 
 
@@ -2067,7 +2349,7 @@ def test_manager_overview_reports_a_source_it_cannot_reach(lab, monkeypatch):
 
 def test_run_pages_scroll_to_the_run_they_are_opened_on(client):
     _login(client)
-    for url in ("/backup/", "/restore/"):
+    for url in ("/jobs/", "/restore/"):
         page = client.get(url).content.decode()
         assert "scrollToRun = true" in page and '$("run").scrollIntoView' in page
 
@@ -2123,7 +2405,7 @@ def test_account_details_are_saved(client):
     client.post("/account/", {"form": "profile", "first_name": "", "last_name": "", "email": ""})  # back
 
 
-def test_password_change(client):
+def test_a_password_change_checks_the_old_one_and_signs_out_other_sessions(client):
     from django.contrib.auth import get_user_model
     from django.test import Client
 
@@ -2193,3 +2475,71 @@ def test_serve_writes_the_missing_uuids_first(web_config, monkeypatch):
         assert server.serve(web_config, "x", server=Interrupted()) == 0
     finally:
         views.set_manager(None)
+
+
+def test_a_deletion_from_the_page_never_runs_beside_a_backup_even_with_free_slots(lab, tmp_path):
+    # Two run slots: two backups could run at once, but a deletion (which may remove chunks)
+    # waits until no backup runs
+    from antigrafa.runlock import RunLock
+
+    _, paths = _three(lab, tmp_path)
+    lab.cfg.tuning.max_parallel_jobs = 2
+    backup = RunLock(lab.cfg.scheduler.directory, slots=2)
+    assert backup.try_acquire({"by": "scheduler", "job": "nightly", "what": "backup"})
+    try:
+        for free in (False, True):
+            run = lab.manager.run(lab.manager.delete("local", [paths[0]], free=free)["run"])
+            assert run.state == "waiting" and run.details()["waiting"].startswith("until nothing else runs")
+            assert lab.manager.cancel(run.id, "bob")
+            _wait(lambda: not run.active)
+        other = lab.manager.start(source="lab", target=None, guests=["2"])  # a second backup: the free slot
+        _wait(lambda: not other.active)
+        assert other.state == "ok"
+    finally:
+        backup.release()
+    assert len(lab.manager.catalog("local")) == 4
+
+
+def test_a_run_whose_lock_breaks_while_it_waits_fails_without_starting(lab, monkeypatch):
+    from antigrafa.runlock import RunLock
+
+    scheduler = RunLock(lab.cfg.scheduler.directory)
+    assert scheduler.try_acquire({"by": "scheduler", "job": "nightly", "what": "backup"})
+    try:
+        run = lab.manager.start(source="lab", target=None, every=True, user="alice")
+        assert run.state == "waiting"
+
+        def broken(self, info):
+            raise OSError("disk gone")
+
+        monkeypatch.setattr(RunLock, "try_acquire", broken)
+        _wait(lambda: not run.active)
+    finally:
+        monkeypatch.undo()
+        scheduler.release()
+    assert run.state == "failed" and "cannot take the run lock" in run.error and "disk gone" in run.error
+    assert run.results == [] and lab.platform.snapshots == set()
+
+
+def test_what_a_run_waits_for_when_the_holders_cannot_be_read(lab, monkeypatch):
+    from antigrafa.runlock import RunLock
+
+    monkeypatch.setattr(RunLock, "holders", lambda self: (_ for _ in ()).throw(OSError("unreadable")))
+    waits = manager_module.BackupManager._waits_for
+    assert waits(RunLock(lab.cfg.scheduler.directory, slots=3)) == ("for a free run slot (3 at once, [tuning] "
+                                                                    "max_parallel_jobs)")
+    assert waits(RunLock(lab.cfg.scheduler.directory, exclusive=True)) == "until nothing else runs"
+
+
+def test_a_run_whose_thread_cannot_start_frees_its_slot(lab, monkeypatch):
+    from antigrafa.runlock import RunLock
+
+    def no_thread(self):
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as m:  # undo() would also lift what keeps the tests off the system folders
+        m.setattr(threading.Thread, "start", no_thread)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            lab.manager.start(source="lab", target=None, every=True)
+    assert RunLock(lab.cfg.scheduler.directory).holder() is None  # the slot it took is free again
+    assert lab.manager._threads == {}

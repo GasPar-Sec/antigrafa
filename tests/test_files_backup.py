@@ -267,7 +267,7 @@ def test_a_last_full_read_without_time_zone_is_utc(repo, tree, clock):
     assert disk.scans == [True, False]
 
 
-def test_a_backup_in_tar_format_before_means_a_full_read_once(repo, tree, tmp_path, clock, caplog):
+def test_a_backup_in_tar_format_before_means_a_full_read_once(repo, tree, clock, caplog):
     disk = TreeDisk(tree)
     _backup(repo, disk, container_format="tar")
     assert disk.scans == [] and _latest(repo)[2]["format"] == "tar"
@@ -361,7 +361,7 @@ def test_container_options_are_checked():
 
 def _lock_only(tmp_path):
     """What the restore commands use of the configuration: the run lock's directory."""
-    return SimpleNamespace(scheduler=SchedulerConfig(data_dir=str(tmp_path / "sched")))
+    return SimpleNamespace(scheduler=SchedulerConfig(data_dir=str(tmp_path / "sched")), tuning=Tuning())
 
 
 def _args(**kw):
@@ -370,7 +370,7 @@ def _args(**kw):
 
 def test_verify_checks_the_catalog_and_every_chunk_it_points_to(repo, tree, clock, monkeypatch, capsys):
     _backup(repo, TreeDisk(tree))
-    monkeypatch.setattr(cli, "_repo", lambda cfg, target: repo)
+    monkeypatch.setattr(cli, "open_repository", lambda cfg, target: repo)
     assert cli.cmd_verify(None, _args(snapshot=None)) == 0
     assert capsys.readouterr().out.startswith("OK")
 
@@ -388,7 +388,7 @@ def test_verify_reports_a_catalog_that_cannot_be_read(repo, tree, clock, monkeyp
     path, _, entry = _latest(repo)
     _, catalog = read_dynamic_index(repo.resolve(path) / entry["index"])
     repo.store.path_for(catalog[0][1]).unlink()
-    monkeypatch.setattr(cli, "_repo", lambda cfg, target: repo)
+    monkeypatch.setattr(cli, "open_repository", lambda cfg, target: repo)
     assert cli.cmd_verify(None, _args(snapshot=path)) == 1
     out = capsys.readouterr().out
     assert out.startswith("ERROR") and "rootfs: catalog unreadable" in out
@@ -402,7 +402,7 @@ def test_verify_finds_a_chunk_too_short_for_a_file_piece(repo, tree, clock, monk
     digest = big.extents[0].digest
     real_read = repo.store.read
     monkeypatch.setattr(repo.store, "read", lambda d: real_read(d)[:100] if d == digest else real_read(d))
-    monkeypatch.setattr(cli, "_repo", lambda cfg, target: repo)
+    monkeypatch.setattr(cli, "open_repository", lambda cfg, target: repo)
     assert cli.cmd_verify(None, _args(snapshot=path)) == 1
     assert "1 chunks too short" in capsys.readouterr().out
 
@@ -410,7 +410,7 @@ def test_verify_finds_a_chunk_too_short_for_a_file_piece(repo, tree, clock, monk
 def test_restore_writes_the_container_as_a_tar_archive(repo, tree, tmp_path, clock, monkeypatch, capsys):
     _backup(repo, TreeDisk(tree))
     path, _, _ = _latest(repo)
-    monkeypatch.setattr(cli, "_repo", lambda cfg, target: repo)
+    monkeypatch.setattr(cli, "open_repository", lambda cfg, target: repo)
     out = tmp_path / "rootfs.tar"
     assert cli.cmd_restore(
         _lock_only(tmp_path), _args(snapshot=path, disk="rootfs", output=str(out), path=None)) == 0
@@ -421,7 +421,7 @@ def test_restore_writes_the_container_as_a_tar_archive(repo, tree, tmp_path, clo
 def test_restore_of_one_path_writes_only_what_it_holds(repo, tree, tmp_path, clock, monkeypatch, capsys):
     _backup(repo, TreeDisk(tree))
     path, _, _ = _latest(repo)
-    monkeypatch.setattr(cli, "_repo", lambda cfg, target: repo)
+    monkeypatch.setattr(cli, "open_repository", lambda cfg, target: repo)
     out = tmp_path / "etc.tar"
     assert cli.cmd_restore(
         _lock_only(tmp_path), _args(snapshot=path, disk="rootfs", output=str(out), path="/etc/")) == 0
@@ -441,10 +441,23 @@ def test_restore_of_one_path_writes_only_what_it_holds(repo, tree, tmp_path, clo
         _lock_only(tmp_path), _args(snapshot=path, disk="rootfs", output=str(tmp_path / "x.tar"), path="nowhere"))
 
 
+def test_a_failed_restore_of_a_container_leaves_no_partial_archive(repo, tree, tmp_path, clock, monkeypatch):
+    _backup(repo, TreeDisk(tree))
+    path, _, entry = _latest(repo)
+    _, catalog = read_dynamic_index(repo.resolve(path) / entry["index"])
+    big = next(e for e in load_catalog(catalog, repo.store.read) if e.path == b"var/lib/db.bin")
+    repo.store.path_for(big.extents[-1].digest).unlink()  # read once part of the archive is written
+    monkeypatch.setattr(cli, "open_repository", lambda cfg, target: repo)
+    out = tmp_path / "rootfs.tar"
+    with pytest.raises(cli.RestoreFailed, match=f"chunk {big.extents[-1].digest.hex()} missing from the target"):
+        cli.cmd_restore(_lock_only(tmp_path), _args(snapshot=path, disk="rootfs", output=str(out), path=None))
+    assert not out.exists()
+
+
 def test_restore_of_one_path_needs_a_disk_backed_up_file_by_file(repo, tree, tmp_path, clock, monkeypatch):
     _backup(repo, TreeDisk(tree), container_format="tar")
     path, _, _ = _latest(repo)
-    monkeypatch.setattr(cli, "_repo", lambda cfg, target: repo)
+    monkeypatch.setattr(cli, "open_repository", lambda cfg, target: repo)
     with pytest.raises(ConfigError, match="not backed up file by file"):
         cli.cmd_restore(
         _lock_only(tmp_path), _args(snapshot=path, disk="rootfs", output=str(tmp_path / "x.tar"), path="etc"))
@@ -452,7 +465,7 @@ def test_restore_of_one_path_needs_a_disk_backed_up_file_by_file(repo, tree, tmp
 
 def test_list_counts_a_files_disk_by_the_size_of_its_files(repo, tree, clock, monkeypatch, capsys):
     result = _backup(repo, TreeDisk(tree))
-    monkeypatch.setattr(cli, "_repo", lambda cfg, target: repo)
+    monkeypatch.setattr(cli, "open_repository", lambda cfg, target: repo)
     assert cli.cmd_list(None, _args()) == 0
     assert "1 disk(s)" in capsys.readouterr().out
     assert read_manifest(repo.resolve(_latest(repo)[0]))["disks"][0]["size"] == result.disks[0].size
@@ -463,7 +476,7 @@ def test_restore_of_a_hard_link_alone_gives_the_file(repo, tree, tmp_path, clock
     os.link(tree / "var" / "lib" / "db.bin", tree / "www" / "db.lnk")  # after var/lib/db.bin in tree order
     _backup(repo, TreeDisk(tree))
     path, _, _ = _latest(repo)
-    monkeypatch.setattr(cli, "_repo", lambda cfg, target: repo)
+    monkeypatch.setattr(cli, "open_repository", lambda cfg, target: repo)
     out = tmp_path / "www.tar"
     assert cli.cmd_restore(
         _lock_only(tmp_path), _args(snapshot=path, disk="rootfs", output=str(out), path="www")) == 0

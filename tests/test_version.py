@@ -2,7 +2,7 @@
 
 ``pyproject.toml`` holds it; ``antigrafa.__version__`` repeats it (backup manifests,
 the web page); the README badge reads it from ``pyproject.toml`` itself, so the README
-never writes a version by hand. Run on its own by .github/workflows/version.yml.
+never writes a version by hand. Run on its own by the CI (job version of .gitlab-ci.yml).
 """
 
 import ast

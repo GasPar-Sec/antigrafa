@@ -64,7 +64,7 @@ def test_without_reference_everything_is_sent():
     assert [r[1] for r in records] == _chunks(data)
 
 
-def test_empty_disk():
+def test_an_empty_disk_gives_no_record():
     assert list(read_records(_relay(b"", []), [])) == []
 
 
@@ -109,7 +109,7 @@ def test_remote_command_quotes_everything():
     assert argv[6:] == ["4194304", "dd if='/dev/zvol/rpool/vm 1' bs=4M"]
 
 
-def test_encode_reference():
+def test_the_reference_is_its_count_then_its_digests():
     raw = encode_reference([b"a" * 32, b"b" * 32])
     assert struct.unpack(">Q", raw[:8]) == (2,) and raw[8:] == b"a" * 32 + b"b" * 32
 

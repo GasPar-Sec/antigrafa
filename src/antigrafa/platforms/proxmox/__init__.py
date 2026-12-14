@@ -28,6 +28,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import shlex
+import subprocess  # nosec B404  # only its TimeoutExpired
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -35,23 +36,38 @@ from pathlib import Path
 
 from ...config import ConfigError, build_section
 from ...ssh import SSHHost
-from ..base import AccessDenied, BackupPlan, Guest, Platform, PlatformError
+from ..base import AccessDenied, BackupPlan, Guest, Platform, PlatformError, StorageSnapshot
 from .api import PVE_TYPES, ProxmoxAPI, ProxmoxError
 from .capture import (
+    IncrementalSource,
     UnsupportedStorage,
     VolumeSource,
-    ZfsZvolSource,
     guest_disks,
     make_source,
     parse_size,
+    rbd_pool,
     snapshot_blockers,
 )
+from .nodesnaps import (
+    Found,
+    delete_command,
+    delete_rbd_snapshot,
+    is_ours,
+    list_rbd_snapshots,
+    list_snapshots,
+)
 from .qemu import QemuDiskSource, QemuFleecing
+from .thindiff import pool_problem
 
 log = logging.getLogger(__name__)
 
+IN_PROXMOX = "Proxmox"  # the storage shown for a snapshot of Proxmox's own list
+
 # Always succeeds: an empty answer means python3 is missing (remote hashing, see delta)
 PYTHON3_CHECK = "command -v python3 || true"
+# Seconds a node has to answer over SSH before anything is done to one of its guests
+SSH_CHECK_TIMEOUT = 30.0
+SSH_FAILED = 255  # exit code of ssh itself when it cannot connect
 # What Proxmox answers while a failed snapshot deletion still holds the guest
 DELETE_LOCK = "locked (snapshot-delete)"
 # "proxmox": snapshot through the API (Proxmox snapshots every disk of the guest);
@@ -111,9 +127,9 @@ class ProxmoxSettings:
     remote_hash: bool = True
     # "proxmox" (default), "storage", "qemu" or "auto": see SNAPSHOT_MODES
     snapshot_mode: str = "proxmox"
-    # ZFS volumes (zvols) captured by storage snapshots: the snapshot of a backup stays
-    # on the node as the base of the next one, which then reads only what ZFS says
-    # changed. "auto" picks storage snapshots for guests with zvols.
+    # ZFS volumes (zvols) and LVM-thin volumes captured by storage snapshots: the snapshot
+    # of a backup stays on the node as the base of the next one, which then reads only
+    # what the storage says changed. "auto" picks storage snapshots for guests with them.
     incremental: bool = True
     # "qemu" mode: directory, on each node, of the temporary images that keep the old
     # blocks the VM overwrites during its backup (created 0700; refused if others can
@@ -226,14 +242,15 @@ class ProxmoxPlatform(Platform):
         config = self.api.guest_config(guest)
         disks = guest_disks(PVE_TYPES[guest.kind], config)
         ssh = self.ssh_for_host(guest.host)
+        python3 = self._has_python3(guest.host, ssh)  # also: the node answers over SSH, before any snapshot
         storages = {d.storage: self.api.storage(d.storage) for d in disks}
         if self.settings.mode_for(guest.id) == "auto":
-            method = self._choose_method(guest, config, disks, storages)
+            method = self._choose_method(guest, config, disks, storages, ssh)
         else:
             method = self._configured_method(guest)
         self._methods[guest.id] = method
         if method == "qemu":
-            if not self._has_python3(guest.host, ssh):
+            if not python3:
                 raise PlatformError(f'{guest.host}: snapshot_mode = "qemu" needs python3 on the node '
                                     "(backup through QEMU)")
             remote_hash = self.settings.remote_hash
@@ -241,7 +258,7 @@ class ProxmoxPlatform(Platform):
                 self._qemu_source(ssh, storages[d.storage], d, snapshot, low_priority, remote_hash) for d in disks
             ]
         else:
-            remote_hash = self.settings.remote_hash and self._has_python3(guest.host, ssh)
+            remote_hash = self.settings.remote_hash and python3
             sources = [make_source(ssh, storages[d.storage], d, snapshot, low_priority, remote_hash) for d in disks]
         if method == "proxmox":
             self._check_snapshot_possible(guest, config, storages)
@@ -250,16 +267,16 @@ class ProxmoxPlatform(Platform):
         return BackupPlan(config=config, disks=sources)
 
     def _attach_bases(self, method: str, sources: list[VolumeSource], previous: dict | None) -> None:
-        """Incremental reads: the base each zvol kept at the previous backup, and whether
+        """Incremental reads: the base each disk kept at the previous backup, and whether
         this backup keeps one (only its own storage snapshots can stay)."""
         entries = {}
         for d in (previous or {}).get("disks") or []:
             if isinstance(d, dict) and "key" in d:
                 entries[d["key"]] = d
         for src in sources:
-            if not isinstance(src, ZfsZvolSource) or src.live:
+            if not isinstance(src, IncrementalSource) or src.live:
                 continue
-            src.keeps_base = self.settings.incremental and method == "storage"
+            src.plan_base(self.settings.incremental and method == "storage")
             entry = entries.get(src.key) or {}
             base = entry.get("source_snapshot")
             if entry.get("volume") != src.volume or entry.get("format") != "raw" or not isinstance(base, dict):
@@ -277,7 +294,7 @@ class ProxmoxPlatform(Platform):
             return "storage"  # QEMU runs VMs only
         return mode
 
-    def _choose_method(self, guest: Guest, config: dict, disks, storages: dict[str, dict]) -> str:
+    def _choose_method(self, guest: Guest, config: dict, disks, storages: dict[str, dict], ssh: SSHHost) -> str:
         """snapshot_mode = "auto": the first way that works for this guest.
 
         1. "proxmox": Proxmox can snapshot every disk, and the token may ask it to;
@@ -292,10 +309,11 @@ class ProxmoxPlatform(Platform):
                 unreadable = str(exc)
                 break
         blockers = snapshot_blockers(PVE_TYPES[guest.kind], config, self._storage_lookup(dict(storages)))
-        zvols = [d.key for d in disks if storages[d.storage].get("type") == "zfspool"
-                 and not d.volname.startswith("subvol-")]
-        if not unreadable and zvols and self.settings.incremental:
-            method, why = "storage", f"incremental: the snapshot of {', '.join(zvols)} stays as the next base"
+        incremental = []
+        if not unreadable and self.settings.incremental:
+            incremental = self._incremental_disks(guest, disks, storages, ssh)
+        if incremental:
+            method, why = "storage", f"incremental: the snapshot of {', '.join(incremental)} stays as the next base"
         elif not unreadable and not blockers and self._may_snapshot(guest):
             method, why = "proxmox", "Proxmox can snapshot every disk"
         elif not unreadable:
@@ -307,6 +325,26 @@ class ProxmoxPlatform(Platform):
             raise UnsupportedStorage(f"{unreadable} (containers need a storage with snapshots)")
         log.info("%s: captured by %s (%s)", guest.label, method, why)
         return method
+
+    def _incremental_disks(self, guest: Guest, disks, storages: dict[str, dict], ssh: SSHHost) -> list[str]:
+        """The disks whose storage can tell what changed since a snapshot kept on it."""
+        keys, pools = [], {}
+        for d in disks:
+            cfg = storages[d.storage]
+            if cfg.get("type") == "zfspool" and not d.volname.startswith("subvol-"):
+                keys.append(d.key)
+            elif cfg.get("type") == "lvmthin" and self.settings.remote_hash:
+                pool = (cfg["vgname"], cfg.get("thinpool", ""))
+                if pool not in pools:
+                    try:
+                        pools[pool] = pool_problem(ssh, *pool)
+                    except Exception as exc:
+                        pools[pool] = str(exc)
+                    if pools[pool]:
+                        log.info("%s: %s: no incremental reads: %s", guest.label, d.storage, pools[pool])
+                if not pools[pool]:
+                    keys.append(d.key)
+        return keys
 
     def _may_snapshot(self, guest: Guest) -> bool:
         try:
@@ -361,12 +399,19 @@ class ProxmoxPlatform(Platform):
         return QemuDiskSource(ssh, disk, snapshot, direct, why, low_priority, remote_hash, through_qemu)
 
     def _has_python3(self, node: str, ssh: SSHHost) -> bool:
-        """Checked once per node. Without python3, every chunk is sent (as before)."""
+        """Whether python3 is on ``node`` (without it, every chunk is sent), checked once per
+        node. The check is also the first SSH command of a guest, before any snapshot: a
+        node SSH cannot reach makes the guest fail here, saying why and what to check,
+        with nothing to undo (a Proxmox snapshot needs SSH too, to lock the guest). A node
+        that did not answer is tried again for the next guest."""
         if node not in self._python3:
             try:
                 # "|| true": an empty answer means missing; an error means the check itself failed
-                found = bool(ssh.run(PYTHON3_CHECK).strip())
+                found = bool(ssh.run(PYTHON3_CHECK, timeout=SSH_CHECK_TIMEOUT).strip())
             except Exception as exc:
+                unreachable = _unreachable(exc)
+                if unreachable:
+                    raise PlatformError(self._unreachable_message(node, unreachable)) from exc
                 log.warning("%s: python3 check failed, every chunk is sent: %s", node, exc)
                 found = False
             else:
@@ -378,6 +423,14 @@ class ProxmoxPlatform(Platform):
                     )
             self._python3[node] = found
         return self._python3[node]
+
+    def _unreachable_message(self, node: str, why: str) -> str:
+        s = self.settings
+        return (
+            f"node {node} unreachable over SSH ({s.ssh.user}@{s.node_host(node)}): {why}. Check its address "
+            f"([{s.section}.nodes.{node}] host = ..., else its name must resolve on this machine) and that the "
+            f"Antigrafa public key is in its /root/.ssh/authorized_keys"
+        )
 
     def create_snapshot(self, guest: Guest, snapshot: str) -> None:
         """The view to read, and the guest locked until ``release_snapshot`` or
@@ -583,7 +636,7 @@ class ProxmoxPlatform(Platform):
             self.api.delete_snapshot(guest, snapshot)
 
     def release_snapshot(self, guest: Guest, snapshot: str) -> bool:
-        """Storage snapshots: those of zvols stay as the base of the next backup."""
+        """Storage snapshots: those of incremental disks stay as the base of the next backup."""
         if self._configured_method(guest) != "storage":
             self.delete_snapshot(guest, snapshot)
             return False
@@ -605,16 +658,19 @@ class ProxmoxPlatform(Platform):
 
     def drop_previous_bases(self, guest: Guest, snapshot: str, prefix: str) -> None:
         """The base the previous backup kept, and any other snapshot of ours (``prefix``)
-        left on the guest's zvols: the base of a backup deleted since (the next backup
+        left on the guest's incremental disks: the base of a backup deleted since (the next backup
         then starts from an older one), or the snapshot of a run that was killed.
         Nothing else uses them: the guest is locked during its backup. Never ``snapshot``
         (the base of the next backup), never a snapshot Proxmox lists (it goes through
         Proxmox, or the guest's configuration would name a snapshot that is gone)."""
-        zvols = [src for src in self._plans.get(guest.id, ({}, []))[1] if isinstance(src, ZfsZvolSource)]
-        if not zvols:
+        sources = self._plans.get(guest.id, ({}, []))[1]
+        # "qemu": the volumes themselves, for the bases left by another mode
+        volumes = [src.volume_source if isinstance(src, QemuDiskSource) else src for src in sources]
+        disks = [src for src in volumes if isinstance(src, IncrementalSource) and src.may_hold_bases]
+        if not disks:
             return
         errors = []
-        for src in zvols:
+        for src in disks:
             if src.base is not None:
                 try:
                     src.drop_base()
@@ -625,7 +681,7 @@ class ProxmoxPlatform(Platform):
         except Exception as exc:  # without the list, nothing else is deleted
             errors.append(f"snapshots of {guest.label}: {exc}")
             known = None
-        for src in zvols if known is not None else []:
+        for src in disks if known is not None else []:
             try:
                 left = [n for n in src.snapshots() if n.startswith(prefix) and n != snapshot and n not in known]
             except Exception as exc:
@@ -688,8 +744,92 @@ class ProxmoxPlatform(Platform):
             for src in sources:
                 names.update(n for n in src.snapshots() if n.startswith(prefix))
         # The bases kept for incremental reads are expected
-        names -= {src.base[0] for src in sources if isinstance(src, ZfsZvolSource) and src.base}
+        names -= {src.base[0] for src in sources if isinstance(src, IncrementalSource) and src.base}
         return sorted(names)
+
+    def storage_snapshots(self, prefix: str) -> tuple[list[StorageSnapshot], list[str]]:
+        guests = {g.id: g for g in self.api.guests()}
+        found, problems, online = self._node_snapshots(prefix)
+        rbd, more = self._rbd_snapshots(prefix, online)
+        found += rbd
+        problems += more
+        on_storages = {f.guest_id for _, _, f in found}
+        out: list[StorageSnapshot] = []
+        listed: dict[str, tuple[set[str], str, str]] = {}
+        for gid, guest in guests.items():  # every guest: its snapshots may be on any other storage
+            names: set[str] = set()
+            lock = problem = ""
+            try:
+                ours = [s for s in self.api.list_snapshots(guest) if is_ours(str(s.get("name") or ""), prefix)]
+                if ours or gid in on_storages:
+                    lock = str(self.api.guest_config(guest).get("lock") or "")
+                for s in ours:
+                    names.add(s["name"])
+                    path = f"{PVE_TYPES[guest.kind]}/{gid}@{s['name']}"
+                    out.append(StorageSnapshot(guest.host, IN_PROXMOX, path, s["name"], str(s.get("snaptime") or ""),
+                                               gid, None, guest, lock, in_platform=True))
+            except Exception as exc:
+                problem = f"{guest.label} could not be looked at in Proxmox: {exc}"
+                if gid not in on_storages:  # else told with its snapshots
+                    problems.append(problem)
+            listed[gid] = names, lock, problem
+        for node, shared, f in found:
+            names, lock, problem = listed.get(f.guest_id, (set(), "", ""))
+            if f.name not in names:  # else a part of the snapshot Proxmox lists: it deletes both
+                out.append(StorageSnapshot(node, f.storage, f.path, f.name, f.uid, f.guest_id, f.used,
+                                           guests.get(f.guest_id), lock, False, problem, shared))
+        return out, problems
+
+    def _node_snapshots(self, prefix: str) -> tuple[list[tuple[str, str, Found]], list[str], list[str]]:
+        """(node, "", snapshot) on the ZFS and LVM-thin storages of every node, what could
+        not be looked at, and the nodes online."""
+        found, problems, online = [], [], []
+        for node in sorted(self.api.nodes(), key=lambda n: str(n.get("node", ""))):
+            name = str(node.get("node", ""))
+            if node.get("status") != "online":
+                problems.append(f"node {name}: {node.get('status') or 'unknown'}, not looked at")
+                continue
+            online.append(name)
+            try:
+                found += [(name, "", f) for f in list_snapshots(self.ssh_for_host(name), prefix)]
+            except Exception as exc:
+                problems.append(f"node {name}: {exc}")
+        return found, problems, online
+
+    def _rbd_snapshots(self, prefix: str, online: list[str]) -> tuple[list[tuple[str, str, Found]], list[str]]:
+        """(node asked, storage, snapshot) on the Ceph RBD storages, each pool looked at once."""
+        found, problems, seen = [], [], set()
+        for cfg in self.api.storages():
+            storage = str(cfg.get("storage", ""))
+            pool = (cfg.get("monhost"), rbd_pool(cfg))
+            if cfg.get("type") != "rbd" or cfg.get("disable") or pool in seen:
+                continue
+            seen.add(pool)
+            allowed = [n for n in str(cfg.get("nodes") or "").split(",") if n]
+            node = next((n for n in online if not allowed or n in allowed), None)
+            if node is None:
+                problems.append(f"storage {storage}: no node that uses it is online, not looked at")
+                continue
+            try:
+                found += [(node, storage, f)
+                          for f in list_rbd_snapshots(self.ssh_for_host(node), storage, cfg, prefix)]
+            except Exception as exc:
+                problems.append(f"storage {storage}: {exc}")
+        return found, problems
+
+    def delete_storage_snapshot(self, snapshot: StorageSnapshot) -> None:
+        if snapshot.in_platform:
+            now = {str(s.get("name")): str(s.get("snaptime") or "") for s in self.api.list_snapshots(snapshot.guest)}
+            if now.get(snapshot.name) != snapshot.uid:
+                raise PlatformError(f"{snapshot.path}: changed since it was listed, not deleted")
+            self.api.delete_snapshot(snapshot.guest, snapshot.name)
+            return
+        ssh = self.ssh_for_host(snapshot.host)
+        if snapshot.shared:
+            cfg = self.api.storage(snapshot.shared)
+            delete_rbd_snapshot(ssh, snapshot.shared, cfg, snapshot.path, snapshot.uid)
+        else:
+            ssh.run(delete_command(snapshot.storage, snapshot.path, snapshot.uid))
 
     def restore_guest(self, manifest: dict, disks, request, progress, cancel) -> str:
         from .restore import ProxmoxRestore
@@ -714,6 +854,16 @@ class ProxmoxPlatform(Platform):
 
     def host_iowait(self, host: str) -> float:
         return self.api.node_iowait(host)
+
+
+def _unreachable(exc: Exception) -> str:
+    """Why SSH could not reach the node ("": it did, the command itself failed). ssh exits
+    with 255 when the connection fails (name, network, key)."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"no answer in {SSH_CHECK_TIMEOUT:g} s"
+    if getattr(exc, "returncode", None) == SSH_FAILED:
+        return str(getattr(exc, "stderr", "") or "").strip() or "connection failed"
+    return ""
 
 
 def freeze_enabled(config: dict) -> bool:
