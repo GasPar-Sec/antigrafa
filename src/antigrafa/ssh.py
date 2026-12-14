@@ -3,15 +3,59 @@
 from __future__ import annotations
 
 import logging
+import shlex
 
 # subprocess runs the system ssh client (argument lists, never a shell)
 import subprocess  # nosec B404
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import BinaryIO
 
+from .reconnect import CANCEL_POLL, ReadCancelled
+
 log = logging.getLogger(__name__)
+
+# Runs a command on the host for as long as someone waits for it. A command that writes
+# nothing until it ends never learns that the connection is gone: it would go on reading the
+# disks for nobody. Its standard input tells: it stays open while Antigrafa waits, and ends
+# with a cancel, or with Antigrafa itself. SIGTERM first: the command may have to clean up.
+# argv: the shell command.
+WATCH_SCRIPT = r'''
+import os, signal, subprocess, sys, threading, time
+
+child = subprocess.Popen(["sh", "-c", sys.argv[1]], stdin=subprocess.DEVNULL, start_new_session=True)
+left = threading.Event()
+
+
+def signal_all(signum):
+    try:
+        os.killpg(child.pid, signum)
+    except OSError:
+        return False
+    return True
+
+
+def watch():
+    while os.read(0, 4096):
+        pass
+    left.set()
+    signal_all(signal.SIGTERM)
+
+
+threading.Thread(target=watch, daemon=True).start()
+code = child.wait()
+if left.is_set():
+    for _ in range(50):
+        if not signal_all(0):
+            break
+        time.sleep(0.1)
+    signal_all(signal.SIGKILL)
+sys.stdout.flush()
+os._exit(code if code >= 0 else 128 - code)
+'''
+STOP_WAIT = 10.0  # seconds left to the host to stop a command
 
 
 class RemoteCommandError(Exception):
@@ -146,6 +190,35 @@ class SSHHost:
             raise RemoteCommandError(self.host, command, res.returncode, res.stderr.decode(errors="replace"))
         return res.stdout.decode()
 
+    def run_until(self, command: str, cancel: threading.Event, timeout: float = 120.0) -> str:
+        """``run`` for a long command: stopped on the host too once ``cancel`` is set
+        (``ReadCancelled``), after ``timeout``, or when this process ends."""
+        if cancel.is_set():
+            raise ReadCancelled()
+        log.debug("ssh %s@%s: %s", self.user, self.host, _short(command))
+        argv = self._argv(f"python3 -c {shlex.quote(WATCH_SCRIPT)} {shlex.quote(command)}")
+        deadline = time.monotonic() + timeout
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            # Argument list without a shell, as in run()
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=out, stderr=err)  # nosec B603
+            try:
+                while True:
+                    try:
+                        rc = proc.wait(CANCEL_POLL)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if cancel.is_set():
+                            raise ReadCancelled() from None
+                        if time.monotonic() > deadline:
+                            raise
+            finally:
+                _leave(proc)
+            out.seek(0)
+            err.seek(0)
+            if rc != 0:
+                raise RemoteCommandError(self.host, command, rc, err.read().decode(errors="replace"))
+            return out.read().decode()
+
     def stream(self, command: str, input: bytes | None = None) -> RemoteStream:
         """Start ``command``; ``input`` is written to its standard input first, then closed.
 
@@ -172,6 +245,31 @@ class SSHHost:
             self._argv(command), bufsize=0, stdin=subprocess.PIPE, stdout=stdout_file, stderr=stderr_file
         )
         return RemoteSink(self.host, command, proc, stdout_file, stderr_file)
+
+
+@dataclass
+class StoppableSSH:
+    """``ssh`` for the long commands of a backup, stopped with it (``SSHHost.run_until``)."""
+
+    ssh: SSHHost
+    cancel: threading.Event
+
+    def run(self, command: str, timeout: float = 120.0) -> str:
+        return self.ssh.run_until(command, self.cancel, timeout)
+
+
+def _leave(proc: subprocess.Popen) -> None:
+    """The end of the standard input tells the host to stop; it is waited for, since what
+    still reads a snapshot prevents its deletion."""
+    try:
+        proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        proc.wait(STOP_WAIT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
 
 
 def _send(pipe, data: bytes) -> None:

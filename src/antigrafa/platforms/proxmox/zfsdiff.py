@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import shlex
 
-from ...ssh import SSHHost
+from ...ssh import SSHHost, StoppableSSH
 
 # argv: chunk size, size of the volume, base snapshot, new snapshot (full names).
 # Prints {"ranges": [[first, last], ...], "records": n}; fails with a message.
@@ -137,7 +137,7 @@ TIMEOUT = 4 * 3600.0
 
 
 def changed_ranges(
-    ssh: SSHHost, base: str, snapshot: str, size: int, chunk_size: int, prefix: str = ""
+    ssh: SSHHost | StoppableSSH, base: str, snapshot: str, size: int, chunk_size: int, prefix: str = ""
 ) -> tuple[list[tuple[int, int]], int]:
     """Chunk ranges of ``snapshot`` that may differ from ``base``, and the ZFS records seen.
 

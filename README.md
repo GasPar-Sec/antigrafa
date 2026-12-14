@@ -75,7 +75,7 @@ Edit `/etc/antigrafa/antigrafa.toml`. Every option is explained in the file itse
 
 | Tab | What you do there |
 |---|---|
-| Backup | start a backup, run a job now, follow what is running |
+| Jobs | start a backup, run a job now, follow what is running |
 | Restore | put a guest back on the cluster |
 | Manage | protect or delete backups, apply the retention, free the space |
 
@@ -90,18 +90,34 @@ antigrafa restore-guest --target nas <backup>   # restore (<backup>: name or UUI
 antigrafa delete --target nas <backup>     # delete a backup (asks first)
 antigrafa prune --dry-run                  # what the retention would delete, and why
 antigrafa gc --dry-run                     # how much space a gc would free
+antigrafa snapshots                        # snapshots Antigrafa keeps on the nodes
 ```
 
-`delete`, `prune` and `gc` accept `--dry-run`: they show what they would do, and change nothing.
+`delete`, `prune`, `gc` and `snapshots --delete` accept `--dry-run`: they show what they would do, and change nothing.
 Before the command, `-v` shows more details and `-q` only warnings and errors (`antigrafa -v backup ...`).
 
 **Good to know**
 
 - Deleting a backup does not free disk space by itself: backups share pieces of data.
   The space comes back after a gc, or at once with `delete --gc`.
+- `verify` moves a damaged chunk to a quarantine folder (`.chunks/bad` in the target). The next
+  backup of the guest stores it again if the guest still has that data, which also repairs the older
+  backups that use it, except for small files of a container. Run `verify` again after it.
+- To speed up the next backup, Antigrafa keeps the last snapshot of each ZFS or LVM-thin disk
+  on its node. Proxmox does not show it, and it grows with time. After you stop backing up a
+  guest, remove it with `antigrafa snapshots --guest <id> --delete`, or on the Snapshots page.
+- Several Antigrafa servers can back up the same guests: each snapshot has the id of its server
+  in its name, and a server only deletes its own. If you clone a server, delete the file
+  `machine-id` (in `[scheduler] data_dir`) on the clone before its first backup.
+- Before you retire a server, stop its scheduler, then run `antigrafa snapshots --all --delete`.
+  It deletes every snapshot of this server on every source, and checks that none is left.
 - Logs: `/var/log/antigrafa/antigrafa.log`, or `journalctl -u antigrafa-scheduler`.
 
 ## Development
+
+Antigrafa is developed in a private GitLab.
+This GitHub repository is updated only when a stable version is ready,
+so issues and changes may take a while to appear here.
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'

@@ -90,3 +90,13 @@ def fake_archivers(tmp_path, monkeypatch):
 
     monkeypatch.setattr(logfile, "find_program", find_program)
     return asked
+
+
+@pytest.fixture
+def quick_lock(monkeypatch):
+    """The commands wait for the run lock checking every 50 ms, not 5 s."""
+    from antigrafa import runlock
+
+    real = runlock.RunLock.acquire
+    monkeypatch.setattr(runlock.RunLock, "acquire", lambda self, info, stop, poll=5.0, on_wait=None:
+                        real(self, info, stop, 0.05, on_wait))

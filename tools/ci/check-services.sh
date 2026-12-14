@@ -13,6 +13,7 @@ WAIT=120  # seconds for the services to be up (the web server creates its certif
 
 fail() {
     echo "FAIL: $*" >&2
+    # shellcheck disable=SC2086  # a list: one argument per service
     systemctl status --no-pager $SERVICES >&2 || true
     journalctl --no-pager -n 100 -u antigrafa-scheduler -u antigrafa-web >&2 || true
     exit 1

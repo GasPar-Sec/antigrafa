@@ -16,6 +16,7 @@ for the backup.
 from __future__ import annotations
 
 import re
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from collections.abc import Callable, Iterator
@@ -81,6 +82,9 @@ class DiskSource(ABC):
     # The stream is made again by each new connection (a tar archive), not read from a
     # fixed image: ``reopener`` streams start one chunk earlier, which must match.
     resume_check: bool = False
+    # Set when the backup is cancelled (given by the runner, before ``prepare``): what takes
+    # long before the stream opens must then stop, with ``reconnect.ReadCancelled``
+    cancel: threading.Event | None = None
 
     def manifest_extra(self) -> dict:
         """What this disk adds to its entry in the manifest (what the next backup needs)."""
@@ -167,6 +171,24 @@ class RestoreDisk(ABC):
         """The stream, chunk by chunk, in order; None: a whole chunk of zeros (not read)."""
 
 
+@dataclass(frozen=True)
+class StorageSnapshot:
+    """A snapshot Antigrafa made, on a storage of the source or through the platform."""
+
+    host: str
+    storage: str  # kind of storage, shown to the user
+    path: str  # its full name on the storage
+    name: str
+    uid: str  # what identifies it on its storage, as ``source_snapshot`` in the manifests
+    guest_id: str
+    used: int | None = None  # bytes only it holds; None: unknown
+    guest: Guest | None = None  # None: no such guest, or not visible
+    lock: str = ""  # why the guest is locked; "": it is not
+    in_platform: bool = False  # made through the platform, which lists it and deletes it
+    problem: str = ""  # its guest could not be looked at: never deleted
+    shared: str = ""  # the shared storage that holds it, seen by every host; "": on ``host`` only
+
+
 @dataclass
 class BackupPlan:
     config: dict  # guest configuration, kept in the manifest to recreate the guest
@@ -232,6 +254,15 @@ class Platform(ABC):
     def leftover_snapshots(self, guest: Guest, prefix: str) -> list[str]:
         """Names of snapshots starting with ``prefix`` (left by an interrupted run)."""
         return []
+
+    def storage_snapshots(self, prefix: str) -> tuple[list[StorageSnapshot], list[str]]:
+        """Every snapshot named ``prefix``..., on the storages of every host and in the
+        platform's own lists (once, there only), and what could not be looked at."""
+        raise PlatformError(f"listing the snapshots of the storages is not supported on {self.type}")
+
+    def delete_storage_snapshot(self, snapshot: StorageSnapshot) -> None:
+        """Delete it; an error when it is no longer the one listed."""
+        raise PlatformError(f"deleting snapshots of the storages is not supported on {self.type}")
 
     def restore_guest(
         self, manifest: dict, disks: list[RestoreDisk], request: RestoreRequest, progress, cancel

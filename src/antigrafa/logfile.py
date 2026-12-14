@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 # subprocess runs the rar command (argument list, never a shell)
 import subprocess  # nosec B404
@@ -36,6 +37,8 @@ PROGRAMS = {
     "7z": (("7z", "7zz", "7za"), ("7-Zip", "7z.exe"), "7zip or p7zip, or 7-Zip on Windows"),
 }
 STAMP = "%Y-%m-%dT%H-%M-%S"
+STAMP_LENGTH = len("2026-11-20T10-15-00")
+STAMP_PATTERN = re.compile(r"\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d")
 # File records: the date, the process (several may share the file) and the thread
 FILE_FORMAT = "%(asctime)s.%(msecs)03d %(levelname)-7s [%(process)d %(threadName)s] %(name)s: %(message)s"
 FILE_DATEFMT = "%Y-%m-%d %H:%M:%S"
@@ -165,14 +168,17 @@ class ArchivingFileHandler(logging.Handler):
         self._worker.start()
 
     def _archive_name(self, stamp: str) -> Path:
+        """The name of a new archive made in second ``stamp``: after every archive of that
+        second still there, in any compression. Never a name freed by ``prune``: the
+        archive of that name was the oldest of the second, this one is the newest."""
         stem, suffix = self.path.stem, self.path.suffix or ".log"
         ext = COMPRESSIONS[self.compression]
-        name = self.path.with_name(f"{stem}-{stamp}{suffix}{ext}")
-        n = 1
-        while name.exists():
+        n = max((number for second, number, _ in map(self._order, self.archives()) if second == stamp), default=0)
+        while True:
             n += 1
-            name = self.path.with_name(f"{stem}-{stamp}-{n}{suffix}{ext}")
-        return name
+            name = self.path.with_name(f"{stem}-{stamp}{suffix}{ext}" if n == 1 else f"{stem}-{stamp}-{n}{suffix}{ext}")
+            if not name.exists():
+                return name
 
     def _archive(self, pending: Path, stamp: str) -> None:
         try:
@@ -236,12 +242,32 @@ class ArchivingFileHandler(logging.Handler):
         ]
 
         def key(p: Path):
+            # The time of the file first; equal (written in the same tick of the system's
+            # clock, a few milliseconds on Linux), the order of the names
             try:
-                return (p.stat().st_mtime_ns, p.name)
+                return (p.stat().st_mtime_ns, self._order(p))
             except FileNotFoundError:
-                return (0, p.name)
+                return (0, self._order(p))
 
         return sorted(found, key=key)
+
+    def _order(self, p: Path) -> tuple[str, int, str]:
+        """(second, number, name) of an archive; ("", 0, name) for a name not made here.
+        Archives of the same second: name-<stamp>.log.zip, then name-<stamp>-2.log.zip,
+        -3... ("-" sorts before ".", and "-10" before "-9": not by name)."""
+        stem, suffix = self.path.stem, self.path.suffix or ".log"
+        for ext in COMPRESSIONS.values():
+            tail = f"{suffix}{ext}"
+            if p.name.endswith(tail):
+                rest = p.name[len(stem) + 1: -len(tail)]
+                stamp, n = rest[:STAMP_LENGTH], rest[STAMP_LENGTH:]
+                if not STAMP_PATTERN.fullmatch(stamp):
+                    break
+                if n == "":
+                    return (stamp, 1, p.name)
+                if n[:1] == "-" and n[1:].isdigit():
+                    return (stamp, int(n[1:]), p.name)
+        return ("", 0, p.name)
 
     def prune(self) -> None:
         """Remove the oldest archives beyond ``max_archives``."""

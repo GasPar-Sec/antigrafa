@@ -3,6 +3,8 @@
 import logging
 import os
 import shutil
+import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -157,7 +159,7 @@ def test_an_empty_trash_is_nothing_to_do(repo):
     assert repo.empty_trash() == 1
 
 
-def test_backup_parts():
+def test_a_backup_path_splits_into_source_kind_id_and_time():
     assert backup_parts("east\\ct\\200\\2026-11-01T22-30-00Z") == ("east", "ct", "200", "2026-11-01T22-30-00Z")
 
 
@@ -343,7 +345,7 @@ def test_delete_dry_run_changes_nothing(lock_config, backup, capsys):
     assert len(backup[0].list_snapshots()) == 1
 
 
-def test_delete_with_yes(lock_config, backup, capsys, caplog, tmp_path):
+def test_delete_with_yes_deletes_without_asking_and_keeps_the_chunks(lock_config, backup, capsys, caplog, tmp_path):
     repo, _, digests = backup
     with caplog.at_level(logging.WARNING):
         assert cli.main(["-c", lock_config, "delete", "--yes", SNAP]) == 0
@@ -353,7 +355,7 @@ def test_delete_with_yes(lock_config, backup, capsys, caplog, tmp_path):
     assert RunLock(tmp_path / "sched").holder() is None  # released
 
 
-def test_delete_asks_first(lock_config, backup, monkeypatch, capsys):
+def test_delete_asks_first_and_does_nothing_on_no(lock_config, backup, monkeypatch, capsys):
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     answers = iter(["n", "oui"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
@@ -369,18 +371,23 @@ def test_delete_without_a_terminal_needs_yes(lock_config, backup, monkeypatch, c
     assert "add --yes" in caplog.text and len(backup[0].list_snapshots()) == 1
 
 
-def test_delete_waits_for_nobody(lock_config, backup, tmp_path, caplog):
+def test_delete_waits_until_no_restore_runs(lock_config, backup, tmp_path, quick_lock, caplog):
+    caplog.set_level(logging.INFO)
     other = RunLock(tmp_path / "sched")
     assert other.try_acquire({"by": "web", "what": "restore", "run": 4})
+    timer = threading.Timer(0.3, other.release)
+    timer.start()
+    start = time.monotonic()
     try:
-        assert cli.main(["-c", lock_config, "delete", "--yes", SNAP]) == 1
+        assert cli.main(["-c", lock_config, "delete", "--yes", SNAP]) == 0
     finally:
-        other.release()
-    assert "restore #4 of the web interface is running" in caplog.text
-    assert len(backup[0].list_snapshots()) == 1
+        timer.join()
+    assert time.monotonic() - start >= 0.25  # deleted only once the restore ended
+    assert "waiting until no backup or restore runs (now: restore #4 of the web interface" in caplog.text
+    assert backup[0].list_snapshots() == []
 
 
-def test_delete_by_guest(lock_config, backup, capsys):
+def test_delete_by_guest_removes_its_backups_before_a_date(lock_config, backup, capsys):
     repo = backup[0]
     _backup(repo, datetime(2026, 11, 18, 22, 30, tzinfo=timezone.utc))
     assert cli.main(["-c", lock_config, "delete", "--yes", "--guest", "100", "--before", "2026-11-18"]) == 0
@@ -411,7 +418,7 @@ def test_delete_refuses_a_bad_selection(lock_config, backup, caplog, argv, messa
     assert message in caplog.text
 
 
-def test_protect_and_unprotect(lock_config, backup, capsys, caplog):
+def test_a_protected_backup_is_listed_as_such_and_never_deleted(lock_config, backup, capsys, caplog):
     repo = backup[0]
     assert cli.main(["-c", lock_config, "protect", SNAP]) == 0
     assert (repo.root / SNAP / PROTECTED_NAME).is_file()

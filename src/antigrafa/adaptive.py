@@ -2,8 +2,9 @@
 
 * ``WriteController`` (destination): measures chunk write latency and adjusts the
   number of parallel writes (AIMD, like TCP) and the zstd compression level.
-  There is one controller per destination, shared by every running backup:
-  the destination is the shared resource.
+  There is one controller per destination, shared by every backup of the process
+  (``destinations``): the destination is the shared resource. Each backup sees it
+  through a ``WriteShare``, which counts what that backup wrote.
 
 * ``SourceThrottle`` (host running the guests): caps the snapshot read rate based on
   the host's iowait. Reading a snapshot loads the same disks the guests use, so we
@@ -17,6 +18,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import weakref
 from dataclasses import dataclass
 from typing import Callable
 
@@ -160,6 +162,69 @@ class WriteController:
             "raw_bytes": self.total_raw,
             "stored_bytes": self.total_stored,
         }
+
+
+class WriteShare:
+    """One backup's use of a destination's ``WriteController``: the writes go through the
+    shared controller (its limit and level), the totals are this backup's own."""
+
+    def __init__(self, controller: WriteController) -> None:
+        self.controller = controller
+        self._lock = threading.Lock()
+        self.total_raw = 0
+        self.total_stored = 0
+
+    @property
+    def limiter(self) -> AdjustableLimiter:
+        return self.controller.limiter
+
+    @property
+    def level(self) -> int:
+        return self.controller.level
+
+    @property
+    def concurrency(self) -> int:
+        return self.controller.concurrency
+
+    def record(self, compress_s: float, write_s: float, raw_bytes: int, stored_bytes: int) -> None:
+        self.controller.record(compress_s, write_s, raw_bytes, stored_bytes)
+        with self._lock:
+            self.total_raw += raw_bytes
+            self.total_stored += stored_bytes
+
+    def stats(self) -> dict:
+        return {**self.controller.stats(), "raw_bytes": self.total_raw, "stored_bytes": self.total_stored}
+
+
+class Destinations:
+    """The ``WriteController`` of each destination, shared by the backups of the process
+    that write to it at the same time: two backups to the same NFS share slow down
+    together instead of each thinking it has the share to itself.
+
+    A controller lives as long as a ``WriteShare`` of it does: the next backup to that
+    destination starts from what the previous ones learned only while one still runs.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._controllers: weakref.WeakValueDictionary[tuple[str, WriteTuning], WriteController] = (
+            weakref.WeakValueDictionary()
+        )
+
+    def share(self, destination: str, tuning: WriteTuning = WriteTuning()) -> WriteShare:
+        """A share of the controller of ``destination`` (a path); a backup with other
+        tuning gets its own controller."""
+        key = (destination, tuning)
+        with self._lock:
+            controller = self._controllers.get(key)
+            if controller is None:
+                controller = WriteController(tuning)
+                self._controllers[key] = controller
+            return WriteShare(controller)
+
+
+# Shared by every backup of the process (the scheduler's jobs, the web page's runs)
+destinations = Destinations()
 
 
 class SourceThrottle:

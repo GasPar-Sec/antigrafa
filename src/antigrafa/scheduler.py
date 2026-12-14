@@ -36,7 +36,7 @@ from .jobs import BackupRunner
 from .liverun import LiveRun
 from .operations import backup_state, new_data_line, prepare_backup, report_lines
 from .progress import Progress
-from .runlock import RunLock, describe, read_json, write_json
+from .runlock import RunCancelled, describe, for_run, locks_dir, read_json, write_json
 from .schedule import Every
 
 log = logging.getLogger("antigrafa.scheduler")
@@ -143,6 +143,9 @@ def scheduler_status(directory: Path, now: datetime | None = None) -> dict:
     """The scheduler as it last said: running or not, its queue and the job it runs."""
     now = now or _now()
     status = read_json(Path(directory) / STATUS_FILE) or {}
+    running = status.get("running") or []
+    if isinstance(running, str):  # written by a version that ran one job at a time
+        running = [running]
     beat = _parse(status.get("heartbeat"))
     alive = bool(beat) and not status.get("stopped") and abs((now - beat).total_seconds()) <= HEARTBEAT_STALE
     return {
@@ -152,8 +155,18 @@ def scheduler_status(directory: Path, now: datetime | None = None) -> dict:
         "heartbeat": status.get("heartbeat"),
         "stopped": status.get("stopped"),
         "queue": status.get("queue", []) if alive else [],
-        "running": status.get("running") if alive else None,
+        "running": running if alive else [],
     }
+
+
+def _pruned_by(cfg: Config, job: JobConfig) -> list[str]:
+    """The enabled prune jobs that apply the retention of backup job ``job`` ([]: none, or
+    it has no retention)."""
+    if job.type != "backup" or not job.retention.active:
+        return []
+    target = prune.job_target(cfg, job)
+    return [name for name, other in sorted(cfg.jobs.items())
+            if other.type == "prune" and other.enabled and other.target in ("", target)]
 
 
 def job_summaries(cfg: Config, now: datetime | None = None) -> list[dict]:
@@ -171,9 +184,9 @@ def job_summaries(cfg: Config, now: datetime | None = None) -> list[dict]:
             "target": job.target,
             "type": job.type,
             "what": describe_job(job),
-            # What a backup job keeps ("" with no retention), and whether it prunes after each run
+            # What a backup job keeps ("" with no retention), and the prune jobs that apply it
             "retention": job.retention.describe() if job.retention.active else "",
-            "prune_after": job.prune_after,
+            "pruned_by": _pruned_by(cfg, job),
             "schedule": job.timing.describe(),
             "next": _iso(max(upcoming, now) if upcoming else None),
             "last_start": state.get("last_start"),
@@ -196,9 +209,9 @@ def execute_job(
     runner_class=BackupRunner,
     live: LiveRun | None = None,
 ) -> tuple[dict, list[str]]:
-    """Run ``job`` now (the caller holds the run lock): back up its guests, then apply its
-    retention with ``prune_after``; or, a prune job, apply the retention of the backup
-    jobs. Its result, as kept in the job's state, and the report lines (also logged).
+    """Run ``job`` now (the caller holds the run lock): back up its guests; or, a prune
+    job, apply the retention of the backup jobs; or, a gc job, collect the chunks no
+    backup uses. Its result, as kept in the job's state, and the report lines (also logged).
     ``live``: the file the web page follows the run through (see ``antigrafa.liverun``)."""
     cancel = cancel if cancel is not None else threading.Event()
     if job.type == "prune":
@@ -219,7 +232,8 @@ def execute_job(
         log.info("job %s: %d guest(s) of %s to %s", job.name, len(selected), platform.name, repo.cfg.name)
         if live is not None:
             live.begin(platform.name, repo.cfg.name, selected)
-        runner = runner_class(cfg.tuning, platform, repo, progress=progress, cancel=cancel, on_result=results.append)
+        runner = runner_class(cfg.tuning, platform, repo, progress=progress, cancel=cancel, on_result=results.append,
+                              locks=locks_dir(cfg.scheduler.directory))
         runner.run(selected)
     except Exception as exc:  # the job failed as a whole: its state and the log say why
         error = str(exc) or type(exc).__name__
@@ -235,17 +249,7 @@ def execute_job(
         if new_data:
             lines.append(new_data)
     state = backup_state(len(selected), results, error, cancel.is_set())
-    pruned = None
-    if job.prune_after and not cancel.is_set():
-        pruned, prune_lines = prune_after(cfg, job, by=by, user=user, cancel=cancel)
-        lines += prune_lines
-        if pruned["error"] and state == "ok":
-            state = "failed"
-        if pruned["error"]:
-            error = "; ".join(e for e in (error, f"retention: {pruned['error']}") if e)
     result = job_result(started, state, len(selected), results, by=by, user=user, error=error)
-    if pruned is not None:
-        result["pruned"] = pruned
     record_end(directory, job.name, result)
     for line in lines:
         log.info("%s", line)
@@ -253,14 +257,6 @@ def execute_job(
     if live is not None:
         live.finish(state, error, lines)
     return result, lines
-
-
-def prune_after(cfg: Config, job: JobConfig, *, by: str, user: str = "",
-                cancel: threading.Event | None = None) -> tuple[dict, list[str]]:
-    """``prune_after``: the retention applied to the guests of the backup job that just ran
-    (the caller holds the run lock). What it did, for the job's state, and its report lines."""
-    outcomes = prune.prune(cfg, [job], [prune.job_target(cfg, job)], by=f"job {job.name}", user=user, cancel=cancel)
-    return prune.summary(outcomes), prune.report_lines(outcomes)
 
 
 def execute_prune(
@@ -361,7 +357,8 @@ class Scheduler:
         self.started = now()
         self._cond = threading.Condition()
         self._queue: deque[str] = deque()
-        self._running: str | None = None
+        self._waiting: list[str] = []  # in the shared queue (``RunQueue``), in their order there
+        self._running: list[str] = []  # in the order they started
         self._next: dict[str, tuple[tuple, datetime]] = {}  # cron and at: name -> (schedule, next time)
         self._started_here: dict[str, datetime] = {}  # every: the last starts, if the state is not writable
         self._config_error = ""
@@ -370,12 +367,15 @@ class Scheduler:
     # ------------------------------------------------------------- checking
 
     def queue(self) -> list[str]:
+        """The jobs due that have not started yet: waiting for their turn, then not yet
+        dispatched."""
         with self._cond:
-            return list(self._queue)
+            return list(self._waiting) + list(self._queue)
 
     @property
-    def running(self) -> str | None:
-        return self._running
+    def running(self) -> list[str]:
+        with self._cond:
+            return list(self._running)
 
     def check(self, now: datetime | None = None) -> list[str]:
         """Queue the jobs that are due; the names queued."""
@@ -408,7 +408,8 @@ class Scheduler:
 
     def _due(self, name: str, job: JobConfig, cfg: Config, now: datetime) -> bool:
         with self._cond:
-            queued, running = name in self._queue, name == self._running
+            queued = name in self._queue or name in self._waiting
+            running = name in self._running
         if isinstance(job.timing, Every):
             if queued or running:  # its next time counts from this run's start
                 return False
@@ -433,7 +434,7 @@ class Scheduler:
             return
         with self._cond:
             status = {"pid": os.getpid(), "started": _iso(self.started), "heartbeat": _iso(self._now()),
-                      "queue": list(self._queue), "running": self._running}
+                      "queue": list(self._waiting) + list(self._queue), "running": list(self._running)}
         if stopped:
             status["stopped"] = status["heartbeat"]
         try:
@@ -445,25 +446,35 @@ class Scheduler:
     # -------------------------------------------------------------- running
 
     def work(self) -> None:
-        """The worker: runs the queue, one job at a time, until ``stop``."""
+        """The dispatcher: puts the due jobs in the shared queue (``RunQueue``) in their
+        order, each in its thread that waits for its turn there, until ``stop``; then waits
+        for them to end. The queue decides when each starts: up to ``max_parallel_jobs``
+        backups at once, a prune or a gc once nothing runs, the runs of the web page and
+        of the command line in the same order."""
+        threads: list[threading.Thread] = []
         while not self.stop.is_set():
             with self._cond:
                 if not self._queue:
                     self._cond.wait(self._tick)
                     continue
                 name = self._queue.popleft()
-                self._running = name
-            self._write_status()
-            try:
-                self.run_job(name)
-            except Exception:  # pragma: no cover - never stops the scheduler
-                log.exception("job %s", name)
-            finally:
+                self._waiting.append(name)
+            prepared = self._enqueue(name)  # here, not in its thread: the queue keeps this order
+            if prepared is None:
                 with self._cond:
-                    self._running = None
+                    self._waiting.remove(name)
                 self._write_status()
+                continue
+            self._write_status()
+            thread = threading.Thread(target=self._run_one, args=(name, prepared), name=f"job-{name}", daemon=True)
+            thread.start()
+            threads = [t for t in threads if t.is_alive()] + [thread]
+        for thread in threads:
+            thread.join()
 
-    def run_job(self, name: str) -> dict | None:
+    def _enqueue(self, name: str) -> tuple | None:
+        """The job ``name`` in the shared queue: (configuration, job, lock, ticket, info);
+        None when it cannot run (logged)."""
         try:
             cfg = self._load(self.config_path)
         except ConfigError as exc:
@@ -473,15 +484,57 @@ class Scheduler:
         if job is None or not job.enabled:
             log.info("job %s not run: %s since it was queued", name, "removed" if job is None else "disabled")
             return None
-        lock = RunLock(cfg.scheduler.directory)
+        lock = for_run(cfg.scheduler.directory, job.type, cfg.tuning.max_parallel_jobs)
+        info = {"by": "scheduler", "job": name, "what": job.type}
         try:
-            got = lock.acquire({"by": "scheduler", "job": name, "what": job.type}, self.stop, self._lock_poll,
+            ticket = lock.enqueue(info)
+        except OSError as exc:
+            log.error("job %s not run: cannot take the run lock in %s: %s", name, cfg.scheduler.directory, exc)
+            return None
+        return cfg, job, lock, ticket, info
+
+    def _run_one(self, name: str, prepared: tuple) -> None:
+        try:
+            self.run_job(name, prepared)
+        except Exception:  # pragma: no cover - never stops the scheduler
+            log.exception("job %s", name)
+        finally:
+            with self._cond:
+                for names in (self._waiting, self._running):
+                    if name in names:
+                        names.remove(name)
+                self._cond.notify_all()
+            self._write_status()
+
+    def run_job(self, name: str, prepared: tuple | None = None) -> dict | None:
+        """Run the job ``name`` in its turn (``prepared``: its place in the queue, taken by
+        the dispatcher; else one at the end now); its result, None when it did not run."""
+        prepared = prepared or self._enqueue(name)
+        if prepared is None:
+            return None
+        cfg, job, lock, ticket, info = prepared
+        try:
+            got = lock.acquire(info, self.stop, self._lock_poll, ticket=ticket,
                                on_wait=lambda holder: log.info("job %s waits for %s to end", name, describe(holder)))
+        except RunCancelled as exc:
+            log.info("job %s %s: not run", name, exc)
+            started = self._now()
+            self._started_here[name] = started  # its next time counts from now, as if it ran
+            record_start(cfg.scheduler.directory, name, started)
+            record_end(cfg.scheduler.directory, name, job_result(started, "cancelled", 0, [], by="scheduler",
+                                                                 error=str(exc)))
+            return None
         except OSError as exc:
             log.error("job %s not run: cannot take the run lock in %s: %s", name, cfg.scheduler.directory, exc)
             return None
         if not got:
             return None  # stopping
+        with self._cond:
+            if name in self._waiting:
+                self._waiting.remove(name)
+            if name not in self._running:
+                self._running.append(name)
+        self._write_status()
         try:
             self._started_here[name] = self._now()
             # The page follows the run, and may cancel it; so does stopping the scheduler
@@ -491,6 +544,10 @@ class Scheduler:
             return result
         finally:
             lock.release()
+            with self._cond:
+                if name in self._running:
+                    self._running.remove(name)
+                self._cond.notify_all()
 
     def serve(self) -> int:
         """Run until ``stop`` (Ctrl+C, SIGTERM): the running backup is then cancelled and cleaned up."""
@@ -508,7 +565,9 @@ class Scheduler:
                 self.check()
                 self.stop.wait(self._tick)
         except KeyboardInterrupt:
-            log.info("scheduler stopping%s", f": job {self._running} is cancelled" if self._running else "")
+            running = self.running
+            log.info("scheduler stopping%s", f": job{'s' if len(running) > 1 else ''} {', '.join(running)} "
+                     f"cancelled" if running else "")
         finally:
             self.stop.set()
             with self._cond:

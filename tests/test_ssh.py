@@ -23,7 +23,7 @@ def _local(posix: str, windows: str) -> RemoteStream:
     return RemoteStream("local", cmd, proc, err)
 
 
-def test_stream_ok():
+def test_a_stream_gives_the_command_output():
     with _local("printf abc", "echo abc") as s:
         assert s.stdout.read() == (b"abc\r\n" if WINDOWS else b"abc")
 
@@ -44,13 +44,13 @@ def test_stream_abort_kills_reader():
     assert s.proc.returncode is not None
 
 
-def test_ssh_argv():
+def test_ssh_runs_in_batch_mode_with_the_key_and_options():
     argv = SSHHost("10.0.0.1", identity_file="/k", options=["Ciphers=aes128-gcm@openssh.com"])._argv("ls")
     assert argv[-2:] == ["root@10.0.0.1", "ls"]
     assert "BatchMode=yes" in argv and "/k" in argv and "Ciphers=aes128-gcm@openssh.com" in argv
 
 
-def test_run_returns_stdout(monkeypatch):
+def test_run_returns_the_command_output(monkeypatch):
     from antigrafa import ssh
 
     seen = {}
@@ -65,7 +65,7 @@ def test_run_returns_stdout(monkeypatch):
     assert "2222" in seen["argv"] and seen["timeout"] == 5
 
 
-def test_run_failure_raises(monkeypatch):
+def test_a_failed_command_is_an_error_with_its_exit_code(monkeypatch):
     from antigrafa import ssh
 
     def fake_run(argv, capture_output, timeout):

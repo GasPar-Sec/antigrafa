@@ -1,7 +1,12 @@
 # Continuous integration: runs on every push, on every branch.
-#   1. Security: bandit on the source code
-#   2. Tests on Linux AND Windows, with Python 3.11 to 3.14
-#      (some tests only run on one OS, each with a twin on the other: see tests/test_ssh.py)
+#   1. Security: bandit on the source code; no known vulnerability in the dependencies
+#      (pip-audit); the wheel holds every file the installed program needs
+#      (tools/ci/check_wheel.py); ruff; no secret in the git history (gitleaks);
+#      shellcheck on the scripts; Django's security checks
+#   2. Tests on Linux AND Windows, with Python 3.11 to 3.15, coverage of at least 80 %
+#      (some tests only run on one OS, each with a twin on the other: see tests/test_ssh.py);
+#      the oldest dependencies pyproject.toml accepts
+# At night (nightly.yml): the tests in a random order, and on the Python 3.16 preview.
 #
 # The SonarQube analysis is not done here: SonarQube runs locally (Docker) and is
 # not reachable from GitHub. See tools/sonarqube/README.md.
@@ -42,6 +47,147 @@ jobs:
       - name: Bandit
         run: bandit -c pyproject.toml -r src
 
+  # The tests use an editable install, which reads the repository: a file left out of
+  # the wheel (a web template missing from package-data) only shows once installed
+  package:
+    name: Package (wheel complete)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Build, install and check the wheel
+        run: python tools/ci/check_wheel.py
+
+  # Known vulnerabilities in the dependencies of the program (Django, cryptography and
+  # cheroot face the network through the web interface). Only those: the versions are
+  # frozen before pip-audit is installed, so the tools themselves are not audited.
+  audit:
+    name: Dependencies (pip-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install the program and freeze its dependencies
+        run: |
+          pip install ".[web]"
+          pip freeze --exclude antigrafa > requirements-audit.txt
+
+      - name: pip-audit
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements-audit.txt --no-deps --disable-pip
+
+  # Unused imports and variables, undefined names: [tool.ruff.lint] in pyproject.toml
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Ruff
+        run: |
+          pip install ruff
+          ruff check src tests tools
+
+  # No secret in the repository: rules in .gitleaks.toml. The whole history: a secret
+  # removed by a later commit can still be read
+  secrets:
+    name: Secrets (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Gitleaks
+        run: >
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo
+          zricethezav/gitleaks:v8.30.1 git --redact --verbose --no-banner .
+
+  # The shell scripts run as root at installation
+  shellcheck:
+    name: Shell scripts (shellcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Shellcheck
+        run: >
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo
+          koalaman/shellcheck:v0.12.0 deploy/*.sh tools/ci/*.sh
+
+  # Django's security checks on the settings of the web interface
+  django:
+    name: Web settings (Django check --deploy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Django's security checks
+        run: |
+          pip install -e ".[web]"
+          python tools/ci/check_django.py
+
+  # The oldest versions pyproject.toml accepts (the ">="), on the oldest Python: the other
+  # jobs always take the latest. uv reads the bounds, nothing to copy here.
+  tests-minimum-versions:
+    name: Tests (minimum versions)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install the oldest dependencies
+        run: |
+          pip install uv
+          uv pip install --system --resolution lowest-direct -e ".[dev]"
+
+      # -o addopts="": no coverage, the tests job measures it
+      - name: Tests
+        run: pytest -rs -o addopts=""
+
   tests:
     name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
@@ -52,7 +198,7 @@ jobs:
         # ubuntu-latest = Linux (Ubuntu), windows-latest = Windows Server
         os: [ubuntu-latest, windows-latest]
         # 3.11: oldest supported (requires-python); 3.14: zstd from the standard library
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -68,5 +214,6 @@ jobs:
         run: pip install -e ".[dev]"
 
       # -rs: list skipped tests with their reason (platform-only tests)
+      # --cov-fail-under: the coverage SonarQube asks for (tools/sonarqube/scan.py)
       - name: Tests (pytest + coverage)
-        run: pytest -rs
+        run: pytest -rs --cov-fail-under=80

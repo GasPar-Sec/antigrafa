@@ -1,12 +1,14 @@
 import io
 import logging
 import os
+import threading
+import time
 import uuid
 
 import pytest
 
 from antigrafa.config import Tuning
-from antigrafa.index import read_index, read_manifest
+from antigrafa.index import read_index
 from antigrafa.jobs import PHASES, BackupRunner
 from antigrafa.pipeline import restore_stream
 from antigrafa.platforms.base import BackupPlan, DiskSource, Guest, Platform
@@ -315,6 +317,26 @@ def test_failed_snapshot_deletion_fails_the_backup(repo, caplog, monkeypatch):
     assert not result.ok and "snapshot locked" in result.error
     assert "remove it by hand" in caplog.text
     assert len(tries) == 3  # tried again before giving up
+    assert repo.list_snapshots() == []
+
+
+def test_a_failed_read_is_reported_even_when_the_snapshot_deletion_fails_too(repo, caplog, monkeypatch):
+    monkeypatch.setattr(BackupRunner, "delete_retry_delays", (0, 0))
+    guest = Guest("1", "vm", "web", "h1")
+
+    class Broken(MemoryDisk):
+        def open_stream(self):
+            raise RuntimeError("dd: read error")
+
+    class Stuck(MemoryPlatform):
+        def delete_snapshot(self, guest, snapshot):
+            raise RuntimeError("snapshot locked")
+
+    platform = Stuck([guest], {"1": [Broken("disk0", b"x" * 1000)]})
+    [result] = _run(platform, repo, [guest])
+    assert not result.ok and "dd: read error" in result.error and "snapshot locked" not in result.error
+    assert "FAILED to delete snapshot" in caplog.text and "snapshot locked" in caplog.text  # still loud
+    assert list(result.timings) == ["wait", "prepare", "snapshot", "transfer", "cleanup"]
     assert repo.list_snapshots() == []
 
 
@@ -924,3 +946,189 @@ def test_tar_stream_made_again_differently_fails_the_disk(repo):
 
     assert not result.ok
     assert "chunk 1 differs" in result.error
+
+
+# --------------------------------------------------------------------------- shared with other backups
+
+
+def _run_in_thread(runner, guests):
+    out = {}
+
+    def run():
+        try:
+            out["results"] = runner.run(guests)
+        finally:
+            runner.close()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, out
+
+
+def test_a_node_busy_with_another_backup_waits_for_it(repo, tmp_path):
+    from antigrafa.runlock import FileSlot
+
+    guest = Guest("1", "vm", "a", "h1")
+    platform = MemoryPlatform([guest], {"1": [MemoryDisk("disk0", b"x" * 100)]})
+    other = FileSlot(tmp_path / "locks" / "hosts", "lab.h1")  # another backup reads h1
+    assert other.try_acquire()
+    runner = BackupRunner(Tuning(chunk_size_mib=1, max_parallel_per_host=1), platform, repo, locks=tmp_path / "locks")
+    thread, out = _run_in_thread(runner, [guest])
+    time.sleep(0.3)
+    assert platform.log == []  # not even planned: h1 has no free slot
+    other.release()
+    thread.join(10)
+    [result] = out["results"]
+    assert result.ok and result.timings["wait"] >= 0.25
+
+
+def test_the_limit_per_node_counts_every_backup_together(repo, tmp_path):
+    from antigrafa.runlock import FileSlot
+
+    guest = Guest("1", "vm", "a", "h1")
+    platform = MemoryPlatform([guest], {"1": [MemoryDisk("disk0", b"x" * 100)]})
+    other = FileSlot(tmp_path / "locks" / "hosts", "lab.h1", 2)
+    assert other.try_acquire()  # one of the two slots of h1
+    runner = BackupRunner(Tuning(chunk_size_mib=1, max_parallel_per_host=2), platform, repo, locks=tmp_path / "locks")
+    try:
+        [result] = runner.run([guest])  # the other slot: at once
+    finally:
+        runner.close()
+        other.release()
+    assert result.ok and result.timings["wait"] < 1
+
+
+def test_cancelled_while_waiting_for_a_node_nothing_is_done(repo, tmp_path):
+    from antigrafa.runlock import FileSlot
+
+    guest = Guest("1", "vm", "a", "h1")
+    platform = MemoryPlatform([guest], {"1": [MemoryDisk("disk0", b"x" * 100)]})
+    other = FileSlot(tmp_path / "locks" / "hosts", "lab.h1")
+    assert other.try_acquire()
+    cancel = threading.Event()
+    runner = BackupRunner(Tuning(chunk_size_mib=1), platform, repo, cancel=cancel, locks=tmp_path / "locks")
+    threading.Timer(0.2, cancel.set).start()
+    try:
+        [result] = runner.run([guest])
+    finally:
+        runner.close()
+        other.release()
+    assert result.error == "cancelled" and platform.log == [] and platform.snapshots == set()
+
+
+def test_a_guest_another_backup_is_busy_with_comes_after_the_others(repo, tmp_path, monkeypatch, caplog):
+    from antigrafa import jobs
+    from antigrafa.runlock import FileSlot
+
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(jobs, "GUEST_POLL", 0.05)
+    guests = [Guest("1", "vm", "a", "h1"), Guest("2", "vm", "b", "h2")]
+    platform = MemoryPlatform(guests, {"1": [MemoryDisk("disk0", b"x" * 100)], "2": [MemoryDisk("disk0", b"y" * 100)]})
+    other = FileSlot(tmp_path / "locks" / "guests", "lab.vm.1")  # another job backs up VM 1
+    assert other.try_acquire()
+    done = []
+    runner = BackupRunner(Tuning(chunk_size_mib=1, max_parallel_guests=1), platform, repo, locks=tmp_path / "locks",
+                          on_result=lambda r: done.append(r.guest.id))
+    thread, out = _run_in_thread(runner, guests)
+    deadline = time.monotonic() + 10
+    while done != ["2"] and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert done == ["2"]  # VM 2 first, without waiting for VM 1
+    time.sleep(0.2)
+    assert done == ["2"]  # VM 1 still waits
+    other.release()
+    thread.join(10)
+    assert done == ["2", "1"]
+    assert [r.guest.id for r in out["results"]] == ["1", "2"] and all(r.ok for r in out["results"])
+    assert caplog.text.count("VM 1 (a): another backup of this guest is running: it waits for it to end") == 1
+
+
+def test_a_guest_is_held_while_it_is_backed_up(repo, tmp_path):
+    from antigrafa.runlock import FileSlot
+
+    guest = Guest("1", "vm", "a", "h1")
+    seen = []
+
+    class Watched(MemoryPlatform):
+        def create_snapshot(self, g, snapshot):
+            probe = FileSlot(tmp_path / "locks" / "guests", "lab.vm.1")
+            seen.append(probe.try_acquire())  # another job could not take it now
+            probe.release()
+            super().create_snapshot(g, snapshot)
+
+    platform = Watched([guest], {"1": [MemoryDisk("disk0", b"x" * 100)]})
+    runner = BackupRunner(Tuning(chunk_size_mib=1), platform, repo, locks=tmp_path / "locks")
+    try:
+        [result] = runner.run([guest])
+    finally:
+        runner.close()
+    assert result.ok and seen == [False]
+    probe = FileSlot(tmp_path / "locks" / "guests", "lab.vm.1")
+    assert probe.try_acquire()  # released once done
+    probe.release()
+
+
+def test_two_backups_of_a_guest_in_the_same_second_get_two_names(repo, monkeypatch):
+    # A backup that waited for another one of the same guest may start in the same second:
+    # its folder and its snapshot are named one second later, not refused
+    from datetime import datetime, timezone
+
+    from antigrafa import jobs
+
+    frozen = datetime(2026, 12, 7, 22, 30, 0, 500_000, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen
+
+    monkeypatch.setattr(jobs, "datetime", Clock)
+    guest = Guest("1", "vm", "a", "h1")
+    snapshots, folders = [], []
+    for _ in range(3):
+        platform = MemoryPlatform([guest], {"1": [MemoryDisk("disk0", b"x" * 100)]})
+        platform.plan_backup = lambda g, snapshot, *args, real=platform.plan_backup, **kwargs: (
+            snapshots.append(snapshot) or real(g, snapshot, *args, **kwargs))
+        [result] = _run(platform, repo, [guest])
+        assert result.ok, result.error
+        folders.append(os.path.basename(result.snapshot))
+    assert snapshots == ["antigrafa_20261207T223000", "antigrafa_20261207T223001", "antigrafa_20261207T223002"]
+    assert folders == ["2026-12-07T22-30-00Z", "2026-12-07T22-30-01Z", "2026-12-07T22-30-02Z"]
+
+
+def test_a_last_backup_with_an_odd_name_never_changes_the_time(repo, monkeypatch):
+    from datetime import datetime, timezone
+    from pathlib import Path
+
+    runner = BackupRunner(Tuning(), MemoryPlatform([], {}), repo)
+    try:
+        now = datetime(2026, 12, 7, 22, 30, tzinfo=timezone.utc)
+        monkeypatch.setattr(repo, "latest_backup", lambda *args: Path("not-a-time"))
+        assert runner._after_last(Guest("1", "vm", "a", "h1"), now) == now
+        monkeypatch.setattr(repo, "latest_backup", lambda *args: None)
+        assert runner._after_last(Guest("1", "vm", "a", "h1"), now) == now
+    finally:
+        runner.close()
+
+
+def test_two_backups_to_one_target_share_its_write_controller(repo, tmp_path):
+    guest = Guest("1", "vm", "a", "h1")
+    other_repo = Repository(TargetConfig(name="u", path=str(tmp_path / "other")))
+    (tmp_path / "other").mkdir()
+    other_repo.open()
+    first = BackupRunner(Tuning(chunk_size_mib=1), MemoryPlatform([guest], {"1": [MemoryDisk("disk0", b"x" * 100)]}), repo)
+    second = BackupRunner(Tuning(chunk_size_mib=1), MemoryPlatform([guest], {"1": [MemoryDisk("disk0", b"y" * 300)]}),
+                          repo)
+    elsewhere = BackupRunner(Tuning(chunk_size_mib=1), MemoryPlatform([guest], {}), other_repo)
+    try:
+        assert first.controller.controller is second.controller.controller  # one destination, one controller
+        assert elsewhere.controller.controller is not first.controller.controller
+        [a] = first.run([guest])
+        [b] = second.run([guest])
+    finally:
+        for runner in (first, second, elsewhere):
+            runner.close()
+    assert a.ok and b.ok
+    # Each backup reports what it wrote, not what the other one did
+    assert first.controller.stats()["raw_bytes"] == 100
+    assert second.controller.stats()["raw_bytes"] == 300

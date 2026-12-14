@@ -1,8 +1,11 @@
 {% extends "antigrafa/base.html" %}
 {% comment %}
-The pages of the interface (backup, restore): the header with the tabs, the page's own form, then the
-run panel and the list of the page's runs (the Backup page: the backups, and the prune and gc jobs).
-One run at a time for the whole server: the other page's running run is pointed to, not shown.
+The pages of the interface (jobs, restore): the header with the tabs, the page's own form, then the
+run panel and the list of the page's runs (the Jobs page: the backups, and the prune and gc jobs).
+Several runs at once: a run that cannot start yet shows as "waiting", with what it waits for, and can
+be cancelled. A run of the other page, or of the scheduler, is pointed to in a banner. The queue lists
+the runs that wait for their turn, wherever they were started (this page, the scheduler, the command
+line), first to start first: each can be moved up or down, or cancelled before it starts.
 {% endcomment %}
 {% block body %}
 {% include "antigrafa/header.html" %}
@@ -11,6 +14,17 @@ One run at a time for the whole server: the other page's running run is pointed 
   <section id="other-run" class="hidden"><p id="other-run-text" style="margin: 0;"></p></section>
 
   {% block content %}{% endblock %}
+
+  <section id="queue-box" class="hidden">
+    <h2>Queue</h2>
+    <p class="muted">Waiting for their turn, first to start first: only the first one starts when a slot is free,
+      so nothing overtakes a run. A deletion, a retention or a garbage collection starts once nothing else runs.</p>
+    <table id="queue">
+      <thead><tr><th>#</th><th>What</th><th>Started by</th><th>Waiting since</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <p class="error" id="queue-error"></p>
+  </section>
 
   <section id="run" class="hidden">
     <div class="row" style="justify-content: space-between; align-items: center; margin-bottom: 8px;">
@@ -48,7 +62,8 @@ One run at a time for the whole server: the other page's running run is pointed 
 {% include "antigrafa/helpers.html" %}
 <script>
 "use strict";
-const PAGE = "{{ page }}";  // backup or restore
+const PAGE = "{{ page }}";  // jobs or restore
+const PAGE_RUN = PAGE === "restore" ? "restore" : "backup";  // what this page starts, in messages
 const PAGE_KINDS = PAGE === "restore" ? ["restore"] : ["backup", ...MAINTENANCE];  // the runs this page shows
 const PAGES = RUN_PAGES;
 let selectedRun = null;   // run shown; null: the most recent one of this page
@@ -56,7 +71,8 @@ let scrollToRun = false;  // opened from a link to one run: scroll to it once it
 let shownRun = null;      // run whose log is on screen
 let logTotal = 0;         // log lines of that run already shown
 let timer = null;
-let busy = false;         // a backup or a restore is running (one at a time)
+let asking = 0;           // the last refresh started: the answer of an older one is dropped
+let busy = false;         // something runs or waits, here or in the scheduler
 let onStatus = () => {};  // the page's own reaction to busy changing
 
 {
@@ -129,9 +145,12 @@ function showRun(run) {
   if (run.cancelled_by) info += ` · cancelled by ${run.cancelled_by}`;
   $("run-info").textContent = info;
   $("run-error").textContent = run.error;
-  $("run-message").textContent = run.message || "";
-  $("cancel-button").classList.toggle("hidden", run.state !== "running");
+  $("run-message").textContent = run.state === "waiting" ? `Waiting ${run.waiting}. It starts on its own once `
+    + "its turn comes; cancel it to drop it." : (run.message || "");
+  $("run-message").className = run.state === "waiting" ? "muted" : "state-ok";
+  $("cancel-button").classList.toggle("hidden", run.state !== "running" && run.state !== "waiting");
   $("cancel-button").dataset.kind = run.kind;
+  $("cancel-button").dataset.state = run.state;
   $("cancel-button").dataset.run = run.id;
   showProgress(run);
   showResults(run);
@@ -167,7 +186,8 @@ function showRuns(runs) {
   $("runs-empty").classList.toggle("hidden", runs.length > 0);
 }
 
-// The run of the other page, or of the scheduler, that keeps this one from starting
+// What runs on the other page, or in the scheduler: what is started here runs alongside it, or
+// waits for its turn
 function showOtherRun(active, external) {
   const other = active && !PAGE_KINDS.includes(active.kind) ? active : null;
   // A job of the scheduler is in the runs list, followed like the others: no banner for it
@@ -177,23 +197,80 @@ function showOtherRun(active, external) {
     if (elsewhere) {
       const since = elsewhere.since ? ` since ${time(elsewhere.since)}` : "";
       $("other-run-text").textContent = `${elsewhere.label[0].toUpperCase()}${elsewhere.label.slice(1)} is running`
-        + `${since}: a ${PAGE} can start once it has ended.`;
+        + `${since}. A ${PAGE_RUN} started now runs alongside it, or waits for its turn.`;
     }
     return;
   }
   const what = KIND_NAMES[other.kind] || other.kind;
   const text = $("other-run-text");
   text.replaceChildren(
-    el("span", `${what} #${other.id} is running (${other.job ? "job " + other.job + ", " : ""}started by ${other.user}): `
-      + `a ${PAGE} can start once it has ended. `),
+    el("span", `${what} #${other.id} is ${other.state === "waiting" ? "waiting" : "running"} `
+      + `(${other.job ? "job " + other.job + ", " : ""}started by ${other.user}). `
+      + `A ${PAGE_RUN} started now runs alongside it, or waits for its turn. `),
   );
   const link = el("a", `See ${what.toLowerCase()} #${other.id}`);
   link.href = `${PAGES[other.kind]}?run=${encodeURIComponent(other.id)}`;
   text.append(link);
 }
 
+// The runs waiting for their turn, wherever they were started
+function showQueue(queue) {
+  const tbody = $("queue").querySelector("tbody");
+  tbody.replaceChildren();
+  queue.forEach((q, i) => {
+    const tr = el("tr");
+    const what = el("td", q.label[0].toUpperCase() + q.label.slice(1));
+    if (q.run !== null && q.run !== undefined) {
+      what.style.cursor = "pointer";
+      what.addEventListener("click", () => { selectedRun = q.run; refresh(); });
+    }
+    if (q.cancelled) what.append(el("span", " · cancelling", "muted"));
+    const by = {web: "the web page", scheduler: "the scheduler", cli: "the command line"}[q.by] || q.by || "?";
+    const actions = el("td");
+    actions.style.whiteSpace = "nowrap";
+    const button = (text, title, disabled, action) => {
+      const b = el("button", text);
+      b.type = "button";
+      b.title = title;
+      b.disabled = disabled || q.cancelled;
+      b.addEventListener("click", action);
+      actions.append(b, " ");
+    };
+    button("↑", "Move up: starts before the run above", i === 0, () => moveQueued(q, "up"));
+    button("↓", "Move down: starts after the run below", i === queue.length - 1, () => moveQueued(q, "down"));
+    button("Cancel", "Cancel it: it never starts", false, () => cancelQueued(q));
+    tr.append(el("td", String(q.position)), what, el("td", by + (q.user ? ` (${q.user})` : "")),
+      el("td", q.since ? time(q.since) : ""), actions);
+    tbody.append(tr);
+  });
+  $("queue-box").classList.toggle("hidden", !queue.length);
+}
+
+async function moveQueued(q, direction) {
+  $("queue-error").textContent = "";
+  try {
+    showQueue((await call(`/api/queue/${encodeURIComponent(q.id)}/move`,
+      {method: "POST", body: JSON.stringify({direction})})).queue);
+  } catch (e) {
+    $("queue-error").textContent = e.message;
+  }
+  refresh();
+}
+
+async function cancelQueued(q) {
+  if (!confirm(`Cancel ${q.label}? It has not started yet: it never will.`)) return;
+  $("queue-error").textContent = "";
+  try {
+    showQueue((await call(`/api/queue/${encodeURIComponent(q.id)}/cancel`, {method: "POST"})).queue);
+  } catch (e) {
+    $("queue-error").textContent = e.message;
+  }
+  refresh();
+}
+
 async function refresh() {
   clearTimeout(timer);
+  const asked = ++asking;  // two at once (the timer, a click) would show the same log lines twice
   let active = false;
   try {
     const params = new URLSearchParams({kind: PAGE_KINDS.join(",")});
@@ -201,12 +278,15 @@ async function refresh() {
     const target = selectedRun !== null ? selectedRun : shownRun;
     if (target !== null && target === shownRun) params.set("logs_after", logTotal);
     let data = await call(`{% url 'status' %}?${params}`);
+    if (asked !== asking) return;
     if (data.run && data.run.id !== shownRun && params.has("logs_after")) {
       // another run started meanwhile: its whole log, not the end of the previous one
       params.delete("logs_after");
       data = await call(`{% url 'status' %}?${params}`);
+      if (asked !== asking) return;
     }
     showRuns(data.runs);
+    showQueue(data.queue || []);
     showRun(data.run);
     if (scrollToRun && data.run && data.run.id === selectedRun) {
       scrollToRun = false;
@@ -219,14 +299,16 @@ async function refresh() {
   } catch (e) {
     $("run-error").textContent = e.message;
   } finally {
-    timer = setTimeout(refresh, active ? 1000 : 5000);
+    if (asked === asking) timer = setTimeout(refresh, active ? 1000 : 5000);
   }
 }
 
 async function cancelRun() {
   const id = $("cancel-button").dataset.run;
   const kind = $("cancel-button").dataset.kind;
-  const question = kind === "restore"
+  const question = $("cancel-button").dataset.state === "waiting"
+    ? `Cancel ${(KIND_NAMES[kind] || kind).toLowerCase()} #${id}? It has not started yet: it never will.`
+    : kind === "restore"
     ? `Cancel restore #${id}? What it created is removed and the guest unlocked (a guest it already stopped stays stopped).`
     : MAINTENANCE.includes(kind)
     ? `Cancel ${KIND_NAMES[kind].toLowerCase()} #${id}? What it already removed stays removed; it stops there.`

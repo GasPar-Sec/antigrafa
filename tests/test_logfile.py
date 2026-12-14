@@ -64,7 +64,7 @@ def test_the_file_is_archived_in_a_zip_past_the_limit(tmp_path, logger):
     assert not list((tmp_path / "logs").glob("*.rotating"))  # the uncompressed copy is gone
 
 
-def test_tar_gz_archives(tmp_path, logger):
+def test_tar_gz_archives_hold_the_log_under_its_name(tmp_path, logger):
     h = _handler(logger, tmp_path / "antigrafa.log", compression="tar.gz")
     logger.info("y" * 300)
     logger.info("after")
@@ -86,6 +86,67 @@ def test_only_the_most_recent_archives_are_kept(tmp_path, logger):
     texts = [_member(a)[1] for a in archives]
     assert ["line 2" in texts[0], "line 3" in texts[1], "line 4" in texts[2]] == [True, True, True]
     assert "line 5" in (tmp_path / "antigrafa.log").read_text(encoding="utf-8")
+
+
+def test_archives_of_the_same_second_and_tick_keep_their_order(tmp_path, logger):
+    """Linux dates a file by ticks of a few milliseconds: archives written in a row can
+    have the same time. Their names then give the order: the stamp, then -2, -3... -10."""
+    h = _handler(logger, tmp_path / "antigrafa.log", max_archives=3)
+    stamp = "2026-12-08T19-00-00"
+    names = [f"antigrafa-{stamp}.log.zip"] + [f"antigrafa-{stamp}-{n}.log.zip" for n in (2, 3, 9, 10)]
+    names.append("antigrafa-2026-12-08T19-00-01.log.tar.gz")  # the next second, another compression
+    same = time.time_ns()
+    for name in reversed(names):  # created newest first: the creation order does not decide
+        (tmp_path / name).write_bytes(b"")
+        os.utime(tmp_path / name, ns=(same, same))
+    assert [a.name for a in h.archives()] == names
+    h.prune()
+    assert [a.name for a in h.archives()] == names[-3:]  # the oldest removed, not the newest
+
+
+def test_an_archive_never_takes_the_name_of_one_pruned_in_the_same_second(tmp_path, logger, monkeypatch):
+    """The first archive of a second, pruned, freed its name: the next one of that second
+    took it and, written in the same tick as the one before, passed for the oldest and
+    was pruned instead of it (the pipeline failed now and then on Linux)."""
+
+    class Frozen(logfile.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 10, 9, 0, 0)
+
+    monkeypatch.setattr(logfile, "datetime", Frozen)  # every archive in the same second
+    h = _handler(logger, tmp_path / "antigrafa.log", max_archives=3)
+    same = time.time_ns()
+    for i in range(6):
+        logger.info("line %d %s", i, "z" * 250)
+        h.wait()
+        for archive in h.archives():  # every archive written in the same tick
+            os.utime(archive, ns=(same, same))
+    stamp = "2026-12-10T09-00-00"
+    assert [a.name for a in h.archives()] == [f"antigrafa-{stamp}-{n}.log.zip" for n in (3, 4, 5)]
+    texts = [_member(a)[1] for a in h.archives()]
+    assert ["line 2" in texts[0], "line 3" in texts[1], "line 4" in texts[2]] == [True, True, True]
+
+
+def test_a_new_archive_comes_after_those_of_its_second_in_any_compression(tmp_path, logger):
+    h = _handler(logger, tmp_path / "antigrafa.log")
+    stamp = "2026-12-10T09-00-00"
+    for name in (f"antigrafa-{stamp}-2.log.tar.gz", f"antigrafa-{stamp}-3.log.zip",
+                 "antigrafa-2026-12-10T09-00-01-7.log.zip"):  # another second: not counted
+        (tmp_path / name).write_bytes(b"")
+    assert h._archive_name(stamp).name == f"antigrafa-{stamp}-4.log.zip"
+    assert h._archive_name("2026-12-10T09-00-02").name == "antigrafa-2026-12-10T09-00-02.log.zip"
+
+
+def test_archives_with_unexpected_names_come_first(tmp_path, logger):
+    h = _handler(logger, tmp_path / "antigrafa.log")
+    names = ["antigrafa-old.log.zip", "antigrafa-2026-12-08T19-00-00-x.log.zip",
+             "antigrafa-2026-12-08T19-00-00.log.zip"]
+    same = time.time_ns()
+    for name in names:
+        (tmp_path / name).write_bytes(b"")
+        os.utime(tmp_path / name, ns=(same, same))
+    assert [a.name for a in h.archives()] == sorted(names[:2]) + names[2:]
 
 
 def test_no_archive_kept_with_max_archives_zero(tmp_path, logger):
@@ -111,7 +172,7 @@ def test_archives_of_both_compressions_count_together(tmp_path, logger):
     assert names[0] == "antigrafa-2020-01-03T00-00-00.log.zip" and names[1].endswith(".log.tar.gz")
 
 
-def test_compression_level(tmp_path, logger):
+def test_a_higher_compression_level_gives_a_smaller_archive(tmp_path, logger):
     sizes = {}
     for level in (0, 9):
         h = _handler(logger, tmp_path / str(level) / "antigrafa.log", max_bytes=10**9, level=level)
@@ -256,7 +317,7 @@ def test_record_format_has_the_date_process_and_module(tmp_path, logger):
     assert line[4] == "-" and line[10] == " "  # 2026-11-20 10:15:00.123
 
 
-def test_unknown_compression():
+def test_an_unknown_compression_is_refused():
     with pytest.raises(ValueError, match="unknown compression"):
         ArchivingFileHandler("x.log", 100, 5, compression="arj")
 
@@ -325,7 +386,7 @@ def test_outside_program_missing_falls_back_to_zip(tmp_path, logger, monkeypatch
     ("compression", "names", "folder", "exe"),
     [("rar", ["rar"], "WinRAR", "Rar.exe"), ("7z", ["7z", "7zz", "7za"], "7-Zip", "7z.exe")],
 )
-def test_find_program(tmp_path, compression, names, folder, exe):
+def test_the_archiver_is_found_in_the_path_or_program_files(tmp_path, compression, names, folder, exe):
     # Every usual name is tried in the PATH, in order
     for name in names:
         found = logfile.find_program(compression, which=lambda n, want=name: f"/usr/bin/{n}" if n == want else None)

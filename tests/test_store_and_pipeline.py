@@ -39,7 +39,7 @@ def test_store_dedup_and_corruption(store):
         store.read(d1)
 
 
-def test_index_roundtrip(tmp_path):
+def test_an_index_reads_back_as_written(tmp_path):
     digests = [bytes([i]) * 32 for i in range(5)]
     write_index(tmp_path / "x.fidx", 12345, CHUNK, digests)
     assert read_index(tmp_path / "x.fidx") == (12345, CHUNK, digests)
@@ -312,7 +312,7 @@ def test_parallel_restore_gives_the_same_image(store, tmp_path, workers):
     assert seen == [CHUNK] * 6 + [100]
 
 
-def test_all_zero_chunks_are_known_by_their_digest_and_not_read(store, tmp_path):
+def test_all_zero_chunks_are_known_by_their_digest_and_not_read(store):
     from antigrafa.chunkstore import digest_of
 
     zero = digest_of(bytes(CHUNK))
@@ -326,7 +326,7 @@ def test_all_zero_chunks_are_known_by_their_digest_and_not_read(store, tmp_path)
     assert plain.getvalue() == bytes(CHUNK) + data + bytes(CHUNK)
 
 
-def test_restore_stops_on_a_damaged_chunk(store, tmp_path):
+def test_restore_stops_on_a_damaged_chunk(store):
     good = store.insert(os.urandom(CHUNK))
     bad = store.insert(os.urandom(CHUNK))
     store.path_for(bad).write_bytes(b"garbage")

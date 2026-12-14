@@ -161,3 +161,77 @@ def test_adjustments_are_details_shown_with_v_only(caplog):
     assert any("parallel writes" in m for m in messages)
     assert any(m.startswith("zstd level") for m in messages)
     assert any(m.startswith("host pve1: iowait") for m in messages)
+
+
+def test_backups_to_one_destination_share_its_controller_and_keep_their_own_totals():
+    from antigrafa.adaptive import Destinations
+
+    places = Destinations()
+    tuning = WriteTuning(start_concurrency=3)
+    first, second = places.share("/mnt/nfs", tuning), places.share("/mnt/nfs", tuning)
+    assert first.controller is second.controller and first.limiter is second.limiter
+    assert places.share("/mnt/other", tuning).controller is not first.controller  # another destination
+    assert places.share("/mnt/nfs", WriteTuning(start_concurrency=4)).controller is not first.controller
+
+    first.record(0.01, 0.01, 4 * MiB, 2 * MiB)
+    second.record(0.01, 0.01, 8 * MiB, 3 * MiB)
+    second.record(0.01, 0.01, 8 * MiB, 3 * MiB)
+    # The controller saw every write; each backup reports its own
+    assert (first.controller.total_raw, first.controller.total_stored) == (20 * MiB, 8 * MiB)
+    assert first.stats() == {"concurrency": 3, "level": 3, "latency_ms": 10.0,
+                             "raw_bytes": 4 * MiB, "stored_bytes": 2 * MiB}
+    assert (second.stats()["raw_bytes"], second.stats()["stored_bytes"]) == (16 * MiB, 6 * MiB)
+
+
+def test_a_destination_slowing_down_slows_every_backup_that_writes_to_it():
+    from antigrafa.adaptive import Destinations
+
+    clock = FakeClock()
+    places = Destinations()
+    first, second = places.share("/mnt/nfs"), places.share("/mnt/nfs")
+    first.controller._clock = clock  # the shared controller, its clock faked
+    first.controller._reset_window(clock())
+    first.limiter._waits += 1
+    for share in (first, second, first, second, first):
+        share.record(0.05, 2.0, 4 * MiB, 2 * MiB)  # each backup sees slow writes
+    clock.t += 3
+    second.record(0.05, 2.0, 4 * MiB, 2 * MiB)
+    assert first.concurrency == second.concurrency == 1  # 2 * 0.7: one limit for both
+    assert first.level == second.level == 4  # and one compression level
+
+
+def test_a_destination_controller_lives_as_long_as_a_backup_uses_it():
+    import gc
+    import weakref
+
+    from antigrafa.adaptive import Destinations
+
+    places = Destinations()
+    share = places.share("/mnt/nfs")
+    controller = weakref.ref(share.controller)
+    assert places.share("/mnt/nfs").controller is controller()  # while one is in use
+    del share
+    gc.collect()
+    assert controller() is None  # no backup left: forgotten
+    assert places.share("/mnt/nfs").controller is not None  # the next one starts afresh
+
+
+def test_the_shared_limit_holds_writes_from_every_backup():
+    from antigrafa.adaptive import Destinations
+
+    places = Destinations()
+    first, second = places.share("/t", WriteTuning(start_concurrency=1)), places.share("/t", WriteTuning(start_concurrency=1))
+    first.limiter.acquire()  # one backup writes
+    done = threading.Event()
+
+    def other():
+        second.limiter.acquire()  # the other one waits for it
+        done.set()
+
+    th = threading.Thread(target=other)
+    th.start()
+    assert not done.wait(0.1)
+    first.limiter.release()
+    assert done.wait(1)
+    th.join()
+    second.limiter.release()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 import time
 from collections.abc import Iterator
@@ -13,27 +14,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import operations
+from .catalog import CatalogCorrupted
+from .chunkstore import ChunkCorrupted
 from .config import Config, ConfigError, default_config_path, load_config
-from .index import read_dynamic_index, read_index
+from .index import IndexCorrupted, read_dynamic_index, read_index
 from .pipeline import READ_AHEAD, in_order, restore_stream
 from .operations import new_data_line, open_platform, open_repository, report_lines, select_guests
 from .platforms.base import AccessDenied, PlatformError
-from .progress import Progress, ProgressLogHandler, human_bytes, human_duration
+from .progress import Progress, ProgressLogHandler, human_bytes
 from .restore import FilesDisk, disk_digests
 from .ssh import RemoteCommandError
+from .tarstream import TarError
 from .cleanup import RunBusy
-from .targets import (BackupNotFound, LockUnreadable, ManifestUnreadable, TargetUnavailable, backup_manifest,
-                      backup_time, backup_uuid, lock_end)
+from .runlock import RunCancelled
+from .targets import (BackupNotFound, LockUnreadable, ManifestUnreadable, Repository, TargetUnavailable,
+                      backup_manifest, backup_time, backup_uuid, lock_end)
 
 log = logging.getLogger("antigrafa")
 
-
-# Kept under their old names (tests and older code)
-_platform = open_platform
-_repo = open_repository
-
-
-_human = human_bytes
 
 # -q: -1, default: 0, -v: 1, -vv: 2
 LOG_LEVELS = {-1: logging.WARNING, 0: logging.INFO, 1: logging.DEBUG}
@@ -43,7 +41,7 @@ LOG_FORMAT_DETAILED = "%(asctime)s.%(msecs)03d %(levelname)-7s [%(threadName)s] 
 
 
 def cmd_guests(cfg: Config, args) -> int:
-    platform = _platform(cfg, args.source)
+    platform = open_platform(cfg, args.source)
     guests = platform.guests()
     if not guests:
         platform.check_access([])  # nothing visible: no guest, or no right?
@@ -54,17 +52,27 @@ def cmd_guests(cfg: Config, args) -> int:
 
 @contextmanager
 def _run_lock(cfg: Config, info: dict) -> Iterator[None]:
-    """The run lock, waiting for the backup, restore or deletion running elsewhere (the
-    scheduler, the web page): one run at a time, so a garbage collection never removes a
-    chunk that a run is writing or reading."""
+    """The run lock, waiting for its turn: a backup or a restore for one of the
+    ``max_parallel_jobs`` run slots; a deletion, a prune or a garbage collection until no
+    backup or restore runs anywhere (the scheduler, the web page, another command), so that
+    it never removes a chunk a run is writing or reading. Ctrl+C gives up."""
     import threading
 
-    from .runlock import RunLock, describe
+    from .runlock import EXCLUSIVE, describe, for_run
 
-    lock = RunLock(cfg.scheduler.directory)
+    what = info["what"]
+    lock = for_run(cfg.scheduler.directory, what, cfg.tuning.max_parallel_jobs)
+
+    def waiting(holder) -> None:
+        if holder and holder.get("id"):  # a run before it in the queue
+            log.info("waiting in the queue, after %s (Ctrl+C to give up)", describe(holder))
+        elif what in EXCLUSIVE:
+            log.info("waiting until no backup or restore runs (now: %s; Ctrl+C to give up)", describe(holder))
+        else:
+            log.info("waiting for %s to end", describe(holder))
+
     try:
-        lock.acquire({"by": "cli", **info}, threading.Event(),
-                     on_wait=lambda holder: log.info("waiting for %s to end", describe(holder)))
+        lock.acquire({"by": "cli", **info}, threading.Event(), on_wait=waiting)
     except OSError as exc:
         raise ConfigError(f"cannot take the run lock in {cfg.scheduler.directory}: {exc}") from None
     try:
@@ -75,16 +83,18 @@ def _run_lock(cfg: Config, info: dict) -> Iterator[None]:
 
 def cmd_backup(cfg: Config, args) -> int:
     from .jobs import BackupRunner
+    from .runlock import locks_dir
 
-    platform = _platform(cfg, args.source)
+    platform = open_platform(cfg, args.source)
     guests = select_guests(platform.guests(), args.guest, args.all, args.exclude)
     # Every right checked before the first snapshot: missing one stops everything
     platform.check_access(guests)
 
     progress = args.progress_bar
     with _run_lock(cfg, {"what": "backup"}):
-        repo = _repo(cfg, args.target, claim=True)
-        runner = BackupRunner(cfg.tuning, platform, repo, progress=progress, full_read=args.full_read)
+        repo = open_repository(cfg, args.target, claim=True)
+        runner = BackupRunner(cfg.tuning, platform, repo, progress=progress, full_read=args.full_read,
+                              locks=locks_dir(cfg.scheduler.directory))
         started = datetime.now().astimezone()
         start = time.monotonic()
         try:
@@ -126,7 +136,7 @@ def _lock_days(repo) -> int:
 
 
 def cmd_list(cfg: Config, args) -> int:
-    repo = _repo(cfg, args.target)
+    repo = open_repository(cfg, args.target)
     days = _lock_days(repo)
     for path, m, unreadable in repo.scan_backups():
         protected = "  protected" if repo.is_protected(repo.root / path) else ""
@@ -139,7 +149,7 @@ def cmd_list(cfg: Config, args) -> int:
         disks = m.get("disks") or []
         total = sum(d.get("size", 0) for d in disks)
         name = (m.get("guest") or {}).get("name", "")
-        print(f"{path:<48} {uuid}  {name:<20} {len(disks)} disk(s)  {_human(total)}{protected}")
+        print(f"{path:<48} {uuid}  {name:<20} {len(disks)} disk(s)  {human_bytes(total)}{protected}")
     return 0
 
 
@@ -152,7 +162,7 @@ def _confirm(question: str) -> bool:
 def cmd_delete(cfg: Config, args) -> int:
     from . import cleanup, garbage
 
-    repo = _repo(cfg, args.target)
+    repo = open_repository(cfg, args.target)
     before = cleanup.parse_before(args.before) if args.before else None
     if before is not None and not args.guest:
         raise ConfigError("--before only applies with --guest")
@@ -166,7 +176,7 @@ def cmd_delete(cfg: Config, args) -> int:
         print("no backup to delete")
         return 0
     for b in selection.chosen:
-        print(f"{b.path:<48} {b.label:<24} {_human(b.size)}")
+        print(f"{b.path:<48} {b.label:<24} {human_bytes(b.size)}")
     for warning in selection.warnings:
         log.warning("%s", warning)
     count = len(selection.chosen)
@@ -182,7 +192,7 @@ def cmd_delete(cfg: Config, args) -> int:
     if not args.yes and not _confirm(f"Delete these {count} backup(s) from {repo.cfg.name}?"):
         print("nothing deleted")
         return 1
-    with cleanup.run_lock(cfg.scheduler.directory, {"by": "cli", "what": "deletion"}):
+    with _run_lock(cfg, {"what": "deletion"}):
         repo.claim(operations.machine_id(cfg))  # the paths stay the same if the folder moves
         if args.gc:
             progress = _items(args.progress_bar, "free")
@@ -200,7 +210,7 @@ def cmd_delete(cfg: Config, args) -> int:
 
 
 def cmd_prune(cfg: Config, args) -> int:
-    from . import cleanup, prune
+    from . import prune
 
     scope = prune.jobs_in_scope(cfg, args.job)
     targets = prune.targets_of(cfg, scope, args.target)
@@ -226,7 +236,7 @@ def cmd_prune(cfg: Config, args) -> int:
         print("nothing deleted")
         return 1
     # Planned again under the lock: what changed since the preview is taken into account
-    with cleanup.run_lock(cfg.scheduler.directory, {"by": "cli", "what": "prune"}):
+    with _run_lock(cfg, {"what": "prune"}):
         outcomes = prune.prune(cfg, scope, targets, by="the command line")
     for line in prune.report_lines(outcomes):
         print(line)
@@ -252,14 +262,14 @@ def _items(progress: Progress, label: str) -> Progress:
 
 
 def cmd_gc(cfg: Config, args) -> int:
-    from . import cleanup, garbage
+    from . import garbage
 
     targets = [cfg.target(args.target).name] if args.target else sorted(cfg.targets)
     progress = _items(args.progress_bar, "gc")
     if args.dry_run:
         results = garbage.collect_targets(cfg, targets, dry_run=True, progress=progress)
     else:
-        with cleanup.run_lock(cfg.scheduler.directory, {"by": "cli", "what": "garbage collection"}):
+        with _run_lock(cfg, {"what": "garbage collection"}):
             results = garbage.collect_targets(cfg, targets, progress=progress)
     progress.finish()
     for result in results:
@@ -274,8 +284,110 @@ def cmd_gc(cfg: Config, args) -> int:
     return 1 if garbage.summary(results)["error"] else 0
 
 
+def cmd_snapshots(cfg: Config, args) -> int:
+    from . import snapshots
+
+    if args.all and (args.guest or args.leftovers):
+        raise ConfigError("--all is every snapshot of this server: not with --guest or --leftovers")
+    scope = snapshots.Scope(args.leftovers, tuple(args.guest or ()), every=args.all) if args.delete else None
+    # A guest id may exist in several sources: --guest needs --source then
+    names = [args.source] if args.source or args.guest or not cfg.sources else sorted(cfg.sources)
+    incomplete = False
+    plans = []
+    for name in names:
+        platform = open_platform(cfg, name)
+        if len(names) > 1:
+            print(f"Source {name}:")
+        entries, problems = snapshots.survey(cfg, platform, args.guest)
+        for problem in problems:
+            incomplete = True
+            log.warning("%s", problem)
+        _print_snapshots(entries, problems, args)
+        if scope is not None:
+            chosen, kept = snapshots.choose(entries, scope)
+            for line in kept:
+                log.warning("not deleted: %s", line)
+            plans.append((platform, chosen))
+    if scope is None:
+        return 1 if incomplete else 0
+
+    total = sum(len(chosen) for _, chosen in plans)
+    if not total and not args.all:
+        print("nothing to delete")
+        return 1 if incomplete else 0
+    _print_deletion(plans, total)
+    if args.dry_run:
+        print("dry run: nothing changed")
+        return 1 if incomplete else 0
+    if total and not args.yes and not _confirm(f"Delete these {total} snapshot(s)?"):
+        print("nothing deleted")
+        return 1
+    with _run_lock(cfg, {"what": "snapshot deletion"}):
+        done = [(platform.name, snapshots.remove(cfg, platform, scope, chosen)) for platform, chosen in plans]
+    deleted_all = _report_deletion(done)
+    if args.all:
+        return 0 if _report_retired(done) else 1
+    return 0 if deleted_all and not incomplete else 1
+
+
+def _print_snapshots(entries, problems, args) -> None:
+    from . import snapshots
+
+    shown, what = entries, ""
+    if args.all:
+        shown, what = [e for e in entries if e.ours], " of this server"
+    elif args.leftovers:
+        shown, what = [e for e in entries if e.ours and e.state != snapshots.BASE], " left over"
+    for e in shown:
+        _print_snapshot(e)
+    if not shown:
+        print(f"no Antigrafa snapshot{what} on the nodes" + (" looked at" if problems else ""))
+
+
+def _print_deletion(plans, total: int) -> None:
+    from . import snapshots
+
+    print()
+    print(f"To delete: {total} snapshot(s)")
+    for _, chosen in plans:
+        for e in chosen:
+            print(f"  {e.snapshot.host}: {e.snapshot.path}")
+    bases = sum(e.state == snapshots.BASE for _, chosen in plans for e in chosen)
+    if bases:
+        print(f"{bases} of them: base of a next backup, which will read the whole disk once")
+
+
+def _report_deletion(done) -> bool:
+    """True when nothing failed."""
+    failed, changed = sum(len(r.failed) for _, r in done), sum(r.changed for _, r in done)
+    print(f"{sum(len(r.deleted) for _, r in done)} snapshot(s) deleted" + (f", {failed} failed" if failed else "")
+          + (f", {changed} changed meanwhile and left alone" if changed else ""))
+    return not failed
+
+
+def _report_retired(done) -> bool:
+    """``--all``: True when nothing of this server is left on any source."""
+    from . import snapshots
+
+    for name, removal in done:
+        for line in snapshots.retired_lines(name, removal):
+            print(line)
+    complete = all(removal.complete for _, removal in done)
+    if complete:
+        print("Stop the jobs of this server before you retire it: its next backup would make new snapshots.")
+    return complete
+
+
+def _print_snapshot(e) -> None:
+    s = e.snapshot
+    guest = s.guest.label if s.guest else f"guest {s.guest_id}"
+    used = human_bytes(s.used) if s.used is not None else "-"
+    print(f"{guest:<28} {s.host:<10} {s.storage:<8} {e.age():>6} {used:>10}  {s.path}")
+    print(f"    {e.why}" + (f"; guest locked ({s.lock})" if s.lock else ""))
+
+
 def cmd_protect(cfg: Config, args) -> int:
-    repo = _repo(cfg, args.target)
+    repo = open_repository(cfg, args.target)
     days = _lock_days(repo)
     for name in args.backups:
         try:
@@ -291,7 +403,7 @@ def cmd_protect(cfg: Config, args) -> int:
 
 
 def cmd_verify(cfg: Config, args) -> int:
-    repo = _repo(cfg, args.target)
+    repo = open_repository(cfg, args.target)
     snaps = [repo.find_backup(args.snapshot)] if args.snapshot else [p for p, _, _ in repo.scan_backups()]
     # Indexes first (small): the number of distinct chunks gives the progress total
     # A "files" disk: its catalog's chunks, then those it points to, read here (they are
@@ -312,8 +424,10 @@ def cmd_verify(cfg: Config, args) -> int:
             try:
                 disk, disk_ends = disk_digests(repo.store, snap_dir, d)
             except Exception as exc:
-                problem = f"{d.get('key')}: catalog unreadable: {exc or type(exc).__name__}"
+                what = "catalog" if d.get("format") == "files" else "index"
+                problem = f"{d.get('key')}: {what} unreadable: {exc or type(exc).__name__}"
                 log.error("%s: %s", snap, problem)
+                digests += _catalog_chunks(snap_dir, d)  # which of them is damaged
                 continue
             digests += disk
             ends += disk_ends
@@ -353,16 +467,87 @@ def cmd_verify(cfg: Config, args) -> int:
             print(f"{'ERROR' if found else 'OK   '} {snap}" + (f" ({', '.join(found)})" if found else ""))
         bad += len(found)
     progress.finish()
+    if errors:
+        _quarantine(cfg, repo, sorted(errors))
     return 1 if bad else 0
+
+
+def _catalog_chunks(snap_dir: Path, disk: dict) -> list[bytes]:
+    """The chunks of the catalog itself ([]: not a "files" disk, or its index is unreadable)."""
+    if disk.get("format") != "files":
+        return []
+    try:
+        return [digest for _, digest in read_dynamic_index(snap_dir / disk["index"])[1]]
+    except (OSError, ValueError, KeyError, IndexCorrupted):
+        return []
+
+
+def _quarantine(cfg: Config, repo: Repository, digests: list[bytes]) -> None:
+    """The bad chunks out of the way: the next backup that has their data stores them again."""
+    try:
+        owner = repo.owner()
+        if owner is not None and owner != operations.machine_id(cfg):
+            log.warning("%s belongs to another Antigrafa machine: its damaged chunks are left in place", repo.root)
+            return
+        moved = sum(repo.store.quarantine(digest) for digest in digests)
+    except (OSError, ValueError, ConfigError) as exc:
+        log.error("the damaged chunks cannot be put in quarantine: %s", exc)
+        return
+    if moved:
+        print(f"{moved} bad chunk(s) in quarantine ({repo.store.bad_dir}): the next backup of each guest "
+              "stores again those it still has, then run verify again")
+    if moved < len(digests):
+        log.warning("%d chunk(s) left in place: good when read again, or not readable", len(digests) - moved)
+
+
+class RestoreFailed(Exception):
+    pass
 
 
 def cmd_restore(cfg: Config, args) -> int:
     with _run_lock(cfg, {"what": "restore"}):
-        return _restore_disk(cfg, args)
+        try:
+            return _restore_disk(cfg, args)
+        except (OSError, ChunkCorrupted, IndexCorrupted, CatalogCorrupted, TarError) as exc:
+            raise RestoreFailed(_restore_error(exc, args.output)) from exc
+
+
+def _restore_error(exc: Exception, output: str) -> str:
+    """One line on what stopped the restore, without a traceback."""
+    if isinstance(exc, ChunkCorrupted):
+        return f"a chunk of the backup is damaged ({exc}); antigrafa verify lists the backups it touches"
+    if not isinstance(exc, OSError):
+        return f"backup unreadable: {exc}"
+    if isinstance(exc, FileExistsError):
+        return f"{output}: already exists, never overwritten"
+    name = exc.filename
+    if name is None or os.fspath(name) == os.fspath(output):
+        return f"{output}: {exc.strerror or exc}"
+    if isinstance(exc, FileNotFoundError) and ".chunks" in Path(name).parts:
+        return f"chunk {Path(name).name} missing from the target; antigrafa verify lists the backups it touches"
+    return f"{name}: {exc.strerror or exc}"
+
+
+@contextmanager
+def _new_file(path: str) -> Iterator:
+    """The output file, created (an existing file is never overwritten), and removed
+    when the restore fails: a partial file is never left for a restored one."""
+    out = open(path, "xb")
+    try:
+        with out:
+            yield out
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError as exc:
+            log.warning("%s: partial file not removed: %s", path, exc.strerror or exc)
+        else:
+            log.info("%s: partial file removed", path)
+        raise
 
 
 def _restore_disk(cfg: Config, args) -> int:
-    repo = _repo(cfg, args.target)
+    repo = open_repository(cfg, args.target)
     snap_dir = repo.backup_dir(repo.find_backup(args.snapshot))
     m = backup_manifest(snap_dir)
     disk = next((d for d in m["disks"] if d["key"] == args.disk), None)
@@ -375,10 +560,10 @@ def _restore_disk(cfg: Config, args) -> int:
     size, chunk_size, digests = read_index(snap_dir / disk["index"])
     progress = args.progress_bar
     task = progress.task(size, name=args.disk)
-    with open(args.output, "xb") as out, task:  # "x": never overwrite
+    with _new_file(args.output) as out, task:
         restore_stream(repo.store, digests, out, size, on_chunk=task.advance, workers=args.jobs, chunk_size=chunk_size)
     progress.finish()
-    print(f"{args.output}: {_human(size)} restored ({disk['format']})")
+    print(f"{args.output}: {human_bytes(size)} restored ({disk['format']})")
     return 0
 
 
@@ -393,7 +578,7 @@ def _restore_files(repo, snap_dir, disk: dict, args) -> int:
         raise ConfigError(f"{args.path}: not in {args.disk}")
     progress = args.progress_bar
     written = 0
-    with open(args.output, "xb") as out, progress.task(None if path else files.size, name=args.disk,
+    with _new_file(args.output) as out, progress.task(None if path else files.size, name=args.disk,
                                                        approximate=True) as task:
         for piece in files.chunks():
             out.write(piece)
@@ -401,7 +586,7 @@ def _restore_files(repo, snap_dir, disk: dict, args) -> int:
             task.advance(len(piece))
     progress.finish()
     what = f"{args.path} from {args.disk}" if path else args.disk
-    print(f"{args.output}: {what} restored as a tar archive ({_human(written)}); extract it with "
+    print(f"{args.output}: {what} restored as a tar archive ({human_bytes(written)}); extract it with "
           "tar --numeric-owner --xattrs --xattrs-include='*' --acls -xpf")
     return 0
 
@@ -417,20 +602,22 @@ def _ask_guest_id(default: str, ask=input) -> str:
 def cmd_restore_guest(cfg: Config, args) -> int:
     from .platforms.base import RestoreRequest
     from .restore import restore_guest
+    from .runlock import locks_dir
 
-    repo = _repo(cfg, args.target)
+    repo = open_repository(cfg, args.target)
     backup = repo.find_backup(args.backup)
     manifest = backup_manifest(repo.backup_dir(backup))
     original = str((manifest.get("guest") or {}).get("id", ""))
     guest_id = args.id or _ask_guest_id(original)
-    platform = _platform(cfg, args.source or manifest.get("source"))
+    platform = open_platform(cfg, args.source or manifest.get("source"))
     request = RestoreRequest(guest_id=guest_id, host=args.host or "", storage=args.storage or "",
                              overwrite=args.overwrite, disk_only=args.disk_only, stop=args.stop or "",
                              start=args.start)
     progress = args.progress_bar
     try:
         with _run_lock(cfg, {"what": "restore"}):
-            done = restore_guest(platform, repo, backup, request, progress, jobs=args.jobs)
+            done = restore_guest(platform, repo, backup, request, progress, jobs=args.jobs,
+                                 locks=locks_dir(cfg.scheduler.directory))
     finally:
         progress.finish()
     print(done)
@@ -523,7 +710,7 @@ def _print_jobs(cfg: Config) -> None:
     status = scheduler_status(cfg.scheduler.directory)
     if status["alive"]:
         print(f"scheduler: running since {_when(status['started'])} (pid {status['pid']})"
-              + (f", running {status['running']}" if status["running"] else "")
+              + (f", running {', '.join(status['running'])}" if status["running"] else "")
               + (f", queue: {', '.join(status['queue'])}" if status["queue"] else ""))
     else:
         print("scheduler: not running (antigrafa scheduler): jobs only run with it")
@@ -535,11 +722,9 @@ def _print_jobs(cfg: Config) -> None:
                            f"{last.get('kept', 0)} kept")
             elif last.get("kind") == "gc":
                 outcome = (f"{last['state']} {_when(last['started'])}, {last.get('removed', 0)} chunk(s) removed "
-                           f"({_human(last.get('removed_bytes', 0))})")
+                           f"({human_bytes(last.get('removed_bytes', 0))})")
             else:
                 outcome = f"{last['state']} {_when(last['started'])}, {last['guests_ok']}/{last['guests_total']} OK"
-                if last.get("pruned"):
-                    outcome += f", {last['pruned'].get('deleted', 0)} old backup(s) deleted"
             if last.get("error"):
                 outcome += f": {last['error']}"
         else:
@@ -548,7 +733,9 @@ def _print_jobs(cfg: Config) -> None:
         print(f"{job['name']}{'' if job['enabled'] else ' (disabled)'}")
         print(f"  what:  {job['what']}")
         if job["retention"]:
-            print(f"  keep:  {job['retention']}" + ("; applied after each run" if job["prune_after"] else ""))
+            pruned_by = (f"; applied by {', '.join(job['pruned_by'])}" if job["pruned_by"]
+                         else "; no prune job applies it (antigrafa prune does)")
+            print(f"  keep:  {job['retention']}{pruned_by}")
         print(f"  when:  {job['schedule']}")
         print(f"  next:  {_when(job['next']) if job['enabled'] else '-'}")
         print(f"  last:  {outcome}")
@@ -558,13 +745,13 @@ def cmd_job_run(cfg: Config, args) -> int:
     import threading
 
     from .liverun import LiveRun
-    from .runlock import RunLock, describe
+    from .runlock import describe, for_run
     from .scheduler import execute_job
 
     job = cfg.jobs.get(args.name)
     if job is None:
         raise ConfigError(f"unknown job {args.name} ({', '.join(sorted(cfg.jobs)) or 'none configured'})")
-    lock = RunLock(cfg.scheduler.directory)
+    lock = for_run(cfg.scheduler.directory, job.type, cfg.tuning.max_parallel_jobs)
     stop = threading.Event()
     try:
         lock.acquire({"by": "cli", "job": job.name, "what": job.type}, stop,
@@ -637,6 +824,20 @@ def build_parser() -> argparse.ArgumentParser:
                    help='containers backed up file by file (container_format = "files"): read every file again')
     b.set_defaults(func=cmd_backup)
 
+    sn = sub.add_parser("snapshots", help="Antigrafa snapshots kept or left over on the sources: "
+                                          "list or delete them")
+    sn.add_argument("--source", help="name of a [source.<name>] section")
+    sn.add_argument("--guest", nargs="+", metavar="ID", help="only those of these guests")
+    sn.add_argument("--leftovers", action="store_true", help="only those no backup uses")
+    sn.add_argument("--all", action="store_true",
+                    help="every snapshot of this server, on every source: with --delete, before it is retired")
+    sn.add_argument("--delete", action="store_true",
+                    help="delete them, never those of another Antigrafa server: with --leftovers, only those no "
+                         "backup uses; with --guest alone or --all, also the bases of the next backups")
+    sn.add_argument("--dry-run", action="store_true", help="with --delete: only show what would be deleted")
+    sn.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    sn.set_defaults(func=cmd_snapshots)
+
     ls = sub.add_parser("list", help="list backups")
     ls.add_argument("--target")
     ls.set_defaults(func=cmd_list)
@@ -675,7 +876,8 @@ def build_parser() -> argparse.ArgumentParser:
         pr.set_defaults(func=cmd_protect, protected=protected)
 
     jobs_help = "chunks read, decompressed and checked at the same time (default: %(default)s)"
-    v = sub.add_parser("verify", help="re-read chunks and check their digests")
+    v = sub.add_parser("verify", help="re-read chunks and check their digests; "
+                       "the damaged ones go to quarantine")
     v.add_argument("--target")
     v.add_argument("--jobs", type=int, default=4, help=jobs_help)
     v.add_argument("snapshot", nargs="?", metavar="BACKUP", help=f"{BACKUP_HELP} (default: every backup)")
@@ -769,7 +971,7 @@ def main(argv: list[str] | None = None) -> int:
         log.error("%s", exc)
         return 3
     except (TargetUnavailable, PlatformError, RemoteCommandError, FileExistsError, FileNotFoundError,
-            RunBusy, BackupNotFound, ManifestUnreadable) as exc:
+            RunBusy, RunCancelled, BackupNotFound, ManifestUnreadable, RestoreFailed) as exc:
         log.error("%s", exc)
         return 1
     except KeyboardInterrupt:

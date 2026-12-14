@@ -8,7 +8,7 @@ from antigrafa import overview
 from antigrafa.overview import SizeCache, directory_size, disk_usage, machine_info
 
 
-def test_machine_info():
+def test_machine_info_gives_the_host_os_and_versions():
     m = machine_info()
     assert m["hostname"] and m["os"] and m["version"] and m["python"]
     assert m["cpus"] is None or m["cpus"] >= 1
@@ -86,7 +86,7 @@ def test_size_cache_survives_a_failed_measure(caplog):
     cache.wait(5)
 
 
-def test_proxmox_hosts():
+def test_proxmox_hosts_are_listed_with_their_status_and_address():
     from antigrafa.platforms.proxmox import NodeConfig, ProxmoxPlatform, ProxmoxSettings
 
     class API:

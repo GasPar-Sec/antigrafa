@@ -12,8 +12,9 @@ the repository format, ``verify`` and ``restore`` do not change. The digest of e
 chunk received is checked again on arrival.
 
 What saves time: the network carries only what changed, and the destination only
-receives the new chunks (an unchanged chunk is not even looked up in the store). The
-source still reads the whole snapshot, at low priority, and hashes it.
+receives the new chunks (an unchanged chunk is not even looked up in the store). A chunk
+that ``verify`` put in quarantine is ``NOT_STORED`` in the reference: it matches nothing, so
+the script sends it even when it did not change. The source still reads the whole snapshot, at low priority, and hashes it.
 
 Wire format (integers big-endian)::
 
@@ -41,13 +42,14 @@ from .chunkstore import digest_of
 
 MAGIC = b"ANTIGRAFA-DELTA-1\n"
 DIGEST_SIZE = 32
+NOT_STORED = bytes(DIGEST_SIZE)  # in a reference: the store lost this chunk, send it
 _LENGTH = struct.Struct(">I")
 _COUNT = struct.Struct(">Q")
 
 # Runs on the source host with its own python3 (standard library only, Python 3.5+).
 # argv: chunk size, command that writes the snapshot to its standard output.
 REMOTE_SCRIPT = r'''
-import hashlib, struct, subprocess, sys
+import hashlib, struct, subprocess, sys, time
 
 MAGIC = b"ANTIGRAFA-DELTA-1\n"
 
@@ -63,11 +65,21 @@ def read_full(stream, size):
     return b"".join(parts)
 
 
+def flush_often(out, last):
+    """What did not change takes a few bytes: sent every second, not once the buffer is full
+    (gigabytes of disk later, which looks like a dead connection)."""
+    now = time.monotonic()
+    if now - last < 1:
+        return last
+    out.flush()
+    return now
+
+
 def relay(source, reference, out, chunk_size):
     count = struct.unpack(">Q", read_full(reference, 8))[0]
     ref = read_full(reference, 32 * count)
     out.write(MAGIC)
-    index = 0
+    index, flushed = 0, time.monotonic()
     while True:
         data = read_full(source, chunk_size)
         if not data:
@@ -77,6 +89,7 @@ def relay(source, reference, out, chunk_size):
             out.write(b"S" + struct.pack(">I", len(data)))
         else:
             out.write(b"D" + digest + struct.pack(">I", len(data)) + data)
+        flushed = flush_often(out, flushed)
         index += 1
     out.write(b"E")
     out.flush()
@@ -111,7 +124,7 @@ def encode_reference(digests: Sequence[bytes]) -> bytes:
 # Runs on the source host with its own python3 (standard library only).
 # argv: chunk size, size of the device, device. Reads only the changed chunks.
 CHANGED_SCRIPT = r'''
-import hashlib, mmap, os, struct, sys
+import hashlib, mmap, os, struct, sys, time
 
 MAGIC = b"ANTIGRAFA-DELTA-1\n"
 
@@ -125,6 +138,16 @@ def read_full(stream, size):
         parts.append(buf)
         size -= len(buf)
     return b"".join(parts)
+
+
+def flush_often(out, last):
+    """What did not change takes a few bytes: sent every second, not once the buffer is full
+    (gigabytes of disk later, which looks like a dead connection)."""
+    now = time.monotonic()
+    if now - last < 1:
+        return last
+    out.flush()
+    return now
 
 
 class Device:
@@ -168,14 +191,15 @@ class Device:
         return view[:length]
 
 
-def relay_changed(device, inp, out, chunk_size, size):
+def relay_changed(device, inp, out, chunk_size, size, start=0):
+    """From chunk ``start`` on (a new connection): the chunks before it were received."""
     count = struct.unpack(">Q", read_full(inp, 8))[0]
     ref = read_full(inp, 32 * count)
     nranges = struct.unpack(">Q", read_full(inp, 8))[0]
     ranges = [struct.unpack(">QQ", read_full(inp, 16)) for _ in range(nranges)]
     total = (size + chunk_size - 1) // chunk_size
     out.write(MAGIC)
-    index = 0
+    index, flushed = start, time.monotonic()
     for first, last in ranges + [(total, total)]:
         while index < min(first, total):  # not changed: not read
             out.write(b"K" + struct.pack(">I", min(chunk_size, size - index * chunk_size)))
@@ -189,6 +213,7 @@ def relay_changed(device, inp, out, chunk_size, size):
             else:
                 out.write(b"D" + digest + struct.pack(">I", len(data)))
                 out.write(data)
+            flushed = flush_often(out, flushed)
             index += 1
     out.write(b"E")
     out.flush()
@@ -196,18 +221,22 @@ def relay_changed(device, inp, out, chunk_size, size):
 
 if __name__ == "__main__":
     chunk_size, size, path = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
-    relay_changed(Device(path, chunk_size), sys.stdin.buffer, sys.stdout.buffer, chunk_size, size)
+    start = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+    relay_changed(Device(path, chunk_size), sys.stdin.buffer, sys.stdout.buffer, chunk_size, size, start)
 '''
 
 
-def changed_command(device: str, chunk_size: int, size: int, prefix: str = "") -> str:
-    """Shell command for the source host: read only the changed chunks of ``device``."""
-    args = f"{int(chunk_size)} {int(size)} {shlex.quote(device)}"
+def changed_command(device: str, chunk_size: int, size: int, prefix: str = "", start: int = 0) -> str:
+    """Shell command for the source host: read only the changed chunks of ``device``, from
+    chunk ``start`` on (a new connection: its records are numbered from there)."""
+    args = f"{int(chunk_size)} {int(size)} {shlex.quote(device)}" + (f" {int(start)}" if start else "")
     return f"{prefix}python3 -c {shlex.quote(CHANGED_SCRIPT)} {args}"
 
 
 def encode_changed(digests: Sequence[bytes], ranges: Sequence[tuple[int, int]]) -> bytes:
-    """Standard input of ``CHANGED_SCRIPT``: the reference, then the changed chunk ranges."""
+    """Standard input of ``CHANGED_SCRIPT``: the reference, then the changed chunk ranges.
+    A chunk the store lost is read like a changed one."""
+    ranges = [*ranges, *((i, i) for i, digest in enumerate(digests) if digest == NOT_STORED)]
     pairs = b"".join(struct.pack(">QQ", first, last) for first, last in sorted(ranges))
     return encode_reference(digests) + _COUNT.pack(len(ranges)) + pairs
 
@@ -254,6 +283,8 @@ def read_records(stream: BinaryIO, reference: Sequence[bytes]) -> Iterator[tuple
             (length,) = _LENGTH.unpack(_exact(stream, _LENGTH.size, index))
             if index >= len(reference):
                 raise DeltaError(f"chunk {index}: marked unchanged, but the reference has only {len(reference)}")
+            if reference[index] == NOT_STORED:
+                raise DeltaError(f"chunk {index}: marked unchanged, but the store does not have it")
             yield reference[index], None if kind == b"S" else NOT_READ, length
         elif kind == b"D":
             digest = _exact(stream, DIGEST_SIZE, index)

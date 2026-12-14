@@ -118,7 +118,7 @@ def test_only_the_last_window_counts():
     assert verdicts == [None] * 11 + [0.0]  # once the whole last minute was stalled
 
 
-def test_disabled_watch():
+def test_a_zero_rate_or_window_turns_the_watch_off():
     assert not StreamWatch(min_rate=0).enabled and not StreamWatch(window=0).enabled
     assert StreamWatch().enabled
 

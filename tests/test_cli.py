@@ -127,7 +127,7 @@ class FakeRunner:
     fail = set()
     raw_bytes = 3 * 1024 * 1024
 
-    def __init__(self, tuning, platform, repo, progress=None, full_read=False):
+    def __init__(self, tuning, platform, repo, progress=None, full_read=False, locks=None):
         self.platform = platform
         self.full_read = full_read
         self.controller = FakeController(FakeRunner.raw_bytes)
@@ -167,19 +167,19 @@ def fake_runner(monkeypatch, fake_api):
     ("size", "text"),
     [(0, "0 B"), (1023, "1023 B"), (1024, "1.0 KiB"), (5 * 1024**2, "5.0 MiB"), (3 * 1024**5, "3072.0 TiB")],
 )
-def test_human_sizes(size, text):
-    assert cli._human(size) == text
+def test_sizes_are_shown_in_binary_units(size, text):
+    assert cli.human_bytes(size) == text
 
 
 # --------------------------------------------------------------------------- errors
 
 
-def test_missing_config_file(tmp_path, caplog):
+def test_a_missing_configuration_file_is_a_configuration_error(tmp_path, caplog):
     assert cli.main(["-c", str(tmp_path / "nope.toml"), "list"]) == 2
     assert "not found" in caplog.text
 
 
-def test_unavailable_target(tmp_path, caplog):
+def test_a_target_whose_folder_does_not_exist_is_an_error(tmp_path, caplog):
     path = tmp_path / "antigrafa.toml"
     path.write_text(f'[target.usb]\npath = "{(tmp_path / "absent" / "antigrafa").as_posix()}"\n')
     assert cli.main(["-c", str(path), "list"]) == 1
@@ -193,7 +193,7 @@ def test_command_needing_a_source_without_section(tmp_path, repo_dir, caplog):
     assert "[source.<name>] section is required" in caplog.text
 
 
-def test_several_sources_need_source_flag(tmp_path, repo_dir, fake_api, caplog, capsys):
+def test_several_sources_need_source_flag(tmp_path, repo_dir, fake_api, caplog):
     path = tmp_path / "antigrafa.toml"
     two = "".join(
         f'[source.{name}]\ntype = "proxmox"\nurl = "https://{name}:8006"\ntoken_id = "a@pve!b"\ntoken_secret = "s"\n'
@@ -208,7 +208,7 @@ def test_several_sources_need_source_flag(tmp_path, repo_dir, fake_api, caplog, 
     assert "unknown source: north" in caplog.text
 
 
-def test_proxmox_error(config, monkeypatch, caplog):
+def test_an_unreachable_proxmox_api_is_a_clear_error(config, monkeypatch, caplog):
     def unreachable(*args, **kwargs):
         raise ProxmoxError("GET /cluster/resources: connection refused")
 
@@ -217,7 +217,7 @@ def test_proxmox_error(config, monkeypatch, caplog):
     assert "connection refused" in caplog.text
 
 
-def test_interrupted(config, monkeypatch, caplog):
+def test_ctrl_c_exits_with_130_and_says_interrupted(config, monkeypatch, caplog):
     def interrupted(cfg, args):
         raise KeyboardInterrupt
 
@@ -237,7 +237,7 @@ def test_verbose_flag_enables_debug(config, monkeypatch):
 # --------------------------------------------------------------------------- guests
 
 
-def test_guests(config, fake_api, capsys):
+def test_guests_lists_each_guest_with_its_node_and_status(config, fake_api, capsys):
     assert cli.main(["-c", config, "guests"]) == 0
     out = capsys.readouterr().out.splitlines()
     assert len(out) == 3
@@ -301,7 +301,7 @@ def _disk(key, size, elapsed, new=3, reused=1, sent=None):
     return jobs.DiskResult(key=key, volume=f"local:{key}", format="raw", size=size, stats=stats)
 
 
-def test_backup_report_details(capsys):
+def test_the_backup_report_details_each_guest_and_disk(capsys):
     vm = jobs.GuestResult(
         guest=Guest("100", "vm", "web", "pve1"),
         ok=True,
@@ -386,7 +386,7 @@ def test_backup_needs_a_selection(config, fake_runner, caplog):
     assert fake_runner.last is None
 
 
-def test_backup_unknown_guest(config, fake_runner, caplog):
+def test_backing_up_unknown_guests_names_them(config, fake_runner, caplog):
     assert cli.main(["-c", config, "backup", "--guest", "100", "999", "998"]) == 2
     assert "guests not found: 998, 999" in caplog.text
 
@@ -394,13 +394,13 @@ def test_backup_unknown_guest(config, fake_runner, caplog):
 # --------------------------------------------------------------------------- list / verify
 
 
-def test_list(config, backup, capsys):
+def test_list_shows_each_backup_with_its_guest_disks_and_size(config, backup, capsys):
     assert cli.main(["-c", config, "list"]) == 0
     out = capsys.readouterr().out
     assert SNAP.replace("/", os.sep) in out and "web" in out and "1 disk(s)" in out and "128.0 KiB" in out
 
 
-def test_verify_ok(config, backup, capsys):
+def test_verify_says_ok_for_an_intact_backup(config, backup, capsys):
     assert cli.main(["-c", config, "verify"]) == 0
     assert capsys.readouterr().out.startswith("OK")
 
@@ -424,7 +424,7 @@ def test_verify_counts_missing_chunk(config, backup, capsys):
 # --------------------------------------------------------------------------- restore
 
 
-def test_restore(config, backup, tmp_path, capsys):
+def test_restore_writes_the_disk_image_back(config, backup, tmp_path, capsys):
     _, data, _ = backup
     out = tmp_path / "disk.raw"
     assert cli.main(["-c", config, "restore", SNAP, "scsi0", str(out)]) == 0
@@ -432,19 +432,125 @@ def test_restore(config, backup, tmp_path, capsys):
     assert "restored (raw)" in capsys.readouterr().out
 
 
-def test_restore_never_overwrites(config, backup, tmp_path, caplog):
+def test_restore_never_overwrites_an_existing_file(config, backup, tmp_path):
     out = tmp_path / "disk.raw"
     out.write_bytes(b"precious")
     assert cli.main(["-c", config, "restore", SNAP, "scsi0", str(out)]) == 1
     assert out.read_bytes() == b"precious"
 
 
-def test_restore_unknown_disk(config, backup, tmp_path, caplog):
+def test_restoring_an_unknown_disk_lists_the_disks_available(config, backup, tmp_path, caplog):
     assert cli.main(["-c", config, "restore", SNAP, "scsi9", str(tmp_path / "x")]) == 2
     assert "no disk scsi9; available: scsi0" in caplog.text
 
 
-def test_restore_unknown_snapshot(config, backup, tmp_path):
+def _errors(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def test_restore_of_a_damaged_chunk_is_a_clear_error_and_leaves_no_partial_file(config, backup, tmp_path, caplog):
+    repo, _, digests = backup
+    repo.store.path_for(digests[1]).write_bytes(encode_chunk(b"tampered", 3))
+    out = tmp_path / "disk.raw"
+    assert cli.main(["-c", config, "restore", SNAP, "scsi0", str(out)]) == 1
+    assert _errors(caplog) == [f"a chunk of the backup is damaged (digest mismatch for {digests[1].hex()}); "
+                               "antigrafa verify lists the backups it touches"]
+    assert not out.exists() and "partial file removed" in caplog.text
+
+
+@pytest.mark.parametrize("blob, why", [
+    (b"AG", "truncated chunk"),
+    (encode_chunk(bytes(1000), 3)[:9] + b"not a zstd frame", "undecodable chunk: "),  # header + a bad payload
+])
+def test_restore_of_an_undecodable_chunk_is_a_clear_error(config, backup, tmp_path, caplog, blob, why):
+    repo, _, digests = backup
+    repo.store.path_for(digests[1]).write_bytes(blob)
+    out = tmp_path / "disk.raw"
+    assert cli.main(["-c", config, "restore", SNAP, "scsi0", str(out)]) == 1
+    [error] = _errors(caplog)
+    assert error.startswith(f"a chunk of the backup is damaged ({why}") and not out.exists()
+
+
+def test_restore_of_a_missing_chunk_names_it(config, backup, tmp_path, caplog):
+    repo, _, digests = backup
+    repo.store.path_for(digests[1]).unlink()
+    out = tmp_path / "disk.raw"
+    assert cli.main(["-c", config, "restore", SNAP, "scsi0", str(out)]) == 1
+    assert _errors(caplog) == [f"chunk {digests[1].hex()} missing from the target; "
+                               "antigrafa verify lists the backups it touches"]
+    assert not out.exists()
+
+
+def test_restore_of_an_unreadable_index_is_a_clear_error(config, backup, repo_dir, tmp_path, caplog):
+    next(repo_dir.rglob("scsi0.img.fidx")).write_bytes(b"junk")
+    out = tmp_path / "disk.raw"
+    assert cli.main(["-c", config, "restore", SNAP, "scsi0", str(out)]) == 1
+    [error] = _errors(caplog)
+    assert error.startswith("backup unreadable: ") and error.endswith("truncated index") and not out.exists()
+
+
+def test_restore_into_a_missing_directory_names_the_output(config, backup, tmp_path, caplog):
+    out = tmp_path / "nowhere" / "disk.raw"
+    assert cli.main(["-c", config, "restore", SNAP, "scsi0", str(out)]) == 1
+    [error] = _errors(caplog)
+    assert error.startswith(f"{out}: ") and "Errno" not in error
+
+
+def test_restore_that_cannot_write_removes_its_partial_file(config, backup, tmp_path, caplog, monkeypatch):
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(cli, "restore_stream", full)
+    out = tmp_path / "disk.raw"
+    assert cli.main(["-c", config, "restore", SNAP, "scsi0", str(out)]) == 1
+    assert _errors(caplog) == [f"{out}: No space left on device"]
+    assert not out.exists()
+
+
+def test_restore_interrupted_removes_its_partial_file(config, backup, tmp_path, monkeypatch):
+    def interrupted(store, digests, out, *args, **kwargs):
+        out.write(b"half")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "restore_stream", interrupted)
+    out = tmp_path / "disk.raw"
+    assert cli.main(["-c", config, "restore", SNAP, "scsi0", str(out)]) == 130
+    assert not out.exists()
+
+
+def test_a_partial_file_that_cannot_be_removed_is_a_warning(config, backup, tmp_path, caplog, monkeypatch):
+    repo, _, digests = backup
+    repo.store.path_for(digests[1]).unlink()
+    out = tmp_path / "disk.raw"
+    real_unlink = os.unlink
+
+    def refused(path, *args, **kwargs):
+        if os.fspath(path) == str(out):
+            raise PermissionError(13, "Permission denied")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(cli.os, "unlink", refused)
+    assert cli.main(["-c", config, "restore", SNAP, "scsi0", str(out)]) == 1
+    assert f"{out}: partial file not removed: Permission denied" in caplog.text
+    assert "missing from the target" in caplog.text
+
+
+def test_restore_never_overwrites_with_a_clear_error(config, backup, tmp_path, caplog):
+    out = tmp_path / "disk.raw"
+    out.write_bytes(b"precious")
+    assert cli.main(["-c", config, "restore", SNAP, "scsi0", str(out)]) == 1
+    assert _errors(caplog) == [f"{out}: already exists, never overwritten"]
+    assert out.read_bytes() == b"precious" and "partial file" not in caplog.text
+
+
+def test_verify_names_an_unreadable_index(config, backup, repo_dir, capsys):
+    next(repo_dir.rglob("scsi0.img.fidx")).write_bytes(b"junk")
+    assert cli.main(["-c", config, "verify"]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("ERROR") and "scsi0: index unreadable: " in out and "catalog" not in out
+
+
+def test_restoring_an_unknown_backup_is_an_error(config, backup, tmp_path):
     assert cli.main(["-c", config, "restore", "cluster1/vm/100/nope", "scsi0", str(tmp_path / "x")]) == 1
 
 
@@ -470,7 +576,7 @@ def logging_config(monkeypatch):
     [([], logging.INFO, False), (["-q"], logging.WARNING, False), (["-v"], logging.DEBUG, False),
      (["-vv"], logging.DEBUG, True), (["-vvv"], logging.DEBUG, True)],
 )
-def test_verbosity_levels(config, logging_config, flags, level, detailed):
+def test_quiet_and_verbose_flags_set_the_terminal_log_level(config, logging_config, flags, level, detailed):
     assert cli.main(["-c", config, *flags, "list"]) == 0
     terminal = logging_config["handlers"][0]
     assert isinstance(terminal, cli.ProgressLogHandler) and terminal.level == level
@@ -497,7 +603,7 @@ def test_quiet_and_verbose_are_exclusive(config, capsys):
         (["-q", "--progress"], True, True),  # ...unless asked for
     ],
 )
-def test_progress_line_activation(config, monkeypatch, logging_config, flags, terminal, shown):
+def test_the_progress_line_shows_on_a_terminal_unless_turned_off(config, monkeypatch, logging_config, flags, terminal, shown):
     seen = {}
     real = cli.cmd_list
 
@@ -522,7 +628,7 @@ def _progress_init(terminal):
     return init
 
 
-def test_restore_with_progress(config, backup, tmp_path, capsys, logging_config):
+def test_restore_shows_its_progress_then_erases_it(config, backup, tmp_path, capsys, logging_config):
     _, data, _ = backup
     out = tmp_path / "disk.raw"
     assert cli.main(["-c", config, "--progress", "restore", SNAP, "scsi0", str(out)]) == 0
@@ -545,9 +651,9 @@ def test_backup_hands_the_progress_line_to_the_runner(config, fake_runner, loggi
     seen = {}
     original = fake_runner.__init__
 
-    def init(self, tuning, platform, repo, progress=None, full_read=False):
+    def init(self, tuning, platform, repo, progress=None, full_read=False, locks=None):
         seen["progress"] = progress
-        original(self, tuning, platform, repo, progress, full_read)
+        original(self, tuning, platform, repo, progress, full_read, locks)
 
     fake_runner.__init__ = init
     try:
@@ -598,7 +704,7 @@ def test_log_file_from_the_configuration(config, monkeypatch, tmp_path):
     assert "info line" in path.read_text(encoding="utf-8")
 
 
-def test_log_file_disabled(config, monkeypatch, tmp_path):
+def test_no_log_file_is_written_when_turned_off(config, monkeypatch, tmp_path):
     _logging_list(monkeypatch)
     with open(config, "a") as f:
         f.write('\n[log]\nfile = "none"\n')

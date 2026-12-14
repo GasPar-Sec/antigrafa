@@ -18,7 +18,7 @@ from antigrafa import cli, operations
 from antigrafa import scheduler as sched
 from antigrafa.config import Config, ConfigError, JobConfig, SchedulerConfig, Tuning
 from antigrafa.platforms.base import Guest
-from antigrafa.runlock import RunLock, describe
+from antigrafa.runlock import RunCancelled, RunLock, RunQueue, describe
 from antigrafa.targets import TargetConfig
 from test_jobs import MemoryDisk, MemoryPlatform
 
@@ -63,6 +63,184 @@ def test_run_lock_waits_for_the_holder(tmp_path):
     waiter.release()
 
 
+def _queue_waiters(tmp_path, names, order, exclusive=False, stop=None):
+    """One thread per name, each waiting for a run slot after the previous one started waiting."""
+    threads = []
+    for name in names:
+        waiting = threading.Event()
+
+        def take(name=name, waiting=waiting):
+            lock = RunLock(tmp_path, exclusive=exclusive)
+            if lock.acquire({"by": "scheduler", "job": name}, stop or threading.Event(), poll=30,
+                            on_wait=lambda holder: waiting.set()):
+                order.append(name)
+                lock.release()
+            else:
+                order.append(f"{name} stopped")
+
+        thread = threading.Thread(target=take)
+        thread.start()
+        assert waiting.wait(10)
+        threads.append(thread)
+    return threads
+
+
+def test_runs_waiting_for_a_run_slot_start_in_the_order_they_came(tmp_path):
+    holder = RunLock(tmp_path)
+    assert holder.try_acquire({"by": "web", "what": "backup", "run": 1})
+    order = []
+    threads = _queue_waiters(tmp_path, ["first", "second", "third"], order)
+    started = time.monotonic()
+    holder.release()  # wakes them at once (poll = 30 s): one after the other, oldest first
+    for thread in threads:
+        thread.join(10)
+    assert order == ["first", "second", "third"]
+    assert time.monotonic() - started < 10
+
+
+def test_a_waiting_run_that_stops_leaves_its_place_to_the_next(tmp_path):
+    holder = RunLock(tmp_path)
+    assert holder.try_acquire({"by": "web", "what": "backup"})
+    order, stop = [], threading.Event()
+    threads = _queue_waiters(tmp_path, ["first"], order, stop=stop)
+    threads += _queue_waiters(tmp_path, ["second"], order)
+    stop.set()
+    threads[0].join(10)
+    assert order == ["first stopped"]
+    holder.release()
+    threads[1].join(10)
+    assert order == ["first stopped", "second"]
+
+
+def test_a_waiting_garbage_collection_holds_back_the_backups_queued_after_it(tmp_path):
+    """One queue: a backup that comes after a deletion, prune or gc that waits does not take
+    a free slot before it; the gc runs as soon as the backup in progress ends, then the
+    backup."""
+    holder = RunLock(tmp_path, slots=2)
+    assert holder.try_acquire({"by": "web", "what": "backup"})
+    order = []
+    threads = _queue_waiters(tmp_path, ["gc"], order, exclusive=True)
+    waiting = threading.Event()
+
+    def backup():
+        lock = RunLock(tmp_path, slots=2)
+        assert lock.acquire({"by": "scheduler", "job": "b"}, threading.Event(), poll=30,
+                            on_wait=lambda holder: waiting.set())
+        order.append("b")
+        lock.release()
+
+    threads.append(threading.Thread(target=backup))
+    threads[-1].start()
+    assert waiting.wait(10)  # a slot is free, but the gc is first in the queue
+    time.sleep(0.3)
+    assert order == []
+    holder.release()
+    for thread in threads:
+        thread.join(10)
+    assert order == ["gc", "b"]
+
+
+def _waiter(tmp_path, name, out, slots=1, exclusive=False):
+    """A thread that waits in the queue for ``name``; ``out`` gets its outcome."""
+    waiting = threading.Event()
+
+    def take():
+        lock = RunLock(tmp_path, slots=slots, exclusive=exclusive)
+        try:
+            if lock.acquire({"by": "scheduler", "job": name, "what": "backup"}, threading.Event(), poll=30,
+                            on_wait=lambda holder: waiting.set()):
+                out.append(name)
+                lock.release()
+        except RunCancelled as exc:
+            out.append(f"{name}: {exc}")
+
+    thread = threading.Thread(target=take)
+    thread.start()
+    assert waiting.wait(10)
+    return thread
+
+
+def test_the_queue_lists_the_waiting_runs_and_a_run_moved_up_starts_first(tmp_path):
+    holder = RunLock(tmp_path)
+    assert holder.try_acquire({"by": "web", "what": "backup"})
+    out = []
+    threads = [_waiter(tmp_path, name, out) for name in ("a", "b", "c")]
+    queue = RunQueue(tmp_path)
+    entries = queue.entries()
+    assert [e["job"] for e in entries] == ["a", "b", "c"]
+    assert all(e["pid"] == os.getpid() and e["since"] and e["exclusive"] is False for e in entries)
+    c = entries[2]["id"]
+    assert queue.move(c, -1) and queue.move(c, -1)  # to the top
+    assert not queue.move(c, -1)  # already first
+    assert not queue.move(entries[1]["id"], 1)  # b is now last
+    assert not queue.move("nope", 1)
+    assert [e["job"] for e in queue.entries()] == ["c", "a", "b"]
+    holder.release()
+    for thread in threads:
+        thread.join(10)
+    assert out == ["c", "a", "b"] and queue.entries() == []
+
+
+def test_a_run_cancelled_in_the_queue_never_starts(tmp_path):
+    holder = RunLock(tmp_path)
+    assert holder.try_acquire({"by": "web", "what": "backup"})
+    out = []
+    threads = [_waiter(tmp_path, name, out) for name in ("a", "b")]
+    queue = RunQueue(tmp_path)
+    first = queue.entries()[0]
+    cancelled = queue.cancel(first["id"], by="carol")
+    assert cancelled["job"] == "a" and cancelled["cancelled"] and cancelled["cancelled_by"] == "carol"
+    threads[0].join(10)
+    assert out == ["a: cancelled from the web page before it started (by carol)"]
+    assert [e["job"] for e in queue.entries()] == ["b"] and queue.cancel("nope") is None
+    holder.release()
+    threads[1].join(10)
+    assert out[-1] == "b"
+
+
+def test_try_first_never_takes_a_slot_before_a_run_that_waits(tmp_path):
+    holder = RunLock(tmp_path, slots=2)
+    assert holder.try_acquire({"by": "web", "what": "restore"})
+    now = RunLock(tmp_path, slots=2)
+    assert now.try_first({"by": "web", "what": "backup"})  # nobody waits: the free slot
+    now.release()
+    out = []
+    gc = _waiter(tmp_path, "gc", out, slots=2, exclusive=True)
+    late = RunLock(tmp_path, slots=2)
+    assert not late.try_first({"by": "web", "what": "backup"})  # a slot is free, but the gc waits first
+    assert not late.held and [e["job"] for e in RunQueue(tmp_path).entries()] == ["gc"]  # it left no place
+    holder.release()
+    gc.join(10)
+    assert out == ["gc"]
+
+
+def test_the_entry_of_a_dead_process_leaves_the_queue(tmp_path):
+    holder = RunLock(tmp_path)
+    assert holder.try_acquire({"by": "web", "what": "backup"})
+    script = textwrap.dedent(f"""
+        import sys, threading
+        sys.path.insert(0, {str(os.path.join(os.path.dirname(__file__), "..", "src"))!r})
+        from antigrafa.runlock import RunLock
+        lock = RunLock(sys.argv[1])
+        lock.acquire({{"by": "cli", "what": "backup"}}, threading.Event(), poll=30,
+                     on_wait=lambda holder: print("waiting", flush=True))
+    """)
+    child = subprocess.Popen([sys.executable, "-c", script, str(tmp_path)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "waiting"
+        assert [e["by"] for e in RunQueue(tmp_path).entries()] == ["cli"]
+    finally:
+        child.kill()
+        child.wait(10)
+        child.stdout.close()
+    deadline = time.monotonic() + 10  # Windows: the interpreter behind the venv launcher ends a moment later
+    while RunQueue(tmp_path).entries():
+        assert time.monotonic() < deadline, "the entry of a dead process stayed in the queue"
+        time.sleep(0.05)
+    assert list((tmp_path / "queue").iterdir()) == []  # its marker removed too
+    holder.release()
+
+
 def test_run_lock_across_processes_and_released_when_the_process_dies(tmp_path):
     script = textwrap.dedent(f"""
         import sys
@@ -93,6 +271,93 @@ def test_run_lock_across_processes_and_released_when_the_process_dies(tmp_path):
         assert time.monotonic() < deadline, "the lock of a dead process was never freed"
         time.sleep(0.05)
     ours.release()
+
+
+def test_run_slots_let_that_many_backups_run_at_once(tmp_path):
+    first, second, third = (RunLock(tmp_path, slots=2) for _ in range(3))
+    assert first.try_acquire({"by": "scheduler", "job": "a", "what": "backup"})
+    assert second.try_acquire({"by": "web", "what": "restore", "run": 2})
+    assert not third.try_acquire({"by": "cli", "what": "backup"})  # both slots taken
+    assert [h.get("job") or h["what"] for h in third.holders()] == ["a", "restore"]
+    assert (tmp_path / "run.json").exists() and (tmp_path / "run-1.json").exists()
+    first.release()
+    assert third.try_acquire({"by": "cli", "what": "backup"})  # the slot freed
+    assert [h["what"] for h in RunLock(tmp_path).holders()] == ["backup", "restore"]
+    second.release()
+    third.release()
+    assert RunLock(tmp_path).holders() == []
+
+
+def test_an_exclusive_run_waits_until_nothing_runs_and_never_holds_backups_back(tmp_path):
+    backup = RunLock(tmp_path, slots=3)
+    gc = RunLock(tmp_path, slots=3, exclusive=True)
+    assert backup.try_acquire({"by": "scheduler", "job": "nightly", "what": "backup"})
+    assert not gc.try_acquire({"by": "cli", "what": "gc"})  # a backup runs
+    later = RunLock(tmp_path, slots=3)
+    assert later.try_acquire({"by": "web", "what": "backup"})  # the gc that waits takes nothing
+    backup.release()
+    assert not gc.try_acquire({"by": "cli", "what": "gc"})
+    later.release()
+    assert gc.try_acquire({"by": "cli", "what": "gc"})  # nothing runs
+    assert not RunLock(tmp_path, slots=3).try_acquire({"by": "web", "what": "backup"})
+    assert not RunLock(tmp_path, slots=3, exclusive=True).try_acquire({"by": "web", "what": "deletion"})
+    [holder] = RunLock(tmp_path).holders()
+    assert holder["what"] == "gc" and holder["exclusive"] is True
+    gc.release()
+    assert RunLock(tmp_path).holders() == []
+
+
+def test_an_exclusive_run_covers_every_slot_whatever_the_limit(tmp_path):
+    from antigrafa.runlock import MAX_SLOTS
+
+    gc = RunLock(tmp_path, slots=1, exclusive=True)
+    assert gc.try_acquire({"what": "gc"})
+    # max_parallel_jobs raised meanwhile: still no backup while the gc runs
+    assert not RunLock(tmp_path, slots=MAX_SLOTS).try_acquire({"what": "backup"})
+    gc.release()
+
+
+def test_for_run_picks_the_kind_of_lock():
+    from antigrafa.runlock import for_run
+
+    for what in ("backup", "restore"):
+        assert not for_run("d", what, 3).exclusive and for_run("d", what, 3).slots == 3
+    # "delete": the web page's deletions (that may also free the space): never beside a backup
+    for what in ("deletion", "delete", "prune", "gc", "garbage collection"):
+        assert for_run("d", what, 3).exclusive
+
+
+def test_file_slots_count_across_threads(tmp_path):
+    from antigrafa.runlock import FileSlot
+
+    a, b, c = (FileSlot(tmp_path, "lab.pve1", 2) for _ in range(3))
+    assert a.try_acquire() and b.try_acquire() and not c.try_acquire()
+    with pytest.raises(RuntimeError, match="already held"):
+        a.try_acquire()
+    stop = threading.Event()
+    threading.Timer(0.2, a.release).start()
+    assert c.acquire(stop, poll=0.05) and c.held
+    b.release()
+    c.release()
+    c.release()  # twice: nothing
+    stop.set()
+    with FileSlot(tmp_path, "x") as held:
+        assert held.try_acquire() and not FileSlot(tmp_path, "x").acquire(stop)  # stopping: gives up
+
+
+def test_file_slot_names_are_safe_and_distinct(tmp_path):
+    from antigrafa.runlock import FileSlot
+
+    names = ["lab.pve1", "lab/pve1", "lab:pve1", "..", "lab pve1"]
+    slots = [FileSlot(tmp_path, n) for n in names]
+    assert slots[0].name == "lab.pve1"
+    assert len({s.name for s in slots}) == len(names)
+    assert all(not s.name.startswith(".") and "/" not in s.name and ":" not in s.name for s in slots)
+    for slot in slots:
+        assert slot.try_acquire()  # one file each
+    assert sorted(p.parent for p in tmp_path.iterdir()) == [tmp_path] * len(names)
+    for slot in slots:
+        slot.release()
 
 
 def test_unwritable_lock_directory_raises(tmp_path):
@@ -126,7 +391,7 @@ def test_read_json_tries_again_while_the_file_is_replaced(tmp_path, monkeypatch)
     assert runlock.read_json(path) is None and runlock.read_json(tmp_path / "none.json") is None
 
 
-def test_describe_the_holder():
+def test_the_lock_holder_is_described_in_words():
     assert describe(None) == "another backup or restore"
     assert describe({"by": "scheduler", "job": "nightly"}) == "job nightly (started by the scheduler)"
     assert describe({"by": "cli", "job": "n"}) == "job n (started by the command line)"
@@ -183,7 +448,7 @@ def test_execute_job_that_fails_records_why(lab, caplog):
     assert "job gone failed: guests not found: 99" in caplog.text
 
 
-def test_cancelled_job(lab):
+def test_a_job_cancelled_before_it_starts_ends_cancelled(lab):
     cancel = threading.Event()
     cancel.set()
     result, _ = sched.execute_job(lab.cfg, lab.cfg.jobs["nightly"], by="scheduler", cancel=cancel)
@@ -216,11 +481,15 @@ def test_job_summaries_and_scheduler_status(lab):
         {"pid": 5, "started": now.isoformat(), "heartbeat": (now - timedelta(seconds=20)).isoformat(),
          "queue": ["a"], "running": "nightly"}))
     status = sched.scheduler_status(lab.dir, now)
-    assert status["alive"] and status["running"] == "nightly" and status["queue"] == ["a"]
+    # A name: written by a version that ran one job at a time; now a list
+    assert status["alive"] and status["running"] == ["nightly"] and status["queue"] == ["a"]
+    (lab.dir / "scheduler.json").write_text(json.dumps(
+        {"pid": 5, "started": now.isoformat(), "heartbeat": now.isoformat(), "queue": [], "running": ["a", "b"]}))
+    assert sched.scheduler_status(lab.dir, now)["running"] == ["a", "b"]
     assert not sched.scheduler_status(lab.dir, now + timedelta(minutes=5))["alive"]  # no heartbeat since
 
 
-def test_describe_job():
+def test_a_job_is_described_by_its_guests_source_and_target():
     assert sched.describe_job(_job(source="lab", target="nas", exclude=["9", "10"])) == \
         "every guest of lab, except 9, 10 -> nas"
     assert sched.describe_job(_job(all=False, guests=["1", "2"], source="lab", target="nas")) == \
@@ -343,6 +612,31 @@ def test_removed_disabled_or_unreadable_jobs_are_not_run(scheduler, caplog):
     assert "configuration fixed" in caplog.text
 
 
+def test_a_job_cancelled_in_the_queue_is_not_run_and_counts_as_started(scheduler, caplog):
+    caplog.set_level(logging.INFO)
+    s, cfg = scheduler.s, scheduler.lab.cfg
+    del cfg.jobs["nightly"]
+    other = RunLock(scheduler.lab.dir)
+    assert other.try_acquire({"by": "web", "what": "restore", "run": 3})
+    out = []
+    thread = threading.Thread(target=lambda: out.append(s.run_job("web-only")))
+    thread.start()
+    try:
+        _wait_for(lambda: RunQueue(scheduler.lab.dir).entries())
+        [entry] = RunQueue(scheduler.lab.dir).entries()
+        assert entry["job"] == "web-only" and entry["by"] == "scheduler"
+        RunQueue(scheduler.lab.dir).cancel(entry["id"], by="carol")
+        thread.join(10)
+    finally:
+        other.release()
+    assert out == [None] and scheduler.ran == []
+    last = sched.read_job_state(scheduler.lab.dir, "web-only")["last"]
+    assert last["state"] == "cancelled" and "(by carol)" in last["error"]
+    assert "job web-only cancelled from the web page before it started (by carol): not run" in caplog.text
+    assert s.check() == []  # its next time counts from the cancel: not queued again at once
+    assert s.running == [] and s.queue() == []
+
+
 def test_unwritable_lock_directory_skips_the_job(scheduler, caplog):
     (scheduler.lab.dir.parent / "file").write_text("x")
     scheduler.lab.cfg.scheduler = SchedulerConfig(data_dir=str(scheduler.lab.dir.parent / "file" / "s"))
@@ -388,6 +682,101 @@ def test_serve_cancels_the_running_job_on_stop(lab):
     assert not thread.is_alive() and RunLock(lab.dir).holder() is None
 
 
+def _parallel(lab, max_jobs, kinds=None):
+    """A scheduler whose jobs wait until released; which ran at once."""
+    lab.cfg.tuning = Tuning(chunk_size_mib=1, max_parallel_jobs=max_jobs)
+    lab.cfg.jobs = {name: _job(name, every="1d", type=kind) for name, kind in (kinds or {}).items()}
+    release = threading.Event()
+    running, most = [], []
+
+    def execute(cfg, job, **kwargs):
+        running.append(job.name)
+        most.append(len(running))
+        release.wait(10)
+        running.remove(job.name)
+        return sched.job_result(sched._now(), "ok", 1, [], by="scheduler"), []
+
+    s = sched.Scheduler("x", load=lambda path: lab.cfg, execute=execute, tick=0.05, lock_poll=0.05)
+    return SimpleNamespace(s=s, release=release, running=running, most=most)
+
+
+def _wait_for(condition):
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+def test_scheduler_runs_up_to_max_parallel_jobs_backups_at_once(lab):
+    p = _parallel(lab, 2, {"a": "backup", "b": "backup", "c": "backup"})
+    thread = threading.Thread(target=p.s.serve)
+    thread.start()
+    try:
+        _wait_for(lambda: len(p.running) == 2)
+        time.sleep(0.2)
+        assert len(p.running) == 2 and p.s.queue() == ["c"]  # the third waits its turn
+        status = sched.scheduler_status(lab.dir)
+        assert sorted(status["running"]) == sorted(p.running) and status["queue"] == ["c"]
+        assert len(RunLock(lab.dir).holders()) == 2
+    finally:
+        p.release.set()
+        _wait_for(lambda: p.s.queue() == [] and p.s.running == [])
+        p.s.stop.set()
+        thread.join(10)
+    assert max(p.most) == 2 and not thread.is_alive()
+
+
+def test_scheduler_runs_one_backup_at_a_time_by_default(lab):
+    p = _parallel(lab, 1, {"a": "backup", "b": "backup"})
+    thread = threading.Thread(target=p.s.serve)
+    thread.start()
+    try:
+        _wait_for(lambda: len(p.running) == 1)
+        time.sleep(0.2)
+        assert len(p.running) == 1
+    finally:
+        p.release.set()
+        _wait_for(lambda: p.s.queue() == [] and p.s.running == [])
+        p.s.stop.set()
+        thread.join(10)
+    assert max(p.most) == 1
+
+
+def test_a_prune_job_waits_for_the_backups_and_the_backups_after_it_wait_for_it(lab):
+    lab.cfg.tuning = Tuning(chunk_size_mib=1, max_parallel_jobs=2)
+    lab.cfg.jobs = {"prune": _job("prune", every="1d", type="prune", all=False), "b": _job("b", every="1d")}
+    other = RunLock(lab.dir, slots=2)
+    assert other.try_acquire({"by": "web", "what": "backup", "run": 1})  # a backup runs; one slot free
+    ran = []
+
+    def execute(cfg, job, **kwargs):
+        ran.append(job.name)
+        return sched.job_result(sched._now(), "ok", 1, [], by="scheduler"), []
+
+    s = sched.Scheduler("x", load=lambda path: lab.cfg, execute=execute, tick=0.05, lock_poll=0.05)
+    assert s.check() == ["prune", "b"]  # never ran: both due, in this order
+    worker = threading.Thread(target=s.work)
+    worker.start()
+    try:
+        # Both in the shared queue: the prune first, waiting until nothing runs; b after it,
+        # though a slot is free
+        _wait_for(lambda: s.queue() == ["prune", "b"]
+                  and [e["job"] for e in RunQueue(lab.dir).entries()] == ["prune", "b"])
+        time.sleep(0.3)
+        assert ran == []
+        assert json.loads((lab.dir / "scheduler.json").read_text())["queue"] == ["prune", "b"]
+        other.release()
+        _wait_for(lambda: len(ran) == 2)
+        assert ran == ["prune", "b"]
+    finally:
+        other.release()
+        s.stop.set()
+        with s._cond:
+            s._cond.notify_all()
+        worker.join(10)
+    assert not worker.is_alive() and RunQueue(lab.dir).entries() == []
+
+
 # --------------------------------------------------------------------------- commands
 
 
@@ -397,7 +786,7 @@ def cli_lab(lab, monkeypatch):
     return lab
 
 
-def test_job_list_command(cli_lab, capsys):
+def test_job_list_shows_each_job_its_schedule_and_last_run(cli_lab, capsys):
     assert cli.main(["job", "list"]) == 0
     out = capsys.readouterr().out
     assert "scheduler: not running" in out
@@ -408,7 +797,7 @@ def test_job_list_command(cli_lab, capsys):
     cli_lab.cfg.jobs["web-only"].enabled = False
     (cli_lab.dir / "scheduler.json").write_text(json.dumps(
         {"pid": 7, "started": sched._now().isoformat(), "heartbeat": sched._now().isoformat(),
-         "queue": ["web-only"], "running": "nightly"}))
+         "queue": ["web-only"], "running": ["nightly"]}))
     assert cli.main(["job", "list"]) == 0
     out = capsys.readouterr().out
     assert "running nightly, queue: web-only" in out and "(pid 7)" in out
@@ -419,7 +808,7 @@ def test_job_list_command(cli_lab, capsys):
     assert "no job configured" in capsys.readouterr().out
 
 
-def test_job_run_command(cli_lab, caplog):
+def test_job_run_runs_a_job_by_name_and_refuses_an_unknown_one(cli_lab, caplog):
     assert cli.main(["--no-progress", "job", "run", "nightly"]) == 0
     assert sched.read_job_state(cli_lab.dir, "nightly")["last"]["by"] == "cli"
     assert RunLock(cli_lab.dir).holder() is None  # released
@@ -461,3 +850,22 @@ def test_scheduler_command_stops_on_interrupt(cli_lab, monkeypatch):
     monkeypatch.setattr(sched.Scheduler, "serve", serve)
     assert cli.main(["-c", "my.toml", "scheduler"]) == 0
     assert served == ["my.toml"]
+
+
+def test_a_marker_that_cannot_be_removed_never_stops_the_queue(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    lock = RunLock(tmp_path)
+    ticket = lock.enqueue({"by": "cli", "what": "backup"})
+    real = Path.unlink
+
+    def busy(self, *args, **kwargs):
+        if self.parent.name == "queue":
+            raise PermissionError("open in another process")  # Windows, at that moment
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", busy)
+    RunQueue(tmp_path).leave(ticket)  # out of the queue all the same
+    assert RunQueue(tmp_path).entries() == []
+    assert lock.try_first({"by": "web", "what": "backup"})
+    lock.release()

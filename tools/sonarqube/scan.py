@@ -2,7 +2,7 @@
 
 Each run:
   1. runs the tests (pytest -> coverage.xml), then the same tests on Linux in Docker with
-     Python 3.11 to 3.14 (as the CI), and bandit (-> bandit-report.json);
+     Python 3.11 to 3.15 (as the CI), and bandit (-> bandit-report.json): a finding stops it;
   2. pulls the latest Docker images (SonarQube and the scanner);
   3. starts fresh SonarQube containers with a random password and token;
   4. analyzes the code and prints the result (Quality Gate, metrics, issues);
@@ -12,6 +12,7 @@ Usage (project venv activated, from any directory):
     python tools/sonarqube/scan.py           # analyze, then remove the instance
     python tools/sonarqube/scan.py --keep    # keep the web UI open until Enter is pressed
     python tools/sonarqube/scan.py --no-linux    # skip the tests on Linux in Docker
+    python tools/sonarqube/scan.py --no-sonar    # tests and bandit only, without SonarQube
 
 Exit code: 0 if the Quality Gate passes, 1 otherwise.
 Works the same way on Windows and Linux (standard library only).
@@ -40,8 +41,8 @@ ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_FILE = Path(__file__).resolve().with_name("docker-compose.yml")
 PROJECT_PREFIX = "antigrafa-sonar-"
 
-# Tests on Linux, as the CI matrix (.github/workflows/ci.yml): one container per version
-LINUX_PYTHONS = ("3.11", "3.12", "3.13", "3.14")
+# Tests on Linux, as the CI matrix (.gitlab-ci.yml): one container per version
+LINUX_PYTHONS = ("3.11", "3.12", "3.13", "3.14", "3.15")
 TESTS_PREFIX = "antigrafa-tests-"
 # The repository is mounted read-only and copied (without the local venv and git): the
 # tests never write into it. Then installed and tested as the CI does.
@@ -150,11 +151,7 @@ def find_docker() -> bool:
     return False
 
 
-def check_prerequisites() -> None:
-    if not find_docker():
-        raise SystemExit("Docker not found. Install Docker Desktop (or Docker on Linux).")
-    if run(["docker", "info"], capture_output=True).returncode != 0:
-        raise SystemExit("Docker is not responding. Start Docker Desktop and try again.")
+def check_prerequisites(docker: bool = True) -> None:
     for module in ("pytest", "pytest_cov", "bandit"):
         if importlib.util.find_spec(module) is None:
             raise SystemExit(
@@ -163,6 +160,12 @@ def check_prerequisites() -> None:
                 "  Linux:   source .venv/bin/activate\n"
                 "then install the dev tools: pip install -e '.[dev]'"
             )
+    if not docker:
+        return
+    if not find_docker():
+        raise SystemExit("Docker not found. Install Docker Desktop (or Docker on Linux).")
+    if run(["docker", "info"], capture_output=True).returncode != 0:
+        raise SystemExit("Docker is not responding. Start Docker Desktop and try again.")
 
 
 def remove_leftovers() -> None:
@@ -233,8 +236,11 @@ def generate_reports(linux: bool = True) -> bool:
 
     step("Security (bandit -> bandit-report.json)")
     bandit = [sys.executable, "-m", "bandit", "-q", "-c", "pyproject.toml", "-r", "src"]
-    report = ["-f", "json", "-o", "bandit-report.json", "--exit-zero"]
-    run([*bandit, *report], cwd=ROOT)
+    run([*bandit, "-f", "json", "-o", "bandit-report.json", "--exit-zero"], cwd=ROOT)  # for SonarQube
+    if run(bandit, cwd=ROOT).returncode != 0:
+        print("\nbandit found a problem: fix it, or justify it with '# nosec <id>' and a comment.")
+        return False
+    print("bandit: no issue")
     return True
 
 
@@ -402,16 +408,26 @@ def main() -> int:
     parser.add_argument(
         "--no-linux",
         action="store_true",
-        help="skip the tests on Linux in Docker (Python 3.11 to 3.14)",
+        help="skip the tests on Linux in Docker (Python 3.11 to 3.15)",
+    )
+    parser.add_argument(
+        "--no-sonar",
+        action="store_true",
+        help="the tests and bandit only, without SonarQube",
     )
     args = parser.parse_args()
     sys.stdout.reconfigure(errors="replace")
 
     started_at = time.monotonic()
-    check_prerequisites()
-    remove_leftovers()
+    docker = not (args.no_sonar and args.no_linux)
+    check_prerequisites(docker)
+    if docker:
+        remove_leftovers()
     if not generate_reports(linux=not args.no_linux):
         return 1
+    if args.no_sonar:
+        print(f"\nAll checks passed (SonarQube skipped) in {time.monotonic() - started_at:.0f} s")
+        return 0
 
     project = f"{PROJECT_PREFIX}{datetime.now():%Y%m%d-%H%M%S}"
     replaced_images: dict[str, str] = {}

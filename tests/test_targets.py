@@ -45,7 +45,7 @@ def repo(tmp_path):
     ("kwargs", "message"),
     [({"kind": "smb"}, "unknown kind 'smb'"), ({"sync": "always"}, "unknown sync mode 'always'")],
 )
-def test_invalid_target_config(kwargs, message):
+def test_invalid_target_settings_are_refused(kwargs, message):
     with pytest.raises(ValueError, match=message):
         TargetConfig(name="t", path="/x", **kwargs)
 
@@ -98,7 +98,7 @@ def test_open_nfs_refuses_local_disk(tmp_path, monkeypatch, fstype):
     assert not (tmp_path / ".chunks").exists()  # nothing written
 
 
-def test_open_nfs_mounted(tmp_path, monkeypatch):
+def test_an_nfs_target_opens_when_mounted(tmp_path, monkeypatch):
     monkeypatch.setattr(targets, "mount_fstype", lambda path: "nfs4")
     repo = Repository(TargetConfig(name="nas", path=str(tmp_path), kind="nfs"))
     repo.open()
@@ -154,7 +154,7 @@ def test_snapshot_dir_refuses_unsafe_names(repo, source, kind, guest_id, message
     assert list(repo.root.iterdir()) == [repo.root / ".chunks"]  # nothing created
 
 
-def test_list_snapshots_empty(repo):
+def test_a_new_target_has_no_backup(repo):
     assert repo.list_snapshots() == []
 
 
@@ -168,7 +168,7 @@ def test_resolve_stays_inside_repository(repo):
 # --------------------------------------------------------------------------- sync
 
 
-def test_sync_modes(tmp_path, monkeypatch):
+def test_each_sync_mode_flushes_as_configured(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(targets, "syncfs", calls.append)
     monkeypatch.setattr(targets, "filesystem_sync_supported", lambda: True)
@@ -206,7 +206,7 @@ class FakeLibc:
         return self.result
 
 
-def test_syncfs_uses_libc(tmp_path, monkeypatch):
+def test_syncfs_calls_the_libc(tmp_path, monkeypatch):
     target = tmp_path / "f"
     target.write_bytes(b"x")
     libc = FakeLibc(0)
@@ -233,7 +233,7 @@ def test_syncfs_falls_back_to_sync(tmp_path, monkeypatch):
     assert calls == ["sync"]
 
 
-def test_syncfs_unsupported_platform(tmp_path, monkeypatch):
+def test_syncfs_is_an_enosys_error_where_unsupported(tmp_path, monkeypatch):
     monkeypatch.setattr(targets, "_libc", lambda: None)
     monkeypatch.delattr(targets.os, "sync", raising=False)
     assert not filesystem_sync_supported()
@@ -242,7 +242,7 @@ def test_syncfs_unsupported_platform(tmp_path, monkeypatch):
     assert exc.value.errno == errno.ENOSYS
 
 
-def test_syncfs_real_call(tmp_path):
+def test_syncfs_really_runs_where_supported(tmp_path):
     (tmp_path / "f").write_bytes(b"x")
     if filesystem_sync_supported():
         syncfs(tmp_path / "f")
@@ -251,7 +251,7 @@ def test_syncfs_real_call(tmp_path):
             syncfs(tmp_path / "f")
 
 
-def test_libc_loading(monkeypatch):
+def test_the_libc_is_loaded_only_on_posix_when_found(monkeypatch):
     monkeypatch.setattr(targets.os, "name", "nt")
     assert targets._libc() is None
 

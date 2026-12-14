@@ -22,6 +22,7 @@ You need Docker running and the project venv with the dev tools (`pip install -e
 python tools/sonarqube/scan.py          # analyze, print a summary, delete everything
 python tools/sonarqube/scan.py --keep   # same, but keep the web page open until Enter
 python tools/sonarqube/scan.py --no-linux   # without the tests on Linux in Docker
+python tools/sonarqube/scan.py --no-sonar   # the tests and bandit only, without SonarQube
 ```
 
 | Exit code | Meaning |
@@ -31,9 +32,10 @@ python tools/sonarqube/scan.py --no-linux   # without the tests on Linux in Dock
 
 ## What the script does
 
-1. Runs the tests (`pytest`, coverage) and the security check (`bandit`). Stops if a test fails.
+1. Runs the tests (`pytest`, coverage) and the security check (`bandit`). Stops if a test
+   fails or bandit finds a problem.
    The tests also run on Linux, like the CI: one `python:<version>-slim` container per
-   version from 3.11 to 3.14, all at once. The repository is mounted read-only and
+   version from 3.11 to 3.15, all at once. The repository is mounted read-only and
    copied in the container, so nothing is written into it. A failure prints the end of
    that version's output and stops the script.
 2. Downloads the latest SonarQube images, if any.

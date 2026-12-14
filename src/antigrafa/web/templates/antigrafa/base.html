@@ -21,7 +21,7 @@
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text);
   font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-header { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
   padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
 header h1 { font-size: 18px; margin: 0; }
 header .who { color: var(--muted); display: flex; gap: 12px; align-items: center; }
@@ -72,6 +72,7 @@ pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px
 .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600;
   border: 1px solid currentColor; }
 .state-running, .state-cancelling { color: var(--accent); }
+.state-waiting { color: var(--muted); }
 .state-ok { color: var(--ok); }
 .state-failed { color: var(--bad); }
 .state-cancelled { color: var(--warn); }
@@ -88,7 +89,7 @@ pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px
 .choices { margin-top: 8px; }
 .choices label { display: block; color: inherit; font-size: 14.5px; margin: 5px 0; }
 .choices label:has(input:disabled) { opacity: .45; }
-/* Home page: backups running (each leads to the Backup page), stat tiles, hosts, disks */
+/* Home page: backups running (each leads to the Jobs page), stat tiles, hosts, disks */
 .running-run { display: block; color: inherit; text-decoration: none; padding: 8px 10px; margin: 0 -10px;
   border-radius: 6px; }
 .running-run:hover, .running-run:focus-visible { background: var(--bg); }

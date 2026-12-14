@@ -11,13 +11,14 @@ from __future__ import annotations
 import time
 from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
-from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from concurrent.futures import Executor, Future
 from dataclasses import dataclass, field
 from typing import BinaryIO, Callable, TypeVar
 
-from .adaptive import SourceThrottle, WriteController
+from .adaptive import SourceThrottle, WriteController, WriteShare
 from .chunkstore import ChunkStore, digest_of, encode_chunk
 from .delta import NOT_READ, read_records
+from .logscope import Pool
 
 DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024
 
@@ -55,7 +56,7 @@ class _Pending:
                 keep.append(fut)
         self.futures = keep
 
-    def cancel(self, controller: WriteController) -> None:
+    def cancel(self, controller: WriteController | WriteShare) -> None:
         for fut in self.futures:
             # A task cancelled before it started will never give its slot back: do it
             # here, otherwise the limiter (shared by every backup) would leak.
@@ -88,7 +89,7 @@ def raw_records(stream: BinaryIO, chunk_size: int) -> Iterator[tuple[bytes, byte
 def backup_stream(
     stream: BinaryIO,
     store: ChunkStore,
-    controller: WriteController,
+    controller: WriteController | WriteShare,
     executor: Executor,
     throttle: SourceThrottle | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
@@ -102,7 +103,7 @@ def backup_delta(
     stream: BinaryIO,
     reference: Sequence[bytes],
     store: ChunkStore,
-    controller: WriteController,
+    controller: WriteController | WriteShare,
     executor: Executor,
     throttle: SourceThrottle | None = None,
     on_read: Callable[[int], None] | None = None,
@@ -118,7 +119,7 @@ class ChunkWriter:
     already stored, or already given, is counted as reused and not written again.
     """
 
-    def __init__(self, store: ChunkStore, controller: WriteController, executor: Executor, stats: StreamStats) -> None:
+    def __init__(self, store: ChunkStore, controller: WriteController | WriteShare, executor: Executor, stats: StreamStats) -> None:
         self.store, self.controller, self.executor, self.stats = store, controller, executor, stats
         self.seen: set[bytes] = set()
         self.pending = _Pending()
@@ -161,7 +162,7 @@ class ChunkWriter:
 def backup_records(
     records: Iterable[tuple[bytes, bytes | None, int]],
     store: ChunkStore,
-    controller: WriteController,
+    controller: WriteController | WriteShare,
     executor: Executor,
     throttle: SourceThrottle | None = None,
     on_read: Callable[[int], None] | None = None,
@@ -241,7 +242,7 @@ def restore_stream(
     def load(digest: bytes) -> bytes | None:
         return None if digest == zero else store.read(digest)
 
-    with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="restore") as pool:
+    with Pool(max_workers=max(1, workers), thread_name_prefix="restore") as pool:
         for data in in_order(pool, load, digests, max(1, workers) * READ_AHEAD):
             if data is None:  # an all-zero chunk, by its digest
                 length = chunk_size or 0

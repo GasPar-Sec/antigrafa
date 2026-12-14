@@ -35,6 +35,8 @@ Wire format (integers big-endian; ``blob`` = length (4) + bytes)::
             b"S" + offset (8) + length (4) + digest (32)
             b"D" + offset (8) + length (4) + digest (32) + data
         b"X" + blob path + blob message    (read error: the scan stops)
+        b"P" + milliseconds (8)            (before any record or piece, every second or so: the
+                                            node works, with or without anything to send)
     entry = kind (1), mode, uid, gid (4 each), mtime, ctime (8, signed), inode, size (8),
             rdev major, minor (4 each), blob path, blob target, blob hash, xattr count (4),
             then blob name + blob value for each
@@ -47,7 +49,7 @@ import shlex
 import struct
 import zlib
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -74,7 +76,9 @@ _SCAN = r'''
 # --------------------------------------------------------------------------- scan
 
 import sys
+import time
 
+BEAT = 1.0  # seconds between two b"P"
 SCAN_MAGIC = b"ANTIGRAFA-FILES-1\n"
 _END = 0xFFFFFFFF
 _U32 = struct.Struct(">I")
@@ -166,15 +170,44 @@ def _data(out, offset, data):
     out.write(data)
 
 
+class _Out:
+    """The output: tells now and then that the node works, and how long it did. The time
+    spent writing is left out: a slow network is what makes a write wait."""
+
+    def __init__(self, raw):
+        self.raw, self.writing, self.since = raw, 0.0, time.monotonic()
+
+    def write(self, data):
+        start = time.monotonic()
+        self.raw.write(data)
+        self.writing += time.monotonic() - start
+
+    def flush(self):
+        start = time.monotonic()
+        self.raw.flush()
+        self.writing += time.monotonic() - start
+
+    def beat(self):
+        now = time.monotonic()
+        if now - self.since < BEAT:
+            return
+        worked = max(0.0, now - self.since - self.writing)
+        self.since, self.writing = now, 0.0
+        self.write(b"P" + _U64.pack(int(worked * 1000)))
+        self.flush()  # what was found unchanged leaves too, not only once the buffer is full
+
+
 def scan(root, chunk_size, small, reference, out, after=b"", full=False):
     """Write the records of the tree under ``root``; 0, or 3 after a read error."""
     digests, entries = read_reference(reference)
     cursor = _Cursor(entries)
     after_key = _tree_key(after) if after else None
+    out = _Out(out)
     out.write(SCAN_MAGIC)
     count, path = 0, b""
     try:
         for n in walk(root, chunk_size, small):
+            out.beat()
             path = n.path
             key = _tree_key(n.path)
             if after_key is not None and key <= after_key:
@@ -197,6 +230,7 @@ def scan(root, chunk_size, small, reference, out, after=b"", full=False):
             else:
                 out.write(b"F" + _entry(n))
                 for offset, data in n.pieces():
+                    out.beat()
                     digest = hashlib.sha256(data).digest()
                     if digest in digests:
                         out.write(b"S" + _PIECE.pack(offset, len(data), digest))
@@ -251,13 +285,25 @@ def _blob(value: bytes) -> bytes:
     return _U32.pack(len(value)) + value
 
 
-def encode_reference(entries: Iterable[Entry]) -> bytes:
-    """What the script reads on its standard input: the previous catalog, cut down."""
+def encode_reference(entries: Iterable[Entry], lost: Collection[bytes] = frozenset(),
+                     left_out: Callable[[bytes], None] | None = None) -> bytes:
+    """What the script reads on its standard input: the previous catalog, cut down.
+
+    ``lost``: chunks the store no longer has. A file that needs one is left out, as if it
+    were new: the node reads it and sends what is missing. ``left_out(path)``: told each one."""
     digests: dict[bytes, None] = {}
     body = []
     for e in entries:
+        whole = True
         for x in e.extents:
-            digests[x.digest] = None
+            if x.digest in lost:
+                whole = False
+            else:
+                digests[x.digest] = None
+        if not whole:
+            if left_out is not None:
+                left_out(e.path)
+            continue
         body.append(_blob(e.path))
         body.append(_REF_HEAD.pack(e.kind.encode(), e.ino, e.size, e.mtime_ns, e.ctime_ns))
         body.append(_blob(e.target if e.kind == HARDLINK else b""))
@@ -279,8 +325,9 @@ class Piece:
 
 
 class _Stream:
-    def __init__(self, raw: BinaryIO) -> None:
+    def __init__(self, raw: BinaryIO, worked: Callable[[float], None] | None = None) -> None:
         self.raw = raw
+        self.worked = worked
 
     def take(self, size: int) -> bytes:
         parts, remaining = [], size
@@ -298,6 +345,16 @@ class _Stream:
     def blob(self) -> bytes:
         (n,) = self.unpack(_U32)
         return self.take(n)
+
+    def code(self) -> bytes:
+        """The next record's, after the ``P`` records before it."""
+        while True:
+            code = self.take(1)
+            if code != b"P":
+                return code
+            (worked,) = self.unpack(_U64)
+            if self.worked is not None:
+                self.worked(worked / 1000)
 
 
 def _read_entry(s: _Stream) -> Entry:
@@ -317,7 +374,7 @@ def _read_entry(s: _Stream) -> Entry:
 def _read_pieces(s: _Stream, entry: Entry) -> Iterator[Piece]:
     """The pieces of a file up to its ``H`` record, which sets ``entry.hash``."""
     while True:
-        code = s.take(1)
+        code = s.code()
         if code == b"H":
             entry.hash = s.take(DIGEST_SIZE)
             return
@@ -340,13 +397,14 @@ def _failed(s: _Stream) -> None:
     raise ScanError(f"{path!r}: {message.decode('utf-8', 'replace')}")
 
 
-def read_records(stream: BinaryIO) -> Iterator[tuple]:
+def read_records(stream: BinaryIO, worked: Callable[[float], None] | None = None) -> Iterator[tuple]:
     """("U", path), ("M", entry) or ("F", entry, pieces) for each path, in tree order.
 
     The pieces of an ``F`` must be read before the next record; ``entry.hash`` is set once
     they all are. Raises ``ScanError`` when the node could not read a file (``X``).
+    ``worked(seconds)``: told how long the node worked (``reconnect.Meter.excuse``).
     """
-    s = _Stream(stream)
+    s = _Stream(stream, worked)
     try:
         magic = s.take(len(MAGIC))
     except ScanError:
@@ -355,7 +413,7 @@ def read_records(stream: BinaryIO) -> Iterator[tuple]:
         raise ScanError("unexpected answer from the node (is python3 installed?)")
     count = 0
     while True:
-        code = s.take(1)
+        code = s.code()
         if code == b"E":
             (sent,) = s.unpack(_U64)
             if sent != count:

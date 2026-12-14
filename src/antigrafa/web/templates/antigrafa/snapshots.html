@@ -1,0 +1,236 @@
+{% extends "antigrafa/base.html" %}
+{% comment %}
+The Snapshots page: the snapshots Antigrafa keeps on the nodes of a source, chosen in its own box at the
+top: every box below is about it, and names it. Only those of this server (its
+id is in their name) can be ticked and deleted. A deletion runs once nothing else does, followed on the
+Jobs page; the nodes are looked at again then.
+{% endcomment %}
+{% block title %}Snapshots · Antigrafa{% endblock %}
+{% block body %}
+{% include "antigrafa/header.html" %}
+<main>
+  {% if config_error %}<section><p class="error">Configuration: {{ config_error }}</p></section>{% endif %}
+
+  <section id="source-box">
+    <div class="row">
+      <div>
+        <label for="source">Source</label>
+        <select id="source">{% for name in choices.sources %}<option>{{ name }}</option>{% endfor %}</select>
+      </div>
+      <div style="align-self: end;"><p class="muted" style="margin: 0 0 8px;">Everything on this page is about this
+        source.</p></div>
+    </div>
+  </section>
+
+  <section id="snapshots">
+    <h2>Snapshots on the nodes of <span class="source-name"></span></h2>
+    <p class="muted">Antigrafa keeps the last snapshot of a disk on its node, so that the next backup reads only
+      what changed. A snapshot takes more and more space as its guest writes.</p>
+    <div class="row">
+      <div>
+        <label for="filter">Filter</label>
+        <input type="text" id="filter" placeholder="ID, name, node, storage or state" autocomplete="off">
+      </div>
+      <div style="flex: 0 0 auto;"><button id="reload" type="button">Reload snapshots</button></div>
+    </div>
+    <p class="muted" id="message">Looking at the nodes…</p>
+    <p class="error" id="problems"></p>
+    <div class="table-box">
+      <table id="table" class="hidden">
+        <thead><tr><th><input type="checkbox" id="check-all" aria-label="Tick every snapshot shown"></th><th>Guest</th>
+          <th>Node</th><th>Storage</th><th>Taken</th><th>Space</th><th>State</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="row">
+      <div style="flex: 0 0 auto;"><button id="tick-leftovers" type="button">Tick those left over</button></div>
+      <div style="flex: 0 0 auto;"><button id="delete-button" class="danger" type="button">Delete</button></div>
+      <div style="align-self: center;"><p class="muted" id="ticked" style="margin: 0;"></p></div>
+    </div>
+    <p class="error" id="delete-error"></p>
+    <ul class="muted">
+      <li><strong>Base of the next backup</strong>: you can delete it. The next backup of that disk then reads all
+        of it once.</li>
+      <li><strong>Left over</strong>: no backup uses it. While a backup runs, its own snapshot shows here too.</li>
+      <li><strong>Another server</strong>: it belongs to another Antigrafa. Delete it from that one.</li>
+    </ul>
+  </section>
+
+  <section id="retire">
+    <h2>Retire this server from <span class="source-name"></span></h2>
+    <p class="muted">Deletes every snapshot this server made on <strong class="source-name"></strong>, bases
+      included, then checks that none is left. Your backups are not touched.</p>
+    <ol class="muted">
+      <li>Stop the scheduler first: its next backup would make new snapshots.</li>
+      <li>Do this for each source: choose the next one at the top of the page.</li>
+    </ol>
+    <div class="row">
+      <div style="flex: 0 0 auto;">
+        <button id="retire-button" class="danger" type="button">Delete all its snapshots on
+          <span class="source-name"></span></button>
+      </div>
+      <div><p class="error" id="retire-error" style="margin: 0;"></p></div>
+    </div>
+  </section>
+</main>
+
+{% include "antigrafa/helpers.html" %}
+<script>
+"use strict";
+
+const STATES = {base: "base of the next backup", leftover: "left over", platform: "left over, listed in Proxmox",
+  elsewhere: "copy on another node", unknown: "unknown", "other-server": "another server", "no-owner": "owner unknown"};
+const LEFT_OVER = ["leftover", "platform"];
+let data = null;          // the source shown: its snapshots, what could not be looked at
+let ticked = new Set();   // keys, as text
+let loading = 0;          // the last list asked for: an older answer is dropped
+
+const keyOf = (s) => JSON.stringify(s.key);
+const isBase = (s) => s.state === "base";
+const isLeftOver = (s) => LEFT_OVER.includes(s.state);
+
+async function load() {
+  const asked = ++loading;
+  data = null;
+  ticked = new Set();
+  $("problems").textContent = $("delete-error").textContent = $("retire-error").textContent = "";
+  $("message").textContent = "Looking at the nodes…";
+  show();
+  try {
+    const answer = await call(`{% url 'snapshots' %}?source=${encodeURIComponent($("source").value)}`);
+    if (asked !== loading) return;
+    data = answer;
+    $("problems").textContent = data.problems.join("\n");
+    show();
+  } catch (e) {
+    if (asked !== loading) return;
+    $("message").textContent = "";
+    $("problems").textContent = e.message;
+  }
+}
+
+function shownSnapshots() {
+  const words = $("filter").value.toLowerCase().split(/\s+/).filter(Boolean);
+  return (data ? data.snapshots : []).filter((s) => {
+    const text = `${s.guest} ${s.host} ${s.storage} ${s.path} ${STATES[s.state]}`.toLowerCase();
+    return words.every((w) => text.includes(w));
+  });
+}
+
+function summary() {
+  const mine = data.snapshots.filter((s) => s.ours);
+  const space = mine.reduce((n, s) => n + (s.used || 0), 0);
+  const others = data.snapshots.length - mine.length;
+  return `This server (id ${data.server}): ${mine.length} snapshot(s), ${mine.filter(isLeftOver).length} left over`
+    + (space ? `, ${bytes(space)} on ZFS` : "") + "."
+    + (others ? ` Not known as its own: ${others}, never deleted from here.` : "");
+}
+
+function stateCell(s) {
+  const cell = el("td");
+  const color = isBase(s) ? " state-ok" : isLeftOver(s) ? " state-cancelled" : " muted";
+  cell.append(el("span", STATES[s.state] || s.state, "badge" + color));
+  if (!isBase(s) && !isLeftOver(s)) cell.append(el("div", s.why, "muted"));
+  if (s.lock) cell.append(el("div", `guest locked (${s.lock})`, "muted"));
+  return cell;
+}
+
+function tickCell(s) {
+  const cell = el("td");
+  if (!s.deletable) return cell;
+  const box = el("input");
+  box.type = "checkbox";
+  box.checked = ticked.has(keyOf(s));
+  box.setAttribute("aria-label", s.path);
+  box.addEventListener("change", () => {
+    if (box.checked) ticked.add(keyOf(s)); else ticked.delete(keyOf(s));
+    update();
+  });
+  cell.append(box);
+  return cell;
+}
+
+function show() {
+  const rows = shownSnapshots();
+  const tbody = $("table").querySelector("tbody");
+  tbody.replaceChildren();
+  for (const s of rows) {
+    const tr = el("tr");
+    const storage = el("td", s.storage);
+    storage.append(el("div", s.path, "muted"));
+    tr.append(tickCell(s), el("td", s.guest), el("td", s.host), storage, el("td", time(s.taken), "nowrap"),
+      el("td", s.used === null ? "—" : bytes(s.used), "nowrap"), stateCell(s));
+    tbody.append(tr);
+  }
+  if (data) {
+    $("message").textContent = !data.snapshots.length ? "No Antigrafa snapshot on these nodes."
+      : !rows.length ? "No snapshot matches the filter." : summary();
+  }
+  $("table").classList.toggle("hidden", !rows.length);
+  update();
+}
+
+function chosen() { return data ? data.snapshots.filter((s) => ticked.has(keyOf(s))) : []; }
+
+function update() {
+  const picked = chosen();
+  const open = shownSnapshots().filter((s) => s.deletable);
+  $("check-all").checked = open.length > 0 && open.every((s) => ticked.has(keyOf(s)));
+  $("check-all").disabled = !open.length;
+  $("tick-leftovers").disabled = !data || !data.snapshots.some((s) => s.deletable && isLeftOver(s));
+  $("delete-button").disabled = !picked.length;
+  $("retire-button").disabled = !data;
+  for (const name of document.querySelectorAll(".source-name")) name.textContent = $("source").value || "—";
+  const bases = picked.filter(isBase).length;
+  $("ticked").textContent = picked.length ? `${picked.length} ticked`
+    + (bases ? `, ${bases} of them the base of a next backup` : "") : "";
+}
+
+async function remove(body, question, errorId) {
+  if (!confirm(question)) return;
+  $(errorId).textContent = "";
+  $("delete-button").disabled = $("retire-button").disabled = true;
+  try {
+    const started = await call("{% url 'delete_snapshots' %}", {method: "POST",
+      body: JSON.stringify({source: data.source, ...body})});
+    window.location.href = `${RUN_PAGES.snapshots}?run=${encodeURIComponent(started.run)}`;
+  } catch (e) {
+    $(errorId).textContent = e.message;
+    update();
+  }
+}
+
+function deleteTicked() {
+  const picked = chosen();
+  const bases = picked.filter(isBase).length;
+  remove({snapshots: picked.map((s) => s.key)}, `Delete these ${picked.length} snapshot(s) from ${data.source}? `
+    + "This cannot be undone." + (bases ? `\n\n${bases} of them: base of a next backup, which will read the whole `
+    + "disk once." : ""), "delete-error");
+}
+
+function retire() {
+  const mine = data.snapshots.filter((s) => s.ours).length;
+  remove({all: true}, `Delete ALL ${mine} snapshot(s) this server made on ${data.source}, the bases of the next `
+    + "backups included? This cannot be undone.\n\nStop the scheduler first, or its next backup makes new ones.",
+    "retire-error");
+}
+
+$("source").addEventListener("change", load);
+$("reload").addEventListener("click", load);
+$("filter").addEventListener("input", show);
+$("check-all").addEventListener("change", () => {
+  for (const s of shownSnapshots().filter((s) => s.deletable)) {
+    if ($("check-all").checked) ticked.add(keyOf(s)); else ticked.delete(keyOf(s));
+  }
+  show();
+});
+$("tick-leftovers").addEventListener("click", () => {
+  for (const s of data.snapshots) if (s.deletable && isLeftOver(s)) ticked.add(keyOf(s));
+  show();
+});
+$("delete-button").addEventListener("click", deleteTicked);
+$("retire-button").addEventListener("click", retire);
+if ($("source").options.length) load();
+else { $("message").textContent = "No source configured."; update(); }
+</script>
+{% endblock %}

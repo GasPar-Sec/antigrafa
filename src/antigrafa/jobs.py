@@ -16,19 +16,20 @@ import logging
 import shutil
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, TypeVar
+from typing import Callable, Protocol, TypeVar
 
 from . import __version__
-from .adaptive import MiB, SourceThrottle, WriteController, WriteTuning
+from .adaptive import MiB, SourceThrottle, WriteTuning, destinations
 from .catalog import FILE, CatalogCorrupted
-from .chunkstore import ChunkCorrupted
+from .chunkstore import ChunkCorrupted, digest_of
 from .config import Tuning
 from .filescan import ScanStats, TreeMerge, encode_reference
 from .filescan import read_records as read_scan
+from .logscope import Pool
 from .index import (
     IndexCorrupted,
     read_dynamic_index,
@@ -38,19 +39,43 @@ from .index import (
     write_index,
     write_manifest,
 )
-from .delta import read_records
+from .delta import NOT_STORED, read_records
 from .pipeline import ChunkWriter, StreamStats, backup_records, raw_records
 from .treestore import load_catalog, store_catalog
 from .platforms.base import DiskSource, Guest, Platform
 from .progress import Progress, human_bytes
-from .reconnect import Meter, ReconnectingReader, ReconnectingScan, StreamWatch
-from .targets import Repository
+from .runlock import FileSlot, guest_slot
+from .reconnect import Meter, ReadCancelled, ReconnectingReader, ReconnectingScan, StreamWatch
+from .snapnames import SNAP_PREFIX, TIME_FORMAT, own_prefix, parse
+from .targets import Repository, backup_time
 
 log = logging.getLogger(__name__)
 
-SNAP_PREFIX = "antigrafa_"
-
 T = TypeVar("T")
+
+GUEST_POLL = 2.0  # seconds between two looks at a guest another backup is busy with
+
+
+class _Slot(Protocol):
+    def acquire(self, stop: threading.Event) -> bool: ...
+
+    def release(self) -> None: ...
+
+
+class _Semaphore:
+    """A ``threading.Semaphore`` waited for as a ``FileSlot`` is: until it is free or ``stop``."""
+
+    def __init__(self, semaphore: threading.Semaphore) -> None:
+        self._semaphore = semaphore
+
+    def acquire(self, stop: threading.Event, poll: float = 0.2) -> bool:
+        while not stop.is_set():
+            if self._semaphore.acquire(timeout=poll):
+                return True
+        return False
+
+    def release(self) -> None:
+        self._semaphore.release()
 
 # Phases of a guest backup, in order (keys of GuestResult.timings)
 PHASES = ("wait", "prepare", "snapshot", "transfer", "cleanup", "flush")
@@ -157,8 +182,13 @@ class BackupRunner:
         cancel: threading.Event | None = None,
         on_result: Callable[[GuestResult], None] | None = None,
         full_read: bool = False,
+        locks: Path | None = None,
     ) -> None:
         self.tuning = tuning
+        # Folder of the locks shared by every backup of this machine (other jobs, the web
+        # page, the command line): the guests read at once on a node, one backup of a guest
+        # at a time. None: this backup's own limits only
+        self.locks = Path(locks) if locks is not None else None
         # Containers read file by file: every file read again, none taken as unchanged
         self.full_read = full_read
         # Set: the disks being read stop at the next chunk, guests not started never start
@@ -170,15 +200,15 @@ class BackupRunner:
         self._guests_total = 0
         self._guests_done = 0
         self.chunk_size = tuning.chunk_size_mib * MiB
-        # One controller and one writer pool for the destination,
-        # shared by every concurrent backup.
-        self.controller = WriteController(write_tuning(tuning))
+        # The destination's controller, shared with the other backups of the process that
+        # write to it; this backup's own totals (``stats()``)
+        self.controller = destinations.share(str(repo.root), write_tuning(tuning))
         self.watch = StreamWatch(
             min_rate=tuning.stream_min_mib_s * MiB,
             window=tuning.stream_window_s,
             max_reconnects=tuning.stream_max_reconnects,
         )
-        self._writers = ThreadPoolExecutor(max_workers=tuning.writer_max_concurrency, thread_name_prefix="writer")
+        self._writers = Pool(max_workers=tuning.writer_max_concurrency, thread_name_prefix="writer")
         self._lock = threading.Lock()
         self._throttles: dict[str, SourceThrottle] = {}
         self._host_slots: dict[str, threading.Semaphore] = {}
@@ -205,19 +235,62 @@ class BackupRunner:
                 )
             return self._throttles[host]
 
-    def _host_slot(self, host: str) -> threading.Semaphore:
+    def _host_slot(self, host: str) -> _Slot:
+        """The right to read one more guest of ``host``: ``max_parallel_per_host`` for every
+        backup of the machine together (only this one's without ``locks``)."""
+        if self.locks is not None:
+            return FileSlot(self.locks / "hosts", f"{self.platform.name}.{host}", self.tuning.max_parallel_per_host)
         with self._lock:
             if host not in self._host_slots:
                 self._host_slots[host] = threading.Semaphore(self.tuning.max_parallel_per_host)
-            return self._host_slots[host]
+            return _Semaphore(self._host_slots[host])
+
+    def _guest_lock(self, g: Guest) -> FileSlot | None:
+        """Held while ``g`` is backed up: another job that backs it up at the same time waits,
+        and so does a restore that replaces it."""
+        if self.locks is None:
+            return None
+        return guest_slot(self.locks, self.platform.name, g.kind, g.id)
 
     def run(self, guests: list[Guest]) -> list[GuestResult]:
+        """Back up ``guests``, ``max_parallel_guests`` at a time; the results in their order.
+        A guest another backup is busy with goes to the end of the line: the others first,
+        then it, once that backup has ended."""
         self._guests_total = len(guests)
         self._guests_done = 0
         self._announce(guests)
         self._update_status()
-        with ThreadPoolExecutor(max_workers=self.tuning.max_parallel_guests, thread_name_prefix="guest") as pool:
-            return list(pool.map(self._safe_backup, guests))
+        results: list[GuestResult | None] = [None] * len(guests)
+        line = deque(enumerate(guests))
+        line_lock = threading.Lock()
+        told: set[int] = set()
+
+        def worker() -> None:
+            while True:
+                with line_lock:
+                    if not line:
+                        return
+                    i, g = line.popleft()
+                lock = self._guest_lock(g)
+                if self.cancel.is_set() or lock is None or lock.try_acquire():
+                    try:
+                        results[i] = self._safe_backup(g)
+                    finally:
+                        if lock is not None:
+                            lock.release()
+                    continue
+                if i not in told:
+                    told.add(i)
+                    log.info("%s: another backup of this guest is running: it waits for it to end", g.label)
+                with line_lock:
+                    line.append((i, g))
+                self.cancel.wait(GUEST_POLL)
+
+        workers = max(1, min(self.tuning.max_parallel_guests, len(guests)))
+        with Pool(max_workers=workers, thread_name_prefix="guest") as pool:
+            for future in [pool.submit(worker) for _ in range(workers)]:
+                future.result()
+        return [r for r in results if r is not None]
 
     def _announce(self, guests: list[Guest]) -> None:
         """Every disk of the run in the overall progress from the start (estimated sizes)."""
@@ -242,7 +315,7 @@ class BackupRunner:
         timings: dict[str, float] = {}
         try:
             result = self.backup_guest(g, timings)
-        except BackupCancelled as exc:
+        except (BackupCancelled, ReadCancelled) as exc:
             log.warning("%s: cancelled", g.label)
             result = GuestResult(guest=g, ok=False, error=str(exc), timings=timings)
         except Exception as exc:
@@ -263,13 +336,15 @@ class BackupRunner:
     def backup_guest(self, g: Guest, timings: dict[str, float] | None = None) -> GuestResult:
         timings = {} if timings is None else timings
         slot = self._host_slot(g.host)
-        with _timed(timings, "wait"):  # other guests of the same host first
-            slot.acquire()
+        with _timed(timings, "wait"):  # other guests of the same host first, from any backup
+            if not slot.acquire(self.cancel):
+                raise BackupCancelled()  # cancelled while waiting: nothing done yet
         try:
-            self._check_cancel()  # cancelled while waiting: nothing done yet
+            self._check_cancel()
             with _timed(timings, "prepare"):
-                now = datetime.now(timezone.utc)
-                snapname = SNAP_PREFIX + now.strftime("%Y%m%dT%H%M%S")
+                now = self._after_last(g, datetime.now(timezone.utc))
+                prefix = own_prefix(self.repo.machine_id)  # never the snapshots of another server
+                snapname = prefix + now.strftime(TIME_FORMAT)
                 previous_dir, previous = self._previous(g)
                 plan = self.platform.plan_backup(g, snapname, self.tuning.low_priority, previous=previous)
                 if not plan.disks:
@@ -288,8 +363,8 @@ class BackupRunner:
                     with _timed(timings, "transfer"):
                         results = [self._backup_disk(g, src, dest, previous_dir, previous, now) for src in plan.disks]
                 except BaseException:
-                    with _timed(timings, "cleanup"):
-                        self._delete_snapshot(g, snapname)
+                    with _timed(timings, "cleanup"), contextlib.suppress(Exception):
+                        self._delete_snapshot(g, snapname)  # logged; the read error is the one to report
                     raise
                 with _timed(timings, "cleanup"):
                     kept = self._retried(g, snapname, lambda: self.platform.release_snapshot(g, snapname))
@@ -308,7 +383,7 @@ class BackupRunner:
             slot.release()
 
         try:  # the new backup is complete: the base the previous one kept is useless
-            self.platform.drop_previous_bases(g, snapname, SNAP_PREFIX)
+            self.platform.drop_previous_bases(g, snapname, prefix)
         except Exception as exc:
             log.warning("%s: previous base snapshot not deleted (remove it by hand): %s", g.label, exc)
         rel = str(dest.relative_to(self.repo.root))
@@ -325,6 +400,7 @@ class BackupRunner:
         when: datetime | None = None,
     ) -> DiskResult:
         try:
+            src.cancel = self.cancel
             src.prepare()
             if self.tuning.container_format == "files" and src.format == "tar" and src.can_scan_files():
                 return self._backup_files(g, src, dest, previous_dir, previous, when or datetime.now(timezone.utc))
@@ -367,7 +443,7 @@ class BackupRunner:
 
                 reader = ReconnectingReader(
                     stream, parse, src.reopener(chunk_size), self.watch, f"{g.label}: {src.key}", chunk_size,
-                    check=src.resume_check,
+                    check=src.resume_check, cancel=self.cancel,
                 )
                 with reader:
                     store, throttle = self.repo.store, self._throttle(g.host)
@@ -410,7 +486,11 @@ class BackupRunner:
         reference = encode_reference([])
         if catalog is not None:
             try:  # read whole here: a damaged catalog means a full read, not a failure
-                reference = encode_reference(load_catalog(catalog, store.read))
+                lost = store.to_send_again()
+                again: list[bytes] = []  # files with a chunk in quarantine
+                reference = encode_reference(load_catalog(catalog, store.read), lost, again.append)
+                if again:
+                    log.info("%s: %s: %d files with a chunk in quarantine: sent again", g.label, src.key, len(again))
             except (OSError, ValueError, CatalogCorrupted, ChunkCorrupted) as exc:
                 catalog, why = None, f"previous catalog unreadable ({exc})"
         full = catalog is None or self.full_read or self._full_read_due(last_full, now)
@@ -434,12 +514,12 @@ class BackupRunner:
         # A collapsed stream: the scan starts again after the last path received whole
         reader = ReconnectingScan(
             lambda after: src.open_scan(reference, self.chunk_size, full, after=after),
-            self.watch, f"{g.label}: {src.key}",
+            self.watch, f"{g.label}: {src.key}", cancel=self.cancel,
         )
 
         def feed(stream: Meter):
             # An unchanged file arrived all the same: a scan of them is not a slow stream
-            return tree.feed(read_scan(stream), credit=stream.credit)
+            return tree.feed(read_scan(stream, stream.excuse), credit=stream.credit)
 
         def entries():
             nonlocal size
@@ -520,6 +600,20 @@ class BackupRunner:
             return None, "", f"previous backup unreadable ({exc})"
         return chunks, str(entry.get("full_read") or ""), ""
 
+    def _after_last(self, g: Guest, now: datetime) -> datetime:
+        """``now``, or one second after the guest's last backup in this target when that one
+        was taken in the same second (or later): a backup's name and its snapshot's are the
+        time to the second, so two backups of a guest one right after the other (the second
+        one waited for the first) would get the same names."""
+        last = self.repo.latest_backup(self.platform.name, g.kind, g.id)
+        try:
+            taken = backup_time(last.name) if last is not None else None
+        except ValueError:
+            taken = None
+        if taken is not None and now.replace(microsecond=0) <= taken:
+            return taken + timedelta(seconds=1)
+        return now
+
     def _previous(self, g: Guest) -> tuple[Path | None, dict | None]:
         """Directory and manifest of the guest's last complete backup (None: none readable)."""
         previous = self.repo.latest_backup(self.platform.name, g.kind, g.id)
@@ -549,7 +643,20 @@ class BackupRunner:
         except (OSError, ValueError, KeyError, TypeError, IndexCorrupted) as exc:
             log.warning("%s: %s: previous backup unreadable (%s): every chunk sent", g.label, src.key, exc)
             return []
-        return digests if chunk_size == self.chunk_size else []
+        return self._without_lost(g, src, digests) if chunk_size == self.chunk_size else []
+
+    def _without_lost(self, g: Guest, src: DiskSource, digests: list[bytes]) -> list[bytes]:
+        """``digests``, the chunks in quarantine marked ``NOT_STORED``: the source sends them
+        again, even unchanged."""
+        lost = self.repo.store.to_send_again().intersection(digests)
+        if not lost:
+            return digests
+        zeros = bytes(self.chunk_size)  # often most of a disk: made here, not sent for every place it is at
+        if digest_of(zeros) in lost:
+            lost.discard(self.repo.store.insert(zeros))
+        if lost:
+            log.info("%s: %s: %d chunks in quarantine: asked again from the source", g.label, src.key, len(lost))
+        return [NOT_STORED if d in lost else d for d in digests]
 
     def _delete_snapshot(self, g: Guest, snapname: str) -> None:
         self._retried(g, snapname, lambda: self.platform.delete_snapshot(g, snapname))
@@ -576,6 +683,8 @@ class BackupRunner:
             stale = self.platform.leftover_snapshots(g, SNAP_PREFIX)
         except Exception:
             return
+        own = own_prefix(self.repo.machine_id)  # an older name may be this server's: told too
+        stale = [n for n in stale if n.startswith(own) or not (parse(n) or ("",))[0]]
         if stale:
             log.warning("%s: Antigrafa snapshots left over from a previous run: %s", g.label, ", ".join(stale))
 

@@ -347,7 +347,7 @@ def test_unprotect_says_the_lock_still_keeps_it(locked_config, capsys):
 # --------------------------------------------------------------------------- the web page
 
 
-def test_the_page_shows_the_lock_and_never_deletes_a_locked_backup(lab, tmp_path):
+def test_the_page_shows_the_lock_and_never_deletes_a_locked_backup(lab):
     lab.cfg.targets["local"].retention_lock_days = 30
     repo = Repository(lab.cfg.targets["local"])
     repo.open()
@@ -364,7 +364,7 @@ def test_the_page_shows_the_lock_and_never_deletes_a_locked_backup(lab, tmp_path
     assert lab.manager.delete("local", [old])["deleted"] == [old]
 
 
-def test_the_page_says_when_the_lock_cannot_be_read(lab, tmp_path):
+def test_the_page_says_when_the_lock_cannot_be_read(lab):
     repo = Repository(lab.cfg.targets["local"])
     repo.open()
     _backup(repo, _ago(3), source="lab")

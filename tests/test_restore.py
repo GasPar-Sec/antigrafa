@@ -11,12 +11,13 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
-from antigrafa.chunkstore import ChunkStore, digest_of
-from antigrafa.config import SchedulerConfig
+from antigrafa.chunkstore import digest_of
+from antigrafa.config import SchedulerConfig, Tuning
 from antigrafa.index import write_index, write_manifest
 from antigrafa.platforms.base import Guest, RestoreDisk, RestoreRequest
 from antigrafa.platforms.proxmox import ProxmoxPlatform, ProxmoxSettings
@@ -131,7 +132,7 @@ VM_CONFIG = {
 }
 
 
-def test_new_guest_configuration():
+def test_a_new_guest_gets_the_backed_up_configuration_and_new_disks():
     out = restored_config("qemu", VM_CONFIG, {"scsi0": ("local-zfs:vm-999-disk-0", 32 << 30),
                                               "efidisk0": ("local-zfs:vm-999-disk-1", 528 << 10)})
     assert out["scsi0"] == "local-zfs:vm-999-disk-0,iothread=1,size=32G"
@@ -171,7 +172,7 @@ def test_container_configuration_and_file():
 
 
 @pytest.mark.parametrize(("size", "text"), [(32 << 30, "32G"), (528 << 10, "528K"), (1 << 40, "1T"), (1000, "1000")])
-def test_size_option(size, text):
+def test_disk_sizes_are_written_as_proxmox_size_options(size, text):
     assert size_option(size) == text
 
 
@@ -470,7 +471,7 @@ def test_disk_only_needs_an_existing_guest(tmp_path):
     assert node.commands == []
 
 
-def test_start_once_restored(tmp_path):
+def test_the_guest_is_started_once_restored_when_asked(tmp_path):
     node = Node(tmp_path)
     done = _restore(node, API(), RestoreRequest("901", start=True))
     assert done == "VM 901 restored on pve1 (1 disk(s)); started"
@@ -642,7 +643,7 @@ def test_cancel_while_copying_unlocks_a_replaced_guest(tmp_path):
         (RestoreRequest("650", disk_only=True, stop="stop"), "only applies when replacing a guest"),
     ],
 )
-def test_stop_options_checked(tmp_path, request_, message):
+def test_invalid_stop_options_are_refused_before_any_command(tmp_path, request_, message):
     node = Node(tmp_path)
     with pytest.raises(RestoreError, match=message):
         _restore(node, API(), request_)
@@ -784,7 +785,7 @@ def test_guest_id_asked_on_a_terminal(monkeypatch):
     assert cli._ask_guest_id("650", ask=lambda prompt: pytest.fail("never asked without a terminal")) == "650"
 
 
-def test_restore_guest_command(tmp_path, monkeypatch, capsys):
+def test_the_restore_guest_command_restores_a_backup(tmp_path, monkeypatch, capsys):
     from antigrafa import cli
     from antigrafa.progress import Progress
 
@@ -802,9 +803,9 @@ def test_restore_guest_command(tmp_path, monkeypatch, capsys):
         sources.append(source)
         return _platform(node, API())
 
-    monkeypatch.setattr(cli, "_repo", lambda cfg, target: repo)
-    monkeypatch.setattr(cli, "_platform", platform)
-    cfg = SimpleNamespace(scheduler=SchedulerConfig(data_dir=str(tmp_path / "sched")))
+    monkeypatch.setattr(cli, "open_repository", lambda cfg, target: repo)
+    monkeypatch.setattr(cli, "open_platform", platform)
+    cfg = SimpleNamespace(scheduler=SchedulerConfig(data_dir=str(tmp_path / "sched")), tuning=Tuning())
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
     args = cli.build_parser().parse_args(["restore-guest", "c1/vm/650/2026-11-21T10-00-00Z", "--host", "pve1",
                                           "--storage", "thick", "--jobs", "2"])
@@ -847,3 +848,131 @@ def test_restore_guest_existing_guest_options(capsys):
         cli.main(["restore-guest", "c1/vm/650/x", "--disk-only", "--start"])
     assert exc.value.code == 2
     assert "--start does not apply with --disk-only" in capsys.readouterr().err
+
+
+def _held_backup(tmp_path):
+    """A repository with one backup of VM 650 of source c1."""
+    repo = Repository(TargetConfig(name="t", path=str(tmp_path / "repo")))
+    (tmp_path / "repo").mkdir()
+    repo.open()
+    backup = repo.root / "c1" / "vm" / "650" / "2026-11-21T10-00-00Z"
+    backup.mkdir(parents=True)
+    write_index(backup / "scsi0.img.fidx", len(IMAGE), CHUNK,
+                [repo.store.insert(IMAGE[i : i + CHUNK]) for i in range(0, len(IMAGE), CHUNK)])
+    write_manifest(backup, {**MANIFEST, "disks": [{**MANIFEST["disks"][0], "size": len(IMAGE)}]})
+    return repo, "c1/vm/650/2026-11-21T10-00-00Z"
+
+
+class RecordingPlatform:
+    """Stands for a platform's restore: records it, and whether the guest was free then."""
+
+    name = "c1"
+
+    def __init__(self, locks=None):
+        self.locks, self.restored, self.free = locks, [], []
+
+    def restore_guest(self, manifest, disks, request, progress, cancel):
+        if self.locks is not None:
+            from antigrafa.runlock import FileSlot
+
+            probe = FileSlot(self.locks / "guests", f"c1.vm.{request.guest_id}")
+            self.free.append(probe.try_acquire())  # a backup of it could start now
+            probe.release()
+        self.restored.append(request.guest_id)
+        return f"VM {request.guest_id} restored"
+
+
+def test_a_restore_waits_for_a_backup_of_the_guest_it_replaces(tmp_path, caplog):
+    from antigrafa.runlock import FileSlot
+
+    caplog.set_level(logging.INFO)
+    repo, backup = _held_backup(tmp_path)
+    locks = tmp_path / "locks"
+    backing_up = FileSlot(locks / "guests", "c1.vm.650")  # a backup of VM 650 runs
+    assert backing_up.try_acquire()
+    platform, progress, out = RecordingPlatform(locks), Progress(enabled=False), {}
+    thread = threading.Thread(target=lambda: out.setdefault(
+        "done", restore_guest(platform, repo, backup, RestoreRequest("650", overwrite=True), progress,
+                              locks=locks, poll=0.05)))
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while "waits for it" not in caplog.text and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.2)
+        assert platform.restored == []  # nothing replaced while the backup runs
+        assert progress.status == "waiting for a backup of this guest"
+    finally:
+        backing_up.release()
+        thread.join(10)
+    assert out["done"] == "VM 650 restored" and platform.restored == ["650"]
+    assert "VM 650: a backup of this guest is running: the restore waits for it to end" in caplog.text
+    assert progress.status == ""
+
+
+def test_a_backup_of_a_guest_being_restored_waits_for_the_restore(tmp_path):
+    from antigrafa.runlock import FileSlot
+
+    repo, backup = _held_backup(tmp_path)
+    locks = tmp_path / "locks"
+    platform = RecordingPlatform(locks)
+    assert restore_guest(platform, repo, backup, RestoreRequest("901"), locks=locks) == "VM 901 restored"
+    assert platform.free == [False]  # held while the guest is written
+    after = FileSlot(locks / "guests", "c1.vm.901")
+    assert after.try_acquire()  # released once done
+    after.release()
+
+
+def test_a_restore_cancelled_while_it_waits_replaces_nothing(tmp_path):
+    from antigrafa.platforms.base import PlatformError
+    from antigrafa.runlock import FileSlot
+
+    repo, backup = _held_backup(tmp_path)
+    locks = tmp_path / "locks"
+    backing_up = FileSlot(locks / "guests", "c1.vm.650")
+    assert backing_up.try_acquire()
+    platform, cancel = RecordingPlatform(), threading.Event()
+    threading.Timer(0.2, cancel.set).start()
+    try:
+        with pytest.raises(PlatformError, match="cancelled"):
+            restore_guest(platform, repo, backup, RestoreRequest("650", overwrite=True), cancel=cancel,
+                          locks=locks, poll=0.05)
+    finally:
+        backing_up.release()
+    assert platform.restored == []
+
+
+def test_a_restore_without_locks_never_waits(tmp_path):
+    from antigrafa.runlock import FileSlot
+
+    repo, backup = _held_backup(tmp_path)
+    held = FileSlot(tmp_path / "locks" / "guests", "c1.vm.650")
+    assert held.try_acquire()
+    try:
+        platform = RecordingPlatform()
+        assert restore_guest(platform, repo, backup, RestoreRequest("650")) == "VM 650 restored"
+    finally:
+        held.release()
+
+
+def test_the_restore_guest_command_waits_for_the_backups_of_the_machine(tmp_path, monkeypatch):
+    from antigrafa import cli
+    from antigrafa import restore as restore_module
+    from antigrafa.runlock import locks_dir
+
+    repo, backup = _held_backup(tmp_path)
+    seen = {}
+
+    def fake(platform, repo, backup, request, progress, jobs=4, locks=None):
+        seen["locks"] = locks
+        return "VM 650 restored"
+
+    monkeypatch.setattr(restore_module, "restore_guest", fake)
+    monkeypatch.setattr(cli, "open_repository", lambda cfg, target: repo)
+    monkeypatch.setattr(cli, "open_platform", lambda cfg, source: RecordingPlatform())
+    cfg = SimpleNamespace(scheduler=SchedulerConfig(data_dir=str(tmp_path / "sched")), tuning=Tuning())
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
+    args = cli.build_parser().parse_args(["restore-guest", backup])
+    args.progress_bar = Progress(enabled=False)
+    assert cli.cmd_restore_guest(cfg, args) == 0
+    assert seen["locks"] == locks_dir(cfg.scheduler.directory)  # the locks the backups take

@@ -1,0 +1,11 @@
+# Secret detection (gitleaks, in the CI): the default rules, plus the Proxmox API token.
+[extend]
+useDefault = true
+
+# antigrafa.toml holds the token and is in .gitignore, but a copy under another name is
+# not. The default rules see token_secret = "..."; not the form the API uses, below.
+[[rules]]
+id = "proxmox-api-token"
+description = "Proxmox API token (user@realm!name=secret)"
+regex = '''[\w.-]+@[\w.-]+![\w.-]+[=:]([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})'''
+secretGroup = 1

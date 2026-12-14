@@ -37,11 +37,11 @@ def _screen(stream):
 @pytest.mark.parametrize(
     ("seconds", "text"), [(0, "0s"), (59.9, "59s"), (60, "1m 00s"), (3599, "59m 59s"), (3600, "1h 00m"), (90061, "25h 01m")]
 )
-def test_human_duration(seconds, text):
+def test_durations_are_shown_in_hours_minutes_and_seconds(seconds, text):
     assert human_duration(seconds) == text
 
 
-def test_human_bytes():
+def test_sizes_are_shown_in_binary_units():
     assert human_bytes(512) == "512 B"
     assert human_bytes(1536) == "1.5 KiB"
     assert human_bytes(3 * 1024**4) == "3.0 TiB"
@@ -76,7 +76,7 @@ def test_unknown_size_shows_bytes_without_bar():
     assert "[" in p.line()
 
 
-def test_nothing_done_yet():
+def test_nothing_done_yet_shows_no_rate_and_no_eta():
     p = _progress(label="restore")
     p.task(100)
     line = p.line()
@@ -115,7 +115,7 @@ def test_items_unit_and_status():
     assert "10/40" in line and "2.5/s" in line and line.endswith("2 snapshots")
 
 
-def test_disabled_never_writes():
+def test_a_disabled_progress_line_never_writes():
     stream = Terminal()
     p = Progress(enabled=False, stream=stream, interval=0)
     task = p.task(10)
@@ -141,7 +141,7 @@ def test_enabled_by_default_only_on_a_terminal():
     assert Progress(stream=object()).enabled is False  # no isatty at all
 
 
-def test_redraws_are_throttled():
+def test_redraws_are_throttled_but_status_changes_redraw():
     clock = Clock()
     stream = io.StringIO()
     p = _progress(clock, stream=stream, interval=0.5)
@@ -263,7 +263,7 @@ def test_log_records_go_above_the_line():
     assert out.endswith(p.line())  # the line is back, below the message
 
 
-def test_thread_safe_totals():
+def test_totals_stay_right_with_several_threads():
     p = _progress()
     tasks = [p.task(10_000) for _ in range(8)]
 
@@ -466,7 +466,7 @@ def test_multiline_default_follows_the_terminal(monkeypatch):
     assert Progress(stream=Screen(), multiline=False).multiline is False
 
 
-def test_ansi_terminal_detection():
+def test_ansi_is_used_only_on_a_terminal_that_accepts_it():
     tty = Screen()
     assert progress_module._ansi_terminal(io.StringIO(), "linux", {}) is False
     assert progress_module._ansi_terminal(tty, "linux", {"TERM": "dumb"}) is False
