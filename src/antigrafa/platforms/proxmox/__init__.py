@@ -34,6 +34,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ...chunksize import parse_chunk_size
 from ...config import ConfigError, build_section
 from ...ssh import SSHHost
 from ..base import AccessDenied, BackupPlan, Guest, Platform, PlatformError, StorageSnapshot
@@ -107,10 +108,13 @@ class GuestSettings:
     """``[source.<name>.guests.<id>]``: what differs for one guest."""
 
     snapshot_mode: str | None = None  # None: the source's
+    chunk_size: str | None = None  # "512KiB", "4MiB"...; None: the target's
 
     def __post_init__(self) -> None:
         if self.snapshot_mode is not None and self.snapshot_mode not in SNAPSHOT_MODES:
             raise ValueError(f"snapshot_mode must be one of {', '.join(SNAPSHOT_MODES)}, not {self.snapshot_mode!r}")
+        if self.chunk_size is not None:
+            parse_chunk_size(self.chunk_size)
 
 
 @dataclass
@@ -137,7 +141,7 @@ class ProxmoxSettings:
     fleecing_dir: str = "/var/lib/antigrafa/fleecing"
     ssh: SSHConfig = field(default_factory=SSHConfig)
     nodes: dict[str, NodeConfig] = field(default_factory=dict)
-    # Guest id -> its own settings (snapshot_mode)
+    # Guest id -> its own settings (snapshot_mode, chunk_size)
     guests: dict[str, GuestSettings] = field(default_factory=dict)
     section: str = "source"  # for error messages
 
@@ -229,6 +233,10 @@ class ProxmoxPlatform(Platform):
 
     def guests(self) -> list[Guest]:
         return self.api.guests()
+
+    def chunk_size(self, guest: Guest) -> int | None:
+        own = self.settings.guests.get(guest.id)
+        return parse_chunk_size(own.chunk_size) if own is not None and own.chunk_size is not None else None
 
     def disk_sizes(self, guest: Guest) -> dict[str, int]:
         """The ``size=`` Proxmox records for each disk (container: the disk's size, not its data)."""

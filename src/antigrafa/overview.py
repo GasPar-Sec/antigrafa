@@ -21,7 +21,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import __version__
-from .index import MANIFEST_NAME
+from .index import MANIFEST_NAME, read_manifest
 from .runlock import read_json, write_json
 
 log = logging.getLogger(__name__)
@@ -123,6 +123,24 @@ def directory_size(path: str | os.PathLike, rest: Callable[[], None] = lambda: N
     return total, backups
 
 
+def backed_up_size(path: str | os.PathLike) -> int:
+    """Bytes of every disk of every complete backup under ``path``, as if each one were stored
+    whole: what they would take without deduplication nor compression. Only the manifests
+    are read, never the chunks; one that cannot be read counts for nothing."""
+    total = 0
+    for folder, folders, files in os.walk(path):
+        if MANIFEST_NAME in files:
+            folders.clear()
+            try:
+                sizes = [disk["size"] for disk in read_manifest(Path(folder))["disks"]]
+                total += sum(size for size in sizes if isinstance(size, int))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                log.debug("%s: size unknown: %s", folder, exc)
+        else:
+            folders[:] = [name for name in folders if not name.startswith(".")]  # chunks, trash
+    return total
+
+
 class SizeCache:
     """Sizes of directories, measured in the background, each at most every ``max_age``."""
 
@@ -133,7 +151,9 @@ class SizeCache:
         self._stop = threading.Event()
         self._clock = clock
         self._lock = threading.Lock()
-        self._sizes: dict[str, tuple[int, int, float]] = {}  # path -> bytes, backups, when
+        # path -> bytes, backups, size of these backups stored whole (None: kept by a version
+        # that did not measure it), when
+        self._sizes: dict[str, tuple[int, int, int | None, float]] = {}
         self._running: dict[str, threading.Thread] = {}
 
     def keep_in(self, file: Path) -> None:
@@ -146,7 +166,8 @@ class SizeCache:
             for path, kept in (data or {}).items():
                 try:
                     age = max(0.0, time.time() - float(kept["at"]))
-                    self._sizes.setdefault(path, (int(kept["bytes"]), int(kept["backups"]), self._clock() - age))
+                    whole = int(kept["backed_up"]) if "backed_up" in kept else None
+                    self._sizes.setdefault(path, (int(kept["bytes"]), int(kept["backups"]), whole, self._clock() - age))
                 except (TypeError, KeyError, ValueError):
                     continue
 
@@ -171,10 +192,11 @@ class SizeCache:
     def get(self, path: str, busy: bool = False, again: bool = False) -> dict:
         """The last measure of ``path`` (``bytes`` and ``backups`` None until the first one
         ends); starts a new one when there is none, it is too old, or ``again``, but not
-        while the disk is ``busy`` with a backup."""
+        while the disk is ``busy`` with a backup. ``backed_up``, once known: the size of these
+        backups if each one were stored whole."""
         with self._lock:
             known = self._sizes.get(path)
-            stale = known is None or again or self._clock() - known[2] > self.max_age
+            stale = known is None or again or known[2] is None or self._clock() - known[3] > self.max_age
             if stale and not busy and path not in self._running:
                 thread = threading.Thread(target=self._run, args=(path,), name="measure-target", daemon=True)
                 self._running[path] = thread
@@ -182,7 +204,9 @@ class SizeCache:
             measuring = path in self._running
         if known is None:
             return {"bytes": None, "backups": None, "age": None, "measuring": measuring}
-        return {"bytes": known[0], "backups": known[1], "age": self._clock() - known[2], "measuring": measuring}
+        size, backups, whole, when = known
+        found = {"bytes": size, "backups": backups, "age": self._clock() - when, "measuring": measuring}
+        return {**found, "backed_up": whole} if whole else found
 
     def wait(self, timeout: float | None = None) -> None:
         """Until the measures in progress end (tests)."""
@@ -194,6 +218,7 @@ class SizeCache:
     def _run(self, path: str) -> None:
         try:
             size, backups = self._measure(path)
+            whole = backed_up_size(path)
         except _Stopped:
             with self._lock:
                 self._running.pop(path, None)
@@ -204,7 +229,7 @@ class SizeCache:
                 self._running.pop(path, None)
             return
         with self._lock:
-            self._sizes[path] = (size, backups, self._clock())
+            self._sizes[path] = (size, backups, whole, self._clock())
             self._running.pop(path, None)
             self._write()
 
@@ -214,7 +239,8 @@ class SizeCache:
         now, wall = self._clock(), time.time()
         try:
             self._file.parent.mkdir(parents=True, exist_ok=True)
-            write_json(self._file, {p: {"bytes": size, "backups": backups, "at": wall - (now - when)}
-                                    for p, (size, backups, when) in self._sizes.items()})
+            write_json(self._file, {p: {"bytes": size, "backups": backups, "at": wall - (now - when),
+                                        **({} if whole is None else {"backed_up": whole})}
+                                    for p, (size, backups, whole, when) in self._sizes.items()})
         except OSError as exc:
             log.warning("the space used is not kept: %s", exc)

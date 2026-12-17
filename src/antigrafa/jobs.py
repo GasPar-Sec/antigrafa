@@ -128,6 +128,7 @@ class DiskResult:
     size: int
     stats: StreamStats
     extra: dict = field(default_factory=dict)  # added to its manifest entry (see DiskSource)
+    chunk_size: int = 0  # what it was cut into; "files": the files read this time (see ``filescan``)
     index: str = ""  # its index file; "": <key>.img.fidx or <key>.tar.fidx
 
     @property
@@ -199,7 +200,7 @@ class BackupRunner:
         self.progress = progress if progress is not None else Progress(enabled=False)
         self._guests_total = 0
         self._guests_done = 0
-        self.chunk_size = tuning.chunk_size_mib * MiB
+        self.chunk_size = repo.cfg.chunk_bytes or tuning.chunk_size_mib * MiB  # of the guests without their own
         # The destination's controller, shared with the other backups of the process that
         # write to it; this backup's own totals (``stats()``)
         self.controller = destinations.share(str(repo.root), write_tuning(tuning))
@@ -215,6 +216,10 @@ class BackupRunner:
 
     def close(self) -> None:
         self._writers.shutdown(wait=True)
+
+    def _chunk_size(self, g: Guest) -> int:
+        """The guest's own chunk size, else the target's, else the one of [tuning]."""
+        return self.platform.chunk_size(g) or self.chunk_size
 
     def _iowait(self, host: str) -> float:
         # A platform that cannot measure the load reports None: never throttled by load
@@ -399,6 +404,7 @@ class BackupRunner:
         previous: dict | None = None,
         when: datetime | None = None,
     ) -> DiskResult:
+        chunk_size = self._chunk_size(g)
         try:
             src.cancel = self.cancel
             src.prepare()
@@ -406,6 +412,7 @@ class BackupRunner:
                 return self._backup_files(g, src, dest, previous_dir, previous, when or datetime.now(timezone.utc))
             size = src.size()
             log.info("%s: %s (%s) -> reading", g.label, src.key, src.volume)
+            log.debug("%s: %s: chunks of %s", g.label, src.key, human_bytes(chunk_size))
             estimate = src.estimated_size() if size is None else None
             if size is not None:
                 log.debug("%s: %s: size %d bytes", g.label, src.key, size)
@@ -425,7 +432,7 @@ class BackupRunner:
 
             with task:
                 self._check_cancel()
-                hashed = src.open_hashed_stream(reference, self.chunk_size) if reference else None
+                hashed = src.open_hashed_stream(reference, chunk_size) if reference else None
                 read_mode = getattr(src, "read_mode", "")
                 if read_mode:
                     log.info("%s: %s: %s", g.label, src.key, read_mode)
@@ -434,7 +441,6 @@ class BackupRunner:
                 else:
                     log.debug("%s: %s: every chunk sent", g.label, src.key)
                 stream = hashed or src.open_stream()
-                chunk_size = self.chunk_size
 
                 def parse(stdout, start: int):
                     if hashed is not None:  # numbered from chunk ``start``: the reference too
@@ -461,7 +467,7 @@ class BackupRunner:
             raise BackupError(f"{src.key}: read {stats.bytes_read} bytes instead of {size}")
         size = stats.bytes_read
         ext = "img" if src.format == "raw" else "tar"
-        write_index(dest / f"{src.key}.{ext}.fidx", size, self.chunk_size, digests)
+        write_index(dest / f"{src.key}.{ext}.fidx", size, chunk_size, digests)
         rate = stats.bytes_read / MiB / stats.elapsed if stats.elapsed else 0.0
         skipped = f", {stats.skipped_chunks} unchanged chunks not read" if stats.skipped_chunks else ""
         if stats.reconnects:
@@ -472,14 +478,15 @@ class BackupRunner:
             stats.sent_bytes / MiB, skipped,
         )
         return DiskResult(
-            key=src.key, volume=src.volume, format=src.format, size=size, stats=stats, extra=getattr(src, "manifest_extra", dict)()
+            key=src.key, volume=src.volume, format=src.format, size=size, stats=stats,
+            extra=getattr(src, "manifest_extra", dict)(), chunk_size=chunk_size,
         )
 
     def _backup_files(
         self, g: Guest, src: DiskSource, dest: Path, previous_dir: Path | None, previous: dict | None, now: datetime
     ) -> DiskResult:
         """A container read file by file: only the files that changed (see ``filescan``)."""
-        store = self.repo.store
+        store, chunk_size = self.repo.store, self._chunk_size(g)
         self.progress.drop_expected(f"{g.id}/{src.key}")
         task = self.progress.task(src.estimated_size(), name=f"{g.id}/{src.key}", approximate=True)
         catalog, last_full, why = self._previous_catalog(g, src, previous_dir, previous)
@@ -503,17 +510,22 @@ class BackupRunner:
         else:
             mode = "files, only the files that changed are read"
         log.info("%s: %s: %s", g.label, src.key, mode)
+        before = self._previous_chunk_size(src, previous) if catalog is not None else None
+        if before is not None and before != chunk_size:
+            log.warning("%s: %s: chunks of %s, the previous backup has chunks of %s: the files read again are sent "
+                        "again, and share nothing with the older backups", g.label, src.key,
+                        human_bytes(chunk_size), human_bytes(before))
 
         stats, scan = StreamStats(), ScanStats()
         writer = ChunkWriter(store, self.controller, self._writers, stats)
         throttle = self._throttle(g.host)
         tree = TreeMerge(load_catalog(catalog, store.read) if catalog is not None else [], writer.put,
-                         pack_size=self.chunk_size, stats=scan)
+                         pack_size=chunk_size, stats=scan)
         size = 0
         start = time.monotonic()
         # A collapsed stream: the scan starts again after the last path received whole
         reader = ReconnectingScan(
-            lambda after: src.open_scan(reference, self.chunk_size, full, after=after),
+            lambda after: src.open_scan(reference, chunk_size, full, after=after),
             self.watch, f"{g.label}: {src.key}", cancel=self.cancel,
         )
 
@@ -567,7 +579,7 @@ class BackupRunner:
         if warning:
             extra["warning"] = warning
         return DiskResult(key=src.key, volume=src.volume, format="files", size=size, stats=stats, extra=extra,
-                          index=index)
+                          index=index, chunk_size=chunk_size)
 
     def _full_read_due(self, last_full: str, now: datetime) -> bool:
         days = self.tuning.container_full_read_days
@@ -599,6 +611,13 @@ class BackupRunner:
             log.warning("%s: %s: previous backup unreadable (%s): every file read", g.label, src.key, exc)
             return None, "", f"previous backup unreadable ({exc})"
         return chunks, str(entry.get("full_read") or ""), ""
+
+    @staticmethod
+    def _previous_chunk_size(src: DiskSource, previous: dict | None) -> int | None:
+        """The chunk size in the previous manifest (None: one written before it was recorded)."""
+        disks = previous.get("disks") if isinstance(previous, dict) else None
+        size = next((d.get("chunk_size") for d in disks or () if isinstance(d, dict) and d.get("key") == src.key), None)
+        return size if isinstance(size, int) else None
 
     def _after_last(self, g: Guest, now: datetime) -> datetime:
         """``now``, or one second after the guest's last backup in this target when that one
@@ -643,7 +662,12 @@ class BackupRunner:
         except (OSError, ValueError, KeyError, TypeError, IndexCorrupted) as exc:
             log.warning("%s: %s: previous backup unreadable (%s): every chunk sent", g.label, src.key, exc)
             return []
-        return self._without_lost(g, src, digests) if chunk_size == self.chunk_size else []
+        if chunk_size != self._chunk_size(g):
+            log.warning("%s: %s: chunks of %s, the previous backup has chunks of %s: the whole disk is sent once, "
+                        "and shares nothing with the older backups", g.label, src.key,
+                        human_bytes(self._chunk_size(g)), human_bytes(chunk_size))
+            return []
+        return self._without_lost(g, src, digests)
 
     def _without_lost(self, g: Guest, src: DiskSource, digests: list[bytes]) -> list[bytes]:
         """``digests``, the chunks in quarantine marked ``NOT_STORED``: the source sends them
@@ -651,7 +675,7 @@ class BackupRunner:
         lost = self.repo.store.to_send_again().intersection(digests)
         if not lost:
             return digests
-        zeros = bytes(self.chunk_size)  # often most of a disk: made here, not sent for every place it is at
+        zeros = bytes(self._chunk_size(g))  # often most of a disk: made here, not sent for every place it is at
         if digest_of(zeros) in lost:
             lost.discard(self.repo.store.insert(zeros))
         if lost:
@@ -706,6 +730,7 @@ class BackupRunner:
                     "format": r.format,
                     "size": r.size,
                     "index": r.index_name,
+                    "chunk_size": r.chunk_size,
                     "stats": r.stats.as_dict(),
                     **r.extra,
                 }

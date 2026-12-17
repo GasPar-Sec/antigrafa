@@ -2543,3 +2543,25 @@ def test_a_run_whose_thread_cannot_start_frees_its_slot(lab, monkeypatch):
             lab.manager.start(source="lab", target=None, every=True)
     assert RunLock(lab.cfg.scheduler.directory).holder() is None  # the slot it took is free again
     assert lab.manager._threads == {}
+
+
+# --------------------------------------------------------------------------- tables sorted by column
+
+@pytest.mark.parametrize(("url", "tables"), [
+    ("/jobs/", {"guests", "jobs", "results", "runs"}),
+    ("/restore/", {"backups", "results", "runs"}),
+    ("/manage/", {"catalog-table"}),
+    ("/snapshots/", {"table"}),
+])
+def test_every_header_that_sorts_has_what_sorts_its_column(client, url, tables):
+    _login(client)
+    page = client.get(url).content.decode()
+    headers = {}
+    for table, head in re.findall(r'<table id="([\w-]+)".*?<thead>(.*?)</thead>', page, re.S):
+        names = re.findall(r'<th data-sort="(\w+)"', head)
+        if names:
+            headers[table] = names
+    assert set(headers) == tables
+    for table, names in headers.items():
+        keys = page.split(f'sortable("{table}", {{', 1)[1].split(");", 1)[0]
+        assert [n for n in names if not re.search(rf"(^|[{{,]\s*){n}: ", keys)] == [], table

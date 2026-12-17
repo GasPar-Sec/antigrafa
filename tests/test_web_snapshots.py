@@ -185,3 +185,13 @@ def test_the_source_chosen_is_apart_from_what_acts_on_it_and_named_by_each(clien
     assert 'id="source"' in boxes["source-box"]
     for name in ("snapshots", "retire"):
         assert 'id="source"' not in boxes[name] and '<span class="source-name">' in boxes[name]
+
+
+def test_a_deletion_is_followed_on_the_page_that_started_it(client):  # noqa: F811
+    """It led to the Jobs page: the way back to the snapshots was by hand."""
+    _login(client)
+    html = client.get("/snapshots/").content.decode()
+    script = html.split("const STATES")[1]
+    assert "window.location" not in script and "/api/status?kind=snapshots&run=" in script
+    boxes = {part.split('"', 1)[0]: part.split("</section>")[0] for part in html.split('<section id="')[1:]}
+    assert 'id="delete-state"' in boxes["snapshots"] and 'id="retire-state"' in boxes["retire"]

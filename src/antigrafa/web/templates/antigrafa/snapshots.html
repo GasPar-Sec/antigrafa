@@ -2,8 +2,8 @@
 {% comment %}
 The Snapshots page: the snapshots Antigrafa keeps on the nodes of a source, chosen in its own box at the
 top: every box below is about it, and names it. Only those of this server (its
-id is in their name) can be ticked and deleted. A deletion runs once nothing else does, followed on the
-Jobs page; the nodes are looked at again then.
+id is in their name) can be ticked and deleted. A deletion runs once nothing else does, followed
+here beside its button (its log is on the Jobs page); the nodes are looked at again then.
 {% endcomment %}
 {% block title %}Snapshots · Antigrafa{% endblock %}
 {% block body %}
@@ -37,8 +37,9 @@ Jobs page; the nodes are looked at again then.
     <p class="error" id="problems"></p>
     <div class="table-box">
       <table id="table" class="hidden">
-        <thead><tr><th><input type="checkbox" id="check-all" aria-label="Tick every snapshot shown"></th><th>Guest</th>
-          <th>Node</th><th>Storage</th><th>Taken</th><th>Space</th><th>State</th></tr></thead>
+        <thead><tr><th><input type="checkbox" id="check-all" aria-label="Tick every snapshot shown"></th>
+          <th data-sort="guest">Guest</th><th data-sort="node">Node</th><th data-sort="storage">Storage</th>
+          <th data-sort="taken">Taken</th><th data-sort="space">Space</th><th data-sort="state">State</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -48,6 +49,7 @@ Jobs page; the nodes are looked at again then.
       <div style="align-self: center;"><p class="muted" id="ticked" style="margin: 0;"></p></div>
     </div>
     <p class="error" id="delete-error"></p>
+    <p id="delete-state"></p>
     <ul class="muted">
       <li><strong>Base of the next backup</strong>: you can delete it. The next backup of that disk then reads all
         of it once.</li>
@@ -71,6 +73,7 @@ Jobs page; the nodes are looked at again then.
       </div>
       <div><p class="error" id="retire-error" style="margin: 0;"></p></div>
     </div>
+    <p id="retire-state"></p>
   </section>
 </main>
 
@@ -83,11 +86,16 @@ const STATES = {base: "base of the next backup", leftover: "left over", platform
 const LEFT_OVER = ["leftover", "platform"];
 let data = null;          // the source shown: its snapshots, what could not be looked at
 let ticked = new Set();   // keys, as text
+let deleting = false;     // a deletion started here goes on: one at a time
 let loading = 0;          // the last list asked for: an older answer is dropped
 
 const keyOf = (s) => JSON.stringify(s.key);
 const isBase = (s) => s.state === "base";
 const isLeftOver = (s) => LEFT_OVER.includes(s.state);
+
+const sortSnapshots = sortable("table", {guest: (s) => s.guest, node: (s) => s.host,
+  storage: (s) => `${s.storage} ${s.path}`, taken: (s) => moment(s.taken), space: (s) => s.used,
+  state: (s) => STATES[s.state] || s.state}, show);
 
 async function load() {
   const asked = ++loading;
@@ -151,7 +159,7 @@ function tickCell(s) {
 }
 
 function show() {
-  const rows = shownSnapshots();
+  const rows = sortSnapshots(shownSnapshots());
   const tbody = $("table").querySelector("tbody");
   tbody.replaceChildren();
   for (const s of rows) {
@@ -178,24 +186,65 @@ function update() {
   $("check-all").checked = open.length > 0 && open.every((s) => ticked.has(keyOf(s)));
   $("check-all").disabled = !open.length;
   $("tick-leftovers").disabled = !data || !data.snapshots.some((s) => s.deletable && isLeftOver(s));
-  $("delete-button").disabled = !picked.length;
-  $("retire-button").disabled = !data;
+  $("delete-button").disabled = !picked.length || deleting;
+  $("retire-button").disabled = !data || deleting;
   for (const name of document.querySelectorAll(".source-name")) name.textContent = $("source").value || "—";
   const bases = picked.filter(isBase).length;
   $("ticked").textContent = picked.length ? `${picked.length} ticked`
     + (bases ? `, ${bases} of them the base of a next backup` : "") : "";
 }
 
-async function remove(body, question, errorId) {
+// Where a deletion is, beside the button that started it, with a link to its log
+function showDeletion(box, id, text, cls) {
+  const link = el("a", "See its log");
+  link.href = `${RUN_PAGES.snapshots}?run=${encodeURIComponent(id)}`;
+  $(`${box}-state`).className = cls;
+  $(`${box}-state`).style.whiteSpace = "pre-wrap";  // the report: a line for each thing it says
+  $(`${box}-state`).replaceChildren(el("span", `${text} `), link);
+}
+
+// Until the deletion ends: the page stays here, then looks at the nodes again
+async function follow(box, id) {
+  for (;;) {
+    let run;
+    try {
+      run = (await call(`{% url 'status' %}?kind=snapshots&run=${encodeURIComponent(id)}`)).run;
+    } catch (e) {  // the server may come back: asked again
+      showDeletion(box, id, `Snapshot deletion #${id}: ${e.message}. Trying again…`, "error");
+      await new Promise((done) => setTimeout(done, 3000));
+      continue;
+    }
+    if (!run || run.id !== id) return ["The server restarted: it no longer follows this deletion.", "error"];
+    if (run.state === "waiting") showDeletion(box, id, `Waiting ${run.waiting}. It starts on its own then.`, "muted");
+    else if (run.state === "running" || run.state === "cancelling") showDeletion(box, id, "Deleting…", "muted");
+    else {
+      const lines = [run.state === "cancelled" ? "Cancelled before the end." : run.error, ...run.report];
+      return [lines.filter(Boolean).join("\n"), run.state === "ok" ? "state-ok" : "error"];
+    }
+    await new Promise((done) => setTimeout(done, 1000));
+  }
+}
+
+// ``box``: "delete" or "retire", the button used
+async function remove(body, question, box) {
   if (!confirm(question)) return;
-  $(errorId).textContent = "";
-  $("delete-button").disabled = $("retire-button").disabled = true;
+  for (const name of ["delete", "retire"]) {
+    $(`${name}-error`).textContent = "";
+    $(`${name}-state`).replaceChildren();
+  }
+  deleting = true;
+  update();
   try {
     const started = await call("{% url 'delete_snapshots' %}", {method: "POST",
       body: JSON.stringify({source: data.source, ...body})});
-    window.location.href = `${RUN_PAGES.snapshots}?run=${encodeURIComponent(started.run)}`;
+    showDeletion(box, started.run, "Deleting…", "muted");
+    const [text, cls] = await follow(box, started.run);
+    showDeletion(box, started.run, text, cls);
+    load();
   } catch (e) {
-    $(errorId).textContent = e.message;
+    $(`${box}-error`).textContent = e.message;
+  } finally {
+    deleting = false;
     update();
   }
 }
@@ -205,14 +254,14 @@ function deleteTicked() {
   const bases = picked.filter(isBase).length;
   remove({snapshots: picked.map((s) => s.key)}, `Delete these ${picked.length} snapshot(s) from ${data.source}? `
     + "This cannot be undone." + (bases ? `\n\n${bases} of them: base of a next backup, which will read the whole `
-    + "disk once." : ""), "delete-error");
+    + "disk once." : ""), "delete");
 }
 
 function retire() {
   const mine = data.snapshots.filter((s) => s.ours).length;
   remove({all: true}, `Delete ALL ${mine} snapshot(s) this server made on ${data.source}, the bases of the next `
     + "backups included? This cannot be undone.\n\nStop the scheduler first, or its next backup makes new ones.",
-    "retire-error");
+    "retire");
 }
 
 $("source").addEventListener("change", load);

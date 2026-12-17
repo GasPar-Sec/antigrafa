@@ -251,6 +251,10 @@ class Platform(ABC):
         """
         return {}
 
+    def chunk_size(self, guest: Guest) -> int | None:
+        """The chunk size set for this guest alone, in bytes; None: the target's."""
+        return None
+
     def leftover_snapshots(self, guest: Guest, prefix: str) -> list[str]:
         """Names of snapshots starting with ``prefix`` (left by an interrupted run)."""
         return []

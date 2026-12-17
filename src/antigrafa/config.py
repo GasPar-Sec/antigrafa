@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
+from .chunksize import MiB, check_chunk_size
 from .platforms.base import check_name
 from .retention import RETENTION_RULES, Retention
 from .runlock import MAX_SLOTS
@@ -64,7 +65,7 @@ CONTAINER_FORMATS = ("tar", "files")
 
 @dataclass
 class Tuning:
-    chunk_size_mib: int = 4
+    chunk_size_mib: int = 4  # a target or a guest can have its own (chunk_size)
     max_parallel_jobs: int = 1  # backups and restores at once, whoever starts them
     max_parallel_guests: int = 4  # per backup
     max_parallel_per_host: int = 1  # per node, every backup together
@@ -100,6 +101,10 @@ class Tuning:
             if isinstance(value, bool) or not isinstance(value, int) or value < 1 or (highest and value > highest):
                 raise ValueError(f"{name} must be a whole number from 1{f' to {highest}' if highest else ''}, "
                                  f"not {value!r}")
+        size = self.chunk_size_mib
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise ValueError(f"chunk_size_mib must be a whole number of MiB, not {size!r}")
+        check_chunk_size(size * MiB, "chunk_size_mib", size)
         if self.container_format not in CONTAINER_FORMATS:
             raise ValueError(f"container_format must be {' or '.join(map(repr, CONTAINER_FORMATS))}, "
                              f"not {self.container_format!r}")

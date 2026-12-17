@@ -138,10 +138,14 @@ function showSources(sources) {
     const line = el("div", null, "hosts");
     line.append(el("strong", s.name), el("span", s.type ? `(${s.type})` : "", "muted"));
     if (s.error) line.append(el("span", s.error, "error"));
+    // A server alone under its own name: the name is already on the line.
+    const alone = s.hosts.length === 1 && s.hosts[0].name === s.name;
     for (const h of s.hosts) {
       const chip = el("span", null, `host ${h.status}`);
       chip.title = `${h.name}: ${h.status}, reached at ${h.address}`;
-      chip.append(el("span", null, "dot"), el("span", h.name), el("span", h.status, "muted"));
+      chip.append(el("span", null, "dot"));
+      if (!alone) chip.append(el("span", h.name));
+      chip.append(el("span", h.status, "muted"));
       line.append(chip);
     }
     if (!s.error && !s.hosts.length) line.append(el("span", "no host listed", "muted"));
@@ -170,9 +174,16 @@ function spaceBar(d) {
 
 // The space is measured once a day: it says how old the number is
 function measuredAgo(d) {
-  if (d.measuring) return ", measuring again…";
   const hours = Math.floor(Math.max(...d.targets.map((t) => t.age || 0)) / 3600);
   return hours ? `, ${hours} h ago` : "";
+}
+
+// How many times smaller the backups are than if each one were stored whole
+function deduplication(t) {
+  const part = el("div", `deduplication ${t.deduplication.toFixed(1)}×`, "where");
+  part.title = `${bytes(t.backed_up)} of backups stored in ${bytes(t.bytes)} (compression included). `
+    + "Chunks of deleted backups count until the next garbage collection.";
+  return part;
 }
 
 function showDisks(disks) {
@@ -182,11 +193,12 @@ function showDisks(disks) {
     const line = el("div", null, "disk-line");
     const name = el("div");
     name.append(el("div", d.system ? `${d.name} (${d.path})` : d.targets.map((t) => t.name).join(", ")));
-    const where = d.targets.map((t) => {
+    for (const t of d.targets) {
       const count = t.backups === null || t.backups === undefined ? "" : ` · ${t.backups} backup${t.backups === 1 ? "" : "s"}`;
-      return `${d.system || d.targets.length > 1 ? t.name + ": " : ""}${t.path}${count}`;
-    });
-    if (where.length) name.append(el("div", (d.system ? "destination " : "") + where.join(" · "), "where"));
+      const label = `${d.system ? "destination " : ""}${d.system || d.targets.length > 1 ? t.name + ": " : ""}`;
+      name.append(el("div", `${label}${t.path}${count}`, "where"));
+      if (t.deduplication) name.append(deduplication(t));
+    }
     line.append(name);
     if (d.error) {
       line.append(el("div", d.error, "error"), el("div", "unreachable", "numbers"));

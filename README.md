@@ -10,6 +10,7 @@ It copies the disks slowly enough that **the VMs never slow down**.
 | Platform | Status |
 |---|---|
 | [Proxmox VE](src/antigrafa/platforms/proxmox/README.md) | supported |
+| Incus | planned, see the [roadmap](ROADMAP.md#incus-platform) |
 | VMware, Hyper-V | planned |
 
 ## Contents
@@ -69,6 +70,37 @@ Edit `/etc/antigrafa/antigrafa.toml`. Every option is explained in the file itse
 | `[web]` | the web page (port 8443 by default) |
 | `[job.<name>]` | backups, prunes and gc that run on a schedule, and what to keep |
 
+### Chunk size
+
+Disks are cut into pieces ("chunks"), and a chunk already in the target is not stored again.
+4 MiB, the default, suits most setups.
+
+| | Smaller chunks | Larger chunks |
+|---|---|---|
+| Space used | less: a small change stores a small chunk | more: a small change stores a large chunk |
+| Files in the target | more: `verify` and `gc` take longer | fewer |
+| Index of each backup | larger, also sent to the node and held in memory | smaller |
+| Slow or distant target (NFS over a WAN) | slower: each file costs a round trip | faster |
+
+For 1 TiB of disk:
+
+| Chunk size | Chunks | Index |
+|---|---|---|
+| 64 KiB | 16.8 million | 512 MiB |
+| 1 MiB | 1 million | 32 MiB |
+| 4 MiB | 262 144 | 8 MiB |
+| 64 MiB | 16 384 | 512 KiB |
+
+Where to set it, the first one found is used:
+
+1. `chunk_size = "1MiB"` in `[source.<name>.guests.<id>]`: one guest, in every target;
+2. `chunk_size = "1MiB"` in `[target.<name>]`: every backup written there;
+3. `chunk_size_mib = 4` in `[tuning]`: the rest.
+
+**Changing it costs a full backup**: the next backup of each guest sends its whole disks and
+shares nothing with the older ones, which stay readable. The log warns about it. For a
+container stored file by file, only the files read again are concerned.
+
 ## Usage
 
 **Web page**: open `https://<machine>:8443/`.
@@ -100,6 +132,11 @@ Before the command, `-v` shows more details and `-q` only warnings and errors (`
 
 - Deleting a backup does not free disk space by itself: backups share pieces of data.
   The space comes back after a gc, or at once with `delete --gc`.
+- The home page shows the deduplication of each target: the total size of its backups, divided by
+  the space they take on disk (compression included). 10× means 10 TiB of backups stored in 1 TiB.
+  It is measured once a day; the Reload button measures it now.
+- In the web interface, click the header of a column to sort a table. Click again to reverse the
+  order, and a third time to get the first order back.
 - `verify` moves a damaged chunk to a quarantine folder (`.chunks/bad` in the target). The next
   backup of the guest stores it again if the guest still has that data, which also repairs the older
   backups that use it, except for small files of a container. Run `verify` again after it.

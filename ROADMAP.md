@@ -1,37 +1,5 @@
 # Roadmap
 
-## Bugs
-
-- [x] A base snapshot left on the node forever: with `incremental` (ZFS storage
-      snapshots), deleting the latest backup of a guest left the snapshot it kept as the
-      next base, and nothing removed it. Fixed: once a backup is complete, the other
-      `antigrafa_` snapshots of the guest's zvols go (an old base, one left by a deleted
-      backup or a killed run), never one Proxmox lists
-- [x] Manifests read in the system encoding: on Windows (cp1252), a guest named `café`
-      was read `cafÃ©`, and written back that way with its UUID. Fixed: manifests and the
-      configuration are read as UTF-8
-- [x] One unreadable manifest stopped `list`, `delete` and the UUID lookup for the whole
-      target. Fixed: `list` shows it as unreadable, `verify` reports it as an error, the
-      web page and the UUID check skip it, and `delete` removes it by its name or UUID
-- [x] `delete` warns that after deleting the latest backup of a guest "a container is read
-      whole once": true for a ZFS `incremental` disk, not for a container in the "files"
-      format (only the files changed since the older backup are read). Fixed: the warning
-      says what the next backup reads, disk by disk: "its incremental disks are read whole
-      once" for incremental ZFS disks, "only the files changed since then are read" for a
-      container in the "files" format, nothing for disks read whole every time anyway
-- [x] The directory of a guest (`<source>/<vm|ct>/<id>/`) stays, empty, once all its
-      backups are deleted (the garbage collection removes it)
-- [x] The directory of a backup killed during its run (no manifest) is neither listed nor
-      deleted, and keeps its partial indexes (the garbage collection removes it)
-- [x] Keep the original error when snapshot deletion also fails (the deletion error
-      replaced it). Fixed: the read error is reported; the failed deletion is still
-      logged ("FAILED to delete snapshot ..., remove it by hand")
-- [x] Clean error messages in `restore`/`verify`; remove the partial output file of a
-      failed `restore`. Fixed: one line instead of a traceback (damaged or missing chunk
-      named, unreadable index, output not writable); the partial file is removed, even
-      on Ctrl+C; `verify` says "index unreadable" for a disk image ("catalog" for a
-      container backed up file by file); an undecodable zstd chunk counts as damaged
-
 ## Reliability (I/O errors)
 
 - [x] Quarantine corrupted chunks: `verify` renames them to `.bad` (in `.chunks/bad`), and a
@@ -44,11 +12,13 @@
 
 ### Step 1: choose the chunk size
 
-- [ ] Set the chunk size per target, with an optional per-guest override
-- [ ] Validate the value (power of two, e.g. 64 KiB to 64 MiB) and record it in the manifest
-- [ ] Warn when a guest is backed up with a different size than its previous backup
+- [x] Set the chunk size per target (`chunk_size` in `[target.<name>]`), with an optional
+      per-guest override (`[source.<name>.guests.<id>]`)
+- [x] Validate the value (power of two, 64 KiB to 64 MiB) and record it in the manifest
+      (`chunk_size` of each disk)
+- [x] Warn when a guest is backed up with a different size than its previous backup
       (deduplication with older backups is lost)
-- [ ] Document the trade-off: smaller chunks deduplicate better but create more files and
+- [x] Document the trade-off (README, "Chunk size"): smaller chunks deduplicate better but create more files and
       a larger index; larger chunks are faster on slow or high-latency destinations
 
 ### Step 2: convert existing data to the new chunk size
@@ -246,37 +216,76 @@ Choices:
 
 - **The second server pulls.** The first one has no access to it: if it is compromised,
   it cannot delete the copies.
-- **Over SSH, with a key limited to one command** (`command=` in `authorized_keys`). That
-  command only serves reads: no shell, no write to the backups. No new port to open.
+- **Over HTTPS, on the port of the web page** (8443 by default). The second server has a
+  token, created and revoked on the first one, that only reads backups and locks those it
+  copies: no page, no other part of the API. It checks the public key of the first server.
+- **Only the backups to copy are locked on the first server**, each until it is copied. A
+  prune skips them and deletes them the next time; a deletion by hand is refused and says
+  why. Nothing else waits: backups, prunes and garbage collections run during a copy, even
+  one that lasts for days. Their chunks need no lock: a garbage collection never removes a
+  chunk that a backup uses.
+- **A lock never outlives a crash of the second server.** It ends as soon as its backup is
+  copied, or after 1 hour without any request from the second server. A new replication
+  first drops the locks left by the one before.
 - **Each server has its own retention.** A backup deleted on the first server stays on the
   second one until the second one's own rules delete it.
-- **A folder of its own for the copies**, in a target of the second server, marked as the
-  replica of the first (its machine id). The second server's own backups stay apart: no
-  name can collide, but the two folders share no chunk.
+- **The copies are a target of the second server**, marked as a replica of the first, in a
+  folder of its own. The existing commands and pages work on it. It shares no chunk with
+  the second server's own backups.
 
 Steps:
 
-- [ ] Step 1: serve. A command on the first server lists its finished backups and sends
-      the manifest, the indexes and the chunks asked for. Meanwhile a deletion, a prune or
-      a garbage collection waits, as it does for a backup, but backups keep running
-- [ ] Step 2: copy. `antigrafa replicate [--dry-run]` on the second server, for every
-      backup or only some sources and guests. Per backup: the missing chunks, then the
-      indexes, the manifest last, so that a copy cut short never passes for a backup. Each
-      chunk is checked against its name before it is written. Started again, it only sends
-      what is still missing
-- [ ] Step 3: configuration and schedule. A section for the server to copy from (address,
-      key, target, sources and guests) and a `replicate` job type, with a bandwidth limit
-- [ ] Step 4: the copies are backups like any other on the second server: `list`,
-      `verify`, `restore` and `restore-guest`, with their own `prune`, `gc` and retention
-      lock. A backup the second server's rules deleted is not copied again
-- [ ] Step 5: web interface: follow and cancel a replication, the last copy of each guest,
-      and a warning when the copies are late
-- [ ] Step 6: test between two real servers: connection cut during a copy, a garbage
-      collection asked on the first server meanwhile, then a guest restored from the
-      second server with the first one off
+- [ ] Step 1: the replica. A `[remote.<name>]` section, `replica_of` in a target, its
+      folder, and a waiting area (`.incoming`) whose chunks the garbage collection keeps, so
+      that a copy cut short goes on where it stopped
+- [ ] Step 2: copy, from a local folder first. Per backup: the missing chunks, each checked
+      against its name before it is written, then the indexes, the manifest last, so that a
+      copy cut short never passes for a backup. A backup the second server deleted is not
+      copied again. The first copy can come from a disk carried to the second site
+      (`--seed`)
+- [ ] Step 3: HTTPS. The addresses of the web server for the copies, the tokens, the lock of the
+      backups to copy (respected by `delete`, `prune` and the Manage page), the key of the
+      self-signed certificate kept when it is renewed (a new one today), and
+      `antigrafa replicate [--dry-run]`. The speed of the web server is measured first
+- [ ] Step 4: a `replicate` job type, with a bandwidth limit, a minimum of free space and its
+      own `keep_...` rules. The backups of the second server do not wait for it
+- [ ] Step 5: restore from a replica with the first server off, to a cluster with another
+      name too (refused today)
+- [ ] Step 6: web interface: follow and cancel a replication, and a warning when the copies
+      are late
+- [ ] Step 7: test between two real servers on two sites, then a guest restored from the
+      second one with the first one off
 
-To decide: whether the first copy can be made from a disk carried to the second site, when
-the link is too slow for it.
+Before step 7: a VPN between the sites, or a firewall that only lets the second server in.
+Port 8443 must not be open to the whole Internet: it also gives the sign-in page, where
+attempts are not limited yet.
+
+## Incus platform
+
+Goal: back up and restore the containers and VMs of an Incus server. The engine (chunk
+store, jobs, retention, `verify`, web interface) does not depend on the platform: what is
+missing is a plugin beside `platforms/proxmox`, and the restore is its largest part.
+
+- [ ] Step 0: confirm on a real Incus server what this plan assumes: names of the volumes
+      and snapshots, access to unmounted datasets, the API, the configuration volume of VMs
+- [ ] Step 1: move the ZFS, LVM-thin and Ceph RBD readers out of `platforms/proxmox` into a
+      shared folder, without the Proxmox volume names. Nothing changes for Proxmox
+- [ ] Step 2: list the instances (projects included) and back them up from ZFS with full
+      reads: containers file by file, VMs with their disk and their configuration volume
+      (UEFI, TPM)
+- [ ] Step 3: restore an instance: new, replace, or disks only. The owners of the files of
+      an unprivileged container come back unchanged
+- [ ] Step 4: incremental reads, then LVM-thin and Ceph RBD, and the Snapshots page
+- [ ] Step 5: clusters, Btrfs (new reader) and `dir` storages (no snapshots: a copy, or the
+      instance stopped)
+
+To decide:
+- how a guest is identified: Incus has names, not numbers, the same name can exist in two
+  projects, and an instance can be renamed
+- how the snapshot kept for the incremental reads lives beside Incus, which may refuse to
+  delete or roll back an instance because of it
+- whether IncusOS can be supported: the nodes are read through SSH as root with `python3`,
+  which a locked system may not allow
 
 ## Features
 
@@ -311,8 +320,23 @@ the link is too slow for it.
 - [x] Recurring backups: `[job.<name>]` sections (cron, every, at), the `scheduler`
       service, `job list` / `job run`, one run at a time with the web interface
 - [x] Web interface: the jobs (next run, last result, scheduler state) and "run now"
+- [x] Web interface: the deduplication factor of each target on the home page
 - [ ] Web interface: limit login attempts, keep the run history across restarts, edit
       the jobs from the page
+- [ ] Web interface, Manage page: verify backups (`antigrafa verify`), every backup of a
+      destination or only those ticked. Followed and cancelled like a garbage collection,
+      with the date and the result of the last verification
+- [ ] Verify a backup right after it is made: an option of the backup job, and a box when a
+      backup is started from the page. The result is shown with the backup's
+  - [ ] Only the chunks it has just written are read: fast, and the verification of a whole
+        destination covers the others
+  - [ ] Check that the chunks are read from the disk, not from the system's memory cache,
+        which would hide a write error
+- [ ] What a running verification blocks, however it was started:
+  - [ ] A garbage collection runs meanwhile: it never removes a chunk that a backup uses
+  - [ ] A prune or a deletion may wait for it, so that no backup disappears while it is read
+  - [ ] Backups never wait for it: it takes no run slot, and a prune that waits only for a
+        verification does not hold the backups queued after it
 - [ ] Notifications (a job that fails), client-side encryption
 - [x] Direct restore to Proxmox (`restore-guest`): VM disks to ZFS, LVM-thin, LVM and
       directory storages, containers to ZFS

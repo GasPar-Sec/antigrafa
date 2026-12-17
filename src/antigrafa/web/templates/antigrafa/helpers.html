@@ -1,5 +1,6 @@
 {% comment %}
-Functions shared by every page: building elements, formatting, calling the API, a progress line.
+Functions shared by every page: building elements, formatting, calling the API, a progress line,
+tables sorted by a click on a header.
 {% endcomment %}
 <script>
 "use strict";
@@ -21,6 +22,13 @@ function el(tag, text, cls) {
   return node;
 }
 
+// A name that may go to the next line after a space, a hyphen or an underscore, not in the middle of a word
+function wrappingName(text) {
+  const name = el("span", null, "name");
+  for (const part of text.split(/(?<=[\s_-])/)) name.append(part, el("wbr"));
+  return name;
+}
+
 function bytes(n) {
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let i = 0;
@@ -38,6 +46,44 @@ function duration(s) {
 
 function time(iso) {
   return iso ? new Date(iso).toLocaleString() : "";
+}
+
+const ORDER = new Intl.Collator(undefined, {numeric: true, sensitivity: "base"});  // vm2 before vm10
+
+// What sorts a date: its moment, not its text
+function moment(iso) { return iso ? Date.parse(iso) : null; }
+
+// The headers with data-sort="name" sort the table ``id`` by ``keys[name](row)``: a click sorts, a second one
+// reverses, a third one gives the first order back. ``redraw`` draws the table again. Returns the function that
+// puts rows in the order chosen, to call before they are cut or drawn: a reload keeps the order.
+function sortable(id, keys, redraw) {
+  const heads = [...$(id).querySelectorAll("th[data-sort]")];
+  let column = null;
+  let down = false;
+  const choose = (name) => {
+    if (column !== name) { column = name; down = false; }
+    else if (!down) down = true;
+    else column = null;
+    for (const th of heads) {
+      if (th.dataset.sort === column) th.setAttribute("aria-sort", down ? "descending" : "ascending");
+      else th.removeAttribute("aria-sort");
+    }
+    redraw();
+  };
+  for (const th of heads) {
+    const button = el("button", th.textContent, "sort");
+    button.type = "button";
+    button.addEventListener("click", () => choose(th.dataset.sort));
+    th.replaceChildren(button);
+  }
+  const empty = (value) => value === null || value === undefined || value === "";
+  const compare = (a, b) => {
+    if (empty(a) || empty(b)) return empty(a) - empty(b);  // nothing to compare: last, both ways
+    const order = typeof a === "number" && typeof b === "number" ? a - b : ORDER.compare(a, b);
+    return down ? -order : order;
+  };
+  return (rows) => (column === null ? rows
+    : rows.map((row) => [keys[column](row), row]).sort((a, b) => compare(a[0], b[0])).map((pair) => pair[1]));
 }
 
 async function call(url, options = {}) {

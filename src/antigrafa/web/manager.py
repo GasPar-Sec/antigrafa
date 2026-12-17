@@ -715,6 +715,10 @@ class BackupManager:
                                     "error": str(exc)})
                 continue
             entry.update(self._sizes.get(target.path, busy, measure))
+            # As Proxmox Backup Server counts it: the backups stored whole, over the space they
+            # take (compression included). None: no backup, or not measured yet
+            whole = entry.get("backed_up")
+            entry["deduplication"] = whole / entry["bytes"] if whole and entry["bytes"] else None
             disk = disks.setdefault(usage["device"], {"name": name, "path": target.path, "system": False,
                                                       "targets": [], **usage})
             disk["targets"].append(entry)
