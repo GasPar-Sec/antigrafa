@@ -72,9 +72,11 @@ snapshot_mode = "auto"           # default: "proxmox"
 # Leave free space on this disk: if it fills up, the VM can no longer write.
 # fleecing_dir = "/var/lib/antigrafa/fleecing"
 
-# Give one guest its own mode (here guest 650). The other guests use the mode above.
+# Give one guest its own settings (here guest 650). The other guests use the mode above,
+# and the chunk size of the target.
 # [source.cluster1.guests.650]
 # snapshot_mode = "qemu"
+# chunk_size = "1MiB"            # in every target; see chunk_size in [target.nas]
 
 # How Antigrafa connects to the nodes with SSH to read the disks.
 [source.cluster1.ssh]
@@ -115,6 +117,13 @@ path = "/mnt/nas/antigrafa"
 #   "filesystem": once at the end of the backup (default).
 #   "none":       let the system decide.
 sync = "filesystem"
+# Size of the pieces ("chunks") the disks are cut into, for the backups written here: a
+# power of two from "64KiB" to "64MiB". Default: chunk_size_mib in [tuning] (4 MiB).
+# See "Chunk size" in the README to choose one.
+# After a change, the next backup of each guest sends its whole disks once and shares
+# nothing with the older ones: plan the space. The older backups stay readable.
+# (Containers in "files" format: only the files that change are cut at the new size.)
+# chunk_size = "4MiB"
 # Retention lock (compliance): no backup can be deleted before it is this many days old.
 # Nothing can bypass it: not delete, not the retention, not the web page, not "protect".
 # Once written in the target (by the next backup, delete or gc), it can only be raised:
@@ -256,7 +265,8 @@ compression = "zip"
 # =========================================================================== speed
 # The default values suit most setups: change them only to fix a measured problem.
 [tuning]
-chunk_size_mib = 4            # disks are cut into pieces ("chunks") of this size
+chunk_size_mib = 4            # disks are cut into pieces ("chunks") of this size: 1, 2, 4, 8, 16, 32 or 64.
+                              # A target or a guest can have its own (chunk_size)
 max_parallel_jobs = 1         # backups and restores at the same time (jobs, web page,
                               # command line); the next one waits. 1 to 32
 max_parallel_guests = 4       # guests backed up at the same time, in each backup

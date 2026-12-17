@@ -29,8 +29,10 @@ scheduler), it waits for its turn, followed on the Jobs page, and the page says 
     <p class="muted hidden" id="lock-message"></p>
     <div class="table-box">
       <table id="catalog-table" class="hidden">
-        <thead><tr><th><input type="checkbox" id="check-all" aria-label="Tick every backup shown"></th><th>Guest</th>
-          <th>Source</th><th>Node</th><th>Backed up</th><th>Size</th><th>Retention</th><th>State</th></tr></thead>
+        <thead><tr><th><input type="checkbox" id="check-all" aria-label="Tick every backup shown"></th>
+          <th data-sort="guest">Guest</th><th data-sort="source">Source</th><th data-sort="node">Node</th>
+          <th data-sort="time">Backed up</th><th data-sort="size">Size</th><th data-sort="retention">Retention</th>
+          <th data-sort="state">State</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -114,6 +116,10 @@ let preview = null;      // the retention's last preview, for the destination sh
 
 function guestName(b) { return `${b.kind.toUpperCase()} ${b.id}${b.name ? " (" + b.name + ")" : ""}`; }
 
+const sortCatalog = sortable("catalog-table", {guest: guestName, source: (b) => b.source, node: (b) => b.host,
+  time: (b) => moment(b.time), size: (b) => (b.unreadable ? null : b.size),
+  retention: (b) => retentionCell(b).textContent.replace("—", ""), state: (b) => stateCell(b).textContent}, showCatalog);
+
 async function loadCatalog() {
   ticked = new Set();
   clearPreview();
@@ -139,11 +145,11 @@ async function loadCatalog() {
 
 function shownBackups() {
   const words = $("catalog-filter").value.toLowerCase().split(/\s+/).filter(Boolean);
-  return catalog.filter((b) => {
+  return sortCatalog(catalog.filter((b) => {
     const text = `${b.kind} ${b.id} ${b.name} ${b.source} ${b.host} ${b.path} ${b.uuid}`
       + `${b.protected ? " protected" : ""}${b.unreadable ? " unreadable" : ""}${b.locked_until ? " locked" : ""}`;
     return words.every((w) => text.toLowerCase().includes(w));
-  }).slice(0, MAX_ROWS);
+  })).slice(0, MAX_ROWS);
 }
 
 // What the retention of the backup jobs decides for this backup today

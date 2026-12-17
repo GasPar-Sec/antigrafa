@@ -17,7 +17,8 @@
     <p class="muted" id="backups-message">Loading backups…</p>
     <div class="table-box">
       <table id="backups" class="hidden">
-        <thead><tr><th></th><th>Guest</th><th>Source</th><th>Node</th><th>Backed up</th><th>Size</th></tr></thead>
+        <thead><tr><th></th><th data-sort="guest">Guest</th><th data-sort="source">Source</th><th data-sort="node">Node</th>
+          <th data-sort="time">Backed up</th><th data-sort="size">Size</th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -178,6 +179,9 @@ async function loadBackups() {
   }
 }
 
+const sortBackups = sortable("backups", {guest: guestName, source: (b) => b.source, node: (b) => b.host,
+  time: (b) => moment(b.time), size: (b) => b.size}, showBackups);
+
 function showBackups() {
   const words = $("restore-filter").value.toLowerCase().split(/\s+/).filter(Boolean);
   const shown = backupList.filter((b) => {
@@ -186,7 +190,7 @@ function showBackups() {
   });
   const tbody = $("backups").querySelector("tbody");
   tbody.replaceChildren();
-  for (const b of shown.slice(0, MAX_ROWS)) {
+  for (const b of sortBackups(shown).slice(0, MAX_ROWS)) {
     const tr = el("tr");
     tr.style.cursor = "pointer";
     const radio = el("input");

@@ -21,7 +21,8 @@
     </div>
     <p class="muted" id="guests-message">Loading guests…</p>
     <table id="guests" class="hidden">
-      <thead><tr><th id="check-header"></th><th>ID</th><th>Type</th><th>Name</th><th>Node</th><th>Status</th></tr></thead>
+      <thead><tr><th id="check-header"></th><th data-sort="id">ID</th><th data-sort="type">Type</th>
+        <th data-sort="name">Name</th><th data-sort="node">Node</th><th data-sort="status">Status</th></tr></thead>
       <tbody></tbody>
     </table>
     <div class="row" style="margin-top: 14px;">
@@ -38,7 +39,8 @@
     <p id="scheduler-state" class="muted"></p>
     <p class="muted" id="jobs-message">Loading jobs…</p>
     <table id="jobs" class="hidden">
-      <thead><tr><th>Job</th><th>What</th><th>Retention</th><th>When</th><th>Next run</th><th>Last run</th><th></th></tr></thead>
+      <thead><tr><th data-sort="job">Job</th><th data-sort="what">What</th><th data-sort="retention">Retention</th>
+        <th data-sort="when">When</th><th data-sort="next">Next run</th><th data-sort="last">Last run</th><th></th></tr></thead>
       <tbody></tbody>
     </table>
     <p class="error" id="jobs-error"></p>
@@ -60,24 +62,39 @@ function showMode() {
   for (const box of document.querySelectorAll("#guests tbody input")) box.checked = false;
 }
 
-async function loadGuests() {
+let guestList = [];
+const sortGuests = sortable("guests", {id: (g) => g.id, type: (g) => g.kind, name: (g) => g.name, node: (g) => g.host,
+  status: (g) => g.status}, showGuests);
+
+function tickedGuests() { return [...document.querySelectorAll("#guests tbody input:checked")].map((b) => b.value); }
+
+function showGuests() {
+  const ticked = new Set(tickedGuests());  // sorting keeps the ticks
   const tbody = $("guests").querySelector("tbody");
   tbody.replaceChildren();
+  for (const g of sortGuests(guestList)) {
+    const tr = el("tr");
+    const box = el("input");
+    box.type = "checkbox";
+    box.value = g.id;
+    box.checked = ticked.has(box.value);
+    const cell = el("td");
+    cell.append(box);
+    tr.append(cell, el("td", g.id), el("td", g.kind.toUpperCase()), el("td", g.name), el("td", g.host), el("td", g.status));
+    tbody.append(tr);
+  }
+}
+
+async function loadGuests() {
+  guestList = [];
+  showGuests();
   $("guests").classList.add("hidden");
   $("guests-message").textContent = "Loading guests…";
   $("guests-message").className = "muted";
   try {
     const data = await call(`{% url 'guests' %}?source=${encodeURIComponent($("source").value)}`);
-    for (const g of data.guests) {
-      const tr = el("tr");
-      const box = el("input");
-      box.type = "checkbox";
-      box.value = g.id;
-      const cell = el("td");
-      cell.append(box);
-      tr.append(cell, el("td", g.id), el("td", g.kind.toUpperCase()), el("td", g.name), el("td", g.host), el("td", g.status));
-      tbody.append(tr);
-    }
+    guestList = data.guests;
+    showGuests();
     $("guests-message").textContent = data.guests.length ? "" : "No guest on this source.";
     $("guests").classList.toggle("hidden", !data.guests.length);
   } catch (e) {
@@ -87,7 +104,7 @@ async function loadGuests() {
 }
 
 async function startBackup() {
-  const ticked = [...document.querySelectorAll("#guests tbody input:checked")].map((b) => b.value);
+  const ticked = tickedGuests();
   const all = mode() === "all";
   if (!all && !ticked.length) { $("start-error").textContent = "Tick at least one guest."; return; }
   $("start-error").textContent = "";
@@ -110,6 +127,12 @@ async function startBackup() {
 
 // ------------------------------------------------------------------ scheduled jobs
 
+let jobsData = null;  // the last answer: the jobs, and what the scheduler runs
+const isRunning = (j) => jobsData.scheduler.running.includes(j.name);
+const isQueued = (j) => jobsData.scheduler.queue.includes(j.name);
+const sortJobs = sortable("jobs", {job: (j) => j.name, what: (j) => j.what, retention: (j) => j.retention,
+  when: (j) => j.schedule, next: (j) => (isRunning(j) ? 0 : isQueued(j) ? 1 : moment(j.next)),
+  last: (j) => (j.last ? moment(j.last.started) : null)}, showJobs);
 let jobsBusy = null;  // busy when the jobs were last loaded: reloaded when a run ends
 
 function lastRun(last) {
@@ -143,29 +166,33 @@ function showScheduler(s) {
   }
 }
 
+function showJobs() {
+  const tbody = $("jobs").querySelector("tbody");
+  tbody.replaceChildren();
+  for (const j of sortJobs(jobsData.jobs)) {
+    const tr = el("tr");
+    const name = el("td");
+    name.append(wrappingName(j.name));
+    if (!j.enabled) name.append(el("span", " (disabled)", "muted"));
+    const button = el("button", "Run now");
+    button.type = "button";
+    button.addEventListener("click", () => runJob(j, button));
+    const action = el("td");
+    action.append(button);
+    tr.append(name, el("td", j.what), retentionCell(j), el("td", j.schedule),
+      el("td", isRunning(j) ? "running now" : isQueued(j) ? "waiting in the queue" : j.next ? time(j.next) : "—"),
+      lastRun(j.last), action);
+    tbody.append(tr);
+  }
+}
+
 async function loadJobs() {
   jobsBusy = busy;
   try {
     const data = await call("{% url 'jobs' %}");
+    jobsData = data;
     showScheduler(data.scheduler);
-    const tbody = $("jobs").querySelector("tbody");
-    tbody.replaceChildren();
-    for (const j of data.jobs) {
-      const tr = el("tr");
-      const name = el("td", j.name);
-      if (!j.enabled) name.append(el("span", " (disabled)", "muted"));
-      const button = el("button", "Run now");
-      button.type = "button";
-      button.addEventListener("click", () => runJob(j, button));
-      const action = el("td");
-      action.append(button);
-      const running = data.scheduler.running.includes(j.name);
-      const queued = data.scheduler.queue.includes(j.name);
-      tr.append(name, el("td", j.what), retentionCell(j), el("td", j.schedule),
-        el("td", running ? "running now" : queued ? "waiting in the queue" : j.next ? time(j.next) : "—"),
-        lastRun(j.last), action);
-      tbody.append(tr);
-    }
+    showJobs();
     $("jobs-message").textContent = data.jobs.length ? ""
       : "No job: add [job.<name>] sections to the configuration (see antigrafa.example.toml).";
     $("jobs").classList.toggle("hidden", !data.jobs.length);

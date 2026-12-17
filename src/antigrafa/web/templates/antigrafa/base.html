@@ -66,6 +66,15 @@ th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line
   overflow-wrap: anywhere; }
 th { color: var(--muted); font-weight: 600; font-size: 13px; white-space: nowrap; }
 .nowrap { white-space: nowrap; }
+/* A name on one line up to 24 characters, then cut where wrappingName() allows it */
+.name { display: inline-block; width: max-content; max-width: 24ch; }
+/* A header that sorts its column: the arrow keeps its place, so the columns do not move */
+th button.sort { padding: 0; border: 0; background: none; color: inherit; font: inherit; white-space: nowrap; }
+th button.sort::after { content: " \25B2"; font-size: 9px; opacity: 0; }
+th button.sort:hover::after, th button.sort:focus-visible::after { opacity: .45; }
+th[aria-sort] button.sort { color: var(--text); }
+th[aria-sort] button.sort::after { opacity: 1; }
+th[aria-sort="descending"] button.sort::after { content: " \25BC"; }
 pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 10px;
   overflow: auto; font: 12.5px/1.4 ui-monospace, Consolas, monospace; margin: 0;
   white-space: pre-wrap; overflow-wrap: anywhere; }  /* errors read in full, no sideways scrolling */

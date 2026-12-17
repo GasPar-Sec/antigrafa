@@ -14,3 +14,6 @@ coverage.xml
 bandit-report.json
 .scannerwork/
 antigrafa.toml
+
+# Working documents, kept out of the repository
+internal_docs/

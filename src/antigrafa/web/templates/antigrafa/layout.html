@@ -36,7 +36,8 @@ line), first to start first: each can be moved up or down, or cancelled before i
     <p id="run-message" class="state-ok"></p>
     <div id="progress"></div>
     <table id="results" class="hidden" style="margin-top: 12px;">
-      <thead><tr><th style="width: 22%;">Guest</th><th style="width: 9%;">Result</th><th style="width: 9%;">Time</th><th>Details</th></tr></thead>
+      <thead><tr><th data-sort="guest" style="width: 22%;">Guest</th><th data-sort="result" style="width: 9%;">Result</th>
+        <th data-sort="time" style="width: 9%;">Time</th><th>Details</th></tr></thead>
       <tbody></tbody>
     </table>
     <div id="report-box" class="hidden" style="margin-top: 14px;">
@@ -53,7 +54,9 @@ line), first to start first: each can be moved up or down, or cancelled before i
     <h2>{% if page == "restore" %}Recent restores{% else %}Recent backups, retention and garbage collection{% endif %}</h2>
     <p class="muted" id="runs-empty">None since the server started.</p>
     <table id="runs" class="hidden">
-      <thead><tr><th>#</th><th>Started</th><th>By</th><th>{% if page == "restore" %}From → to{% else %}Source → destination{% endif %}</th><th>Guests</th><th>State</th></tr></thead>
+      <thead><tr><th data-sort="id">#</th><th data-sort="started">Started</th><th data-sort="by">By</th>
+        <th data-sort="where">{% if page == "restore" %}From → to{% else %}Source → destination{% endif %}</th>
+        <th data-sort="guests">Guests</th><th data-sort="state">State</th></tr></thead>
       <tbody></tbody>
     </table>
   </section>
@@ -103,10 +106,15 @@ function showProgress(run) {
   for (const t of p.tasks) box.append(progressLine(t.name, t));
 }
 
+let resultsShown = {results: []};
+const sortResults = sortable("results", {guest: (r) => r.guest.label, result: (r) => (r.ok ? "OK" : "FAILED"),
+  time: (r) => r.duration}, () => showResults(resultsShown));
+
 function showResults(run) {
+  resultsShown = run;
   const tbody = $("results").querySelector("tbody");
   tbody.replaceChildren();
-  for (const r of run.results) {
+  for (const r of sortResults(run.results)) {
     const tr = el("tr");
     const reconnects = (d) => (d.reconnects ? `, ${d.reconnects} new connection${d.reconnects > 1 ? "s" : ""}` : "");
     const disks = r.disks.map((d) => `${d.key} ${bytes(d.size)} (${bytes(d.sent_bytes)} sent${reconnects(d)})`).join(", ");
@@ -165,21 +173,32 @@ function showRun(run) {
   logTotal = run.log_total;
 }
 
+function runGuests(r) {
+  if (r.kind === "restore") return r.guest;
+  if (MAINTENANCE.includes(r.kind)) return KIND_NAMES[r.kind];
+  return `${r.guests_done}/${r.guests_total}` + (r.guests_failed ? ` (${r.guests_failed} failed)` : "");
+}
+
+function runWhere(r) {
+  const where = r.kind === "restore" ? `${r.target} → ${r.source}`
+    : MAINTENANCE.includes(r.kind) ? r.target : `${r.source} → ${r.target}`;
+  return where + (r.job ? ` (job ${r.job})` : "");
+}
+
+let runsShown = [];
+const sortRuns = sortable("runs", {id: (r) => r.id, started: (r) => moment(r.started), by: (r) => r.user,
+  where: runWhere, guests: runGuests, state: (r) => r.state}, () => showRuns(runsShown));
+
 function showRuns(runs) {
+  runsShown = runs;
   const tbody = $("runs").querySelector("tbody");
   tbody.replaceChildren();
-  for (const r of runs) {
+  for (const r of sortRuns(runs)) {
     const tr = el("tr");
     tr.style.cursor = "pointer";
     tr.addEventListener("click", () => { selectedRun = r.id; refresh(); });
-    const restoring = r.kind === "restore";
-    const maintenance = MAINTENANCE.includes(r.kind);
-    const guests = restoring ? r.guest : maintenance ? KIND_NAMES[r.kind]
-      : `${r.guests_done}/${r.guests_total}` + (r.guests_failed ? ` (${r.guests_failed} failed)` : "");
-    const where = restoring ? `${r.target} → ${r.source}` : maintenance ? r.target : `${r.source} → ${r.target}`;
     tr.append(el("td", `#${r.id}`), el("td", time(r.started)), el("td", r.user),
-      el("td", where + (r.job ? ` (job ${r.job})` : "")),
-      el("td", guests), el("td", r.state, `state-${r.state}`));
+      el("td", runWhere(r)), el("td", runGuests(r)), el("td", r.state, `state-${r.state}`));
     tbody.append(tr);
   }
   $("runs").classList.toggle("hidden", !runs.length);

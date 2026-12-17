@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 
+from .chunksize import parse_chunk_size
 from .chunkstore import ChunkStore
 from .index import MANIFEST_NAME, read_manifest, write_manifest
 from .platforms.base import KINDS, check_name
@@ -162,6 +163,9 @@ class TargetConfig:
     # No backup deleted before it is this old, whatever asks; written in the target by the
     # next run that writes, then never lowered (see ``Repository.lock_days``). 0: no lock
     retention_lock_days: int = 0
+    # Size of the chunks of the backups written here: "512KiB", "4MiB"...; None: the one of
+    # [tuning]. A guest can have its own (see ``Platform.chunk_size``)
+    chunk_size: str | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in ("local", "nfs"):
@@ -171,6 +175,12 @@ class TargetConfig:
         days = self.retention_lock_days
         if isinstance(days, bool) or not isinstance(days, int) or days < 0:
             raise ValueError(f"retention_lock_days must be a whole number of days, 0 or more, not {days!r}")
+        if self.chunk_size is not None:
+            parse_chunk_size(self.chunk_size)
+
+    @property
+    def chunk_bytes(self) -> int | None:
+        return None if self.chunk_size is None else parse_chunk_size(self.chunk_size)
 
 
 def write_json_file(path: Path, data: dict) -> None:
